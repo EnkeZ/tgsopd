@@ -393,6 +393,15 @@ class SGLangEngine(RayActor):
         logger.info(f"Launch HttpServerEngineAdapter at: {self.server_host}:{self.server_port}")
         if getattr(self.args, "optimize_routing_replay", False):
             os.environ["RELAX_OPTIMIZE_ROUTING_REPLAY"] = "1"
+        # === TGSOPD hook: 启用 SGLang CustomLogitProcessor + 注入协调器 endpoint ===
+        # 仅在 --use-tgsopd 时生效；其他情况下不影响任何行为。
+        if getattr(self.args, "use_tgsopd", False):
+            from relax.algorithms.tgsopd.sglang_integration import apply_tgsopd_server_args
+
+            # worker_type 在 Relax 中：regular=学生 rollout pool；teacher 由 TGSOPD
+            # 独立 component 自行调用本函数时通过 worker_type 区分。
+            tgsopd_role = "teacher" if self.worker_type == "teacher_rollout" else "student"
+            apply_tgsopd_server_args(server_args_dict, self.args, role=tgsopd_role)
         self.process = launch_server_process(ServerArgs(**server_args_dict))
 
         bootstrap_port = (

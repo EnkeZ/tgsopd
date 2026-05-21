@@ -1883,6 +1883,9 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
         parser = add_eval_arguments(parser)
         parser = add_algo_arguments(parser)
         parser = add_on_policy_distillation_arguments(parser)
+        # TGSOPD (Teacher Guided Sample OPD)：在 OPD 之后注册，可与 OPD 互补
+        from relax.algorithms.tgsopd.arguments import add_tgsopd_arguments
+        parser = add_tgsopd_arguments(parser)
         parser = add_wandb_arguments(parser)
         parser = add_tensorboard_arguments(parser)
         parser = add_clearml_arguments(parser)

@@ -258,6 +258,17 @@ async def generate(
     if args.use_rollout_routing_replay:
         payload["return_routed_experts"] = True
 
+    # === TGSOPD hook: 注入 student-side CustomLogitProcessor + custom_params ===
+    # 仅在 --use-tgsopd 时生效；评估模式跳过。
+    # 教师侧 rollout 由独立的 TeacherRollout component 自己用 role="teacher" 注入。
+    if getattr(args, "use_tgsopd", False):
+        from relax.algorithms.tgsopd.sglang_integration import inject_tgsopd_payload
+
+        inject_tgsopd_payload(
+            payload, sampling_params, args, sample,
+            role="student", evaluation=evaluation,
+        )
+
     _t_mm_encode: float | None = None
     if sample.multimodal_inputs:
         encoded_mm, _t_mm_encode = await _encode_multimodal_inputs(sample.multimodal_inputs)
@@ -280,7 +291,21 @@ async def generate(
         headers = {"X-SMG-Routing-Key": sample.session_id}
 
     _t_generate_start = monotonic()
-    output = await post(url, payload, headers=headers)
+    # === TGSOPD fanout hook：并发跑学生 + 教师 generate，让两侧 LP 通过 ZMQ 协调 ===
+    # 仅当 --use-tgsopd 且配了 --tgsopd-teacher-router-url 时启用。
+    # 非评估场景；评估走原 path。
+    _tgsopd_teacher_output: dict | None = None
+    if not evaluation and getattr(args, "use_tgsopd", False) and getattr(
+        args, "tgsopd_teacher_router_url", None
+    ):
+        from relax.algorithms.tgsopd.teacher_fanout import generate_with_teacher_fanout
+
+        student_coro = post(url, payload, headers=headers)
+        output, _tgsopd_teacher_output = await generate_with_teacher_fanout(
+            student_coro, args, sample, payload, headers=headers,
+        )
+    else:
+        output = await post(url, payload, headers=headers)
     _t_generate = monotonic() - _t_generate_start
 
     _t_post_generate_start = monotonic()
@@ -343,6 +368,19 @@ async def generate(
         )
 
     sample.update_from_meta_info(args, output["meta_info"])
+
+    # === TGSOPD: 把教师 fanout 响应抽出 teacher_log_probs / teacher_topk_token_ids
+    #     写到 sample，让下游 OPD KL loss（apply_opd_kl_to_advantages）直接复用。 ===
+    if _tgsopd_teacher_output is not None:
+        from relax.algorithms.tgsopd.teacher_fanout import extract_teacher_data_to_sample
+
+        extract_teacher_data_to_sample(
+            sample,
+            _tgsopd_teacher_output,
+            response_length=int(sample.response_length or 0),
+            top_k=int(getattr(args, "opd_log_prob_top_k", 0) or 0),
+        )
+
     _t_post_generate = monotonic() - _t_post_generate_start
 
     _timing: dict[str, float] = {"generate": _t_generate, "post_generate": _t_post_generate}
