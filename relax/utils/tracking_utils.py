@@ -5,6 +5,11 @@ import wandb
 from relax.utils.metrics.adapters.apprise import _AppriseAdapter
 from relax.utils.metrics.adapters.clearml import _ClearMLAdapter
 from relax.utils.metrics.adapters.tensorboard import _TensorboardAdapter
+from relax.utils.metrics.adapters.swanlab import (
+    init_swanlab_primary,
+    init_swanlab_secondary,
+    log_swanlab,
+)
 from relax.utils.metrics.adapters.wandb import init_wandb_primary, init_wandb_secondary
 from relax.utils.metrics.metrics_service_adapter import get_metrics_service_adapter, init_metrics_service_adapter
 
@@ -12,8 +17,10 @@ from relax.utils.metrics.metrics_service_adapter import get_metrics_service_adap
 def init_tracking(args, primary: bool = True, **kwargs):
     if primary:
         init_wandb_primary(args, **kwargs)
+        init_swanlab_primary(args, **kwargs)
     else:
         init_wandb_secondary(args, **kwargs)
+        init_swanlab_secondary(args, **kwargs)
 
     # Initialize metrics service adapter if using new service-based logging
     if getattr(args, "use_metrics_service", False):
@@ -32,6 +39,9 @@ def log(args, metrics, step_key: str):
     # Fall back to direct logging if metrics service is not used or not available
     if args.use_wandb:
         wandb.log(metrics)
+
+    if getattr(args, "use_swanlab", False):
+        log_swanlab(metrics)
 
     if args.use_tensorboard:
         metrics_except_step = {k: v for k, v in metrics.items() if k != step_key}

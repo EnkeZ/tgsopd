@@ -22,10 +22,25 @@
 
 ```bash
 cd /root/Relax
-bash examples/tgsopd/run-qwen3-1p7B-tgsopd-sglang.sh
+bash examples/tgsopd/start_all.sh
 ```
 
-**就这么简单。** 协调器 + 教师 SGLang server 会被脚本**自动后台启动**，不用手动开多个 Terminal。
+**就这么简单。** [`start_all.sh`](start_all.sh) 会：
+1. 检查模型 / 数据集路径是否存在（缺啥提示啥）
+2. 显示后台日志位置
+3. 调用 [`run-qwen3-1p7B-tgsopd-sglang.sh`](run-qwen3-1p7B-tgsopd-sglang.sh)，它会**自动后台启动**协调器 + 教师 SGLang server，不用手动开多个 Terminal。
+
+### 自定义模型路径
+
+默认模型/数据都在 `/root` 下（容器镜像约定）。如果路径不一样，用环境变量覆盖：
+
+```bash
+MODEL_DIR=/loukang_data/opd/checkpoints \
+TEACHER_MODEL=/loukang_data/opd/checkpoints/lllyx/Qwen3-4B-Base-GRPO \
+STUDENT_MODEL=/loukang_data/opd/checkpoints/lllyx/Qwen3-1.7B-SFT \
+PROMPT_SET=/loukang_data/datasets/dapo-math-17k.jsonl \
+    bash examples/tgsopd/start_all.sh
+```
 
 ### 后台日志位置
 

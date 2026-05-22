@@ -3,12 +3,14 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 # TGSOPD (Teacher Guided Sample On-Policy Distillation) Example
-# Qwen3-1.7B-SFT distilled from Qwen3-4B with step-level teacher-top-K masking.
+# Qwen3-1.7B-Base + JustRL-DeepSeek-1.5B (teacher) with step-level top-K masking.
 #
-# 与普通 OPD-sglang 模式（事后教师打分）的关键差异：
-#   - 学生 rollout 在**每个 decode step**被教师 top-K mask（不再是事后 KL 拉扯）
-#   - 教师 + 学生通过 ZMQ ROUTER 协调器做 step-level token 同步
-#   - 配套 mode-covering forward KL 训练目标，从源头消除 on-policy 分布偏置过拟合
+# 超参数对齐 /loukang_data/opd/OPD/on_policy_distillation.sh（verl OPD 原始脚本）
+#
+# 关键差异（与普通 OPD 对比）：
+#   - 学生 rollout 在每个 decode step 被教师 top-K mask（而非事后 KL 拉扯）
+#   - 教师 + 学生通过 ZMQ 协调器做 step-level token 同步
+#   - 教师独立 SGLang server（TP=1，因为是 1.5B 小模型）
 
 set -ex
 set -o pipefail
@@ -21,15 +23,14 @@ RELAX_DIR="$(cd "${SCRIPT_DIR}/../.." &>/dev/null && pwd)"
 
 # Auto-source local environment when not launched via an external entrypoint.
 #
-# ⚠️ 重要：scripts/entrypoint/local.sh 在 source 时会 `pkill -9 sglang/ray/python`
-# 然后 `ray start --head` 重启 ray。如果你**已经**在 Terminal 1 启了协调器、
-# Terminal 2 启了教师 SGLang server，会被这套 cleanup 杀掉、ray 也会被重启。
+# ⚠️ scripts/entrypoint/local.sh 在 source 时会 pkill -9 sglang/ray/python 然后重启 ray。
+# 如果你已经在外部启了协调器/教师 SGLang，会被这套 cleanup 杀掉、ray 也会被重启。
 #
-# 两种工作流：
-#   - 推荐：单脚本启动（什么都不设），协调器 + 教师 SGLang 会在 source local.sh
-#     **之后**由本脚本自动后台启动（不会被误杀）。
+# 工作流：
+#   - 默认（推荐）：什么都不设，协调器 + 教师 SGLang 会在 source local.sh 之后由本脚本
+#     自动后台启动（不会被误杀）。
 #   - 调试：手动外部启协调器/教师/ray，跑训练时设 KEEP_EXTERNAL_PROCESSES=1
-#     SKIP_AUTO_COORDINATOR=1 SKIP_AUTO_TEACHER=1，跳过 cleanup + 自动启动。
+#     SKIP_AUTO_COORDINATOR=1 SKIP_AUTO_TEACHER=1。
 if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ] && [ -z "${KEEP_EXTERNAL_PROCESSES:-}" ]; then
     if [ -f "${RELAX_DIR}/scripts/entrypoint/local.sh" ]; then
         source "${RELAX_DIR}/scripts/entrypoint/local.sh"
@@ -37,7 +38,6 @@ if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ] && [ -z "${KEEP_EXTERNAL_PROCESSES:-}" ];
 elif [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ]; then
     echo "[TGSOPD] KEEP_EXTERNAL_PROCESSES=1: 跳过 local.sh cleanup + ray start"
     echo "[TGSOPD] 请确认你已经手动 'ray start --head' 启动 Ray 集群"
-    # 仍需设置 RELAX 路径相关环境变量（local.sh 里也会做这些）
     export PYTHONUNBUFFERED=1
     export RELAX="${RELAX:-${RELAX_DIR}}"
     export MEGATRON="${MEGATRON:-/root/Megatron-LM/}"
@@ -49,22 +49,42 @@ fi
     source "${MODEL_CONFIG_DIR:-${RELAX_DIR}/scripts/configs}/qwen3-4B.sh"
 
 PROJECT_NAME="${PROJECT_NAME:=Relax/dev/tgsopd}"
-EXP_DIR="${MODEL_DIR:=${SCRIPT_DIR}/../../../exps}"
-NUM_ROLLOUT="${NUM_ROLLOUT:=200}"
 
 # ============================================================================
-# Step 0: TGSOPD 协调器配置
+# 模型 / 数据路径（默认 /root，可由 start_all.sh 通过环境变量覆盖）
 # ============================================================================
-# 协调器在另一个进程跑（用 examples/tgsopd/start_coordinator.py 启）。
-# 这里只配置共享 endpoint。
-TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT:=ipc:///tmp/tgsopd_${SLURM_JOB_ID:-local_$$}.sock}"
+MODEL_DIR="${MODEL_DIR:=/root}"
+STUDENT_MODEL="${STUDENT_MODEL:=${MODEL_DIR}/Qwen3-1.7B-Base}"
+TEACHER_MODEL="${TEACHER_MODEL:=${MODEL_DIR}/JustRL-DeepSeek-1.5B}"
+PROMPT_SET="${PROMPT_SET:=${MODEL_DIR}/dapo-math-17k/dapo-math-17k.jsonl}"
+EVAL_PROMPT_SET="${EVAL_PROMPT_SET:=${MODEL_DIR}/aime-2024/aime-2024.jsonl}"
+
+# ============================================================================
+# 超参数（对齐 on_policy_distillation.sh）
+# ============================================================================
+# 对齐 OPD 的 MAX_RESP_LENGTH=7168 / MAX_VAL_RESP_LENGTH=31744 / MINI_BATCH_SIZE=64 等
+MAX_RESP_LENGTH="${MAX_RESP_LENGTH:-7168}"
+MAX_VAL_RESP_LENGTH="${MAX_VAL_RESP_LENGTH:-31744}"
+MINI_BATCH_SIZE="${MINI_BATCH_SIZE:-64}"     # rollout-batch-size
+N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-4}"  # 对齐 N_RESPONSES=4
+TEMPERATURE="${TEMPERATURE:-1.0}"
+TEACHER_TEMPERATURE="${TEACHER_TEMPERATURE:-1.0}"
+LOG_PROB_TOP_K="${LOG_PROB_TOP_K:-16}"       # 对齐 OPD 默认 16
+LR="${LR:-1e-6}"                              # 对齐 OPD lr=1e-6
+NUM_ROLLOUT="${NUM_ROLLOUT:-200}"
+
+# 评估
+TEST_FREQ="${TEST_FREQ:-50}"                  # 对齐 OPD test_freq=50
+EVAL_N_SAMPLES="${EVAL_N_SAMPLES:-16}"        # 对齐 val_kwargs.n=16
+EVAL_TEMPERATURE="${EVAL_TEMPERATURE:-0.7}"   # 对齐 val_kwargs.temperature=0.7
+EVAL_TOP_P="${EVAL_TOP_P:-0.95}"              # 对齐 val_kwargs.top_p=0.95
+SKIP_EVAL_BEFORE_TRAIN="${SKIP_EVAL_BEFORE_TRAIN:-0}"  # OPD val_before_train=True
 
 # ============================================================================
 # Step 1: 启动 TGSOPD 协调器（默认自动后台启动）
 # ============================================================================
-# 默认行为：本脚本自动后台 fork 协调器，日志写到 /tmp/tgsopd_coord_*.log。
-# 如果你想手动外部启（看实时日志方便调试），见 README "调试模式" 一节，
-# 并设置 SKIP_AUTO_COORDINATOR=1 跳过这里。
+TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT:=ipc:///tmp/tgsopd_${SLURM_JOB_ID:-local_$$}.sock}"
+
 if [ -z "$SKIP_AUTO_COORDINATOR" ] && ! pgrep -f "start_coordinator.py.*${TGSOPD_COORD_ENDPOINT}" > /dev/null; then
     echo "[auto-launch] TGSOPD coordinator at ${TGSOPD_COORD_ENDPOINT} (background)"
     nohup /usr/bin/python3 "${RELAX_DIR}/examples/tgsopd/start_coordinator.py" \
@@ -76,15 +96,14 @@ if [ -z "$SKIP_AUTO_COORDINATOR" ] && ! pgrep -f "start_coordinator.py.*${TGSOPD
 fi
 
 # ============================================================================
-# Step 2: 启动教师 SGLang server（独立进程，加 --enable-custom-logit-processor）
+# Step 2: 启动教师 SGLang server（独立进程，1.5B 小模型，TP=1）
 # ============================================================================
-TEACHER_MODEL="${TEACHER_MODEL:=${EXP_DIR}/Qwen3-4B}"
 TEACHER_HOST="${TEACHER_HOST:-127.0.0.1}"
 TEACHER_PORT="${TEACHER_PORT:-30010}"
-TEACHER_TP="${TEACHER_TP:-2}"
+TEACHER_TP="${TEACHER_TP:-1}"   # 对齐：1.5B 不需要 TP=2
 
 if [ -z "$SKIP_AUTO_TEACHER" ] && ! nc -z "${TEACHER_HOST}" "${TEACHER_PORT}" 2>/dev/null; then
-    echo "[auto-launch] teacher SGLang server at ${TEACHER_HOST}:${TEACHER_PORT} (background)"
+    echo "[auto-launch] teacher SGLang server at ${TEACHER_HOST}:${TEACHER_PORT} (tp=${TEACHER_TP}, background)"
     # 关键 env：让教师 SGLang 子进程内的 LP 知道协调器 endpoint + role
     TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT}" \
     TGSOPD_ROLE=teacher \
@@ -98,7 +117,6 @@ if [ -z "$SKIP_AUTO_TEACHER" ] && ! nc -z "${TEACHER_HOST}" "${TEACHER_PORT}" 2>
     TEACHER_PID=$!
     echo "[auto-launch] teacher PID=${TEACHER_PID}, log=/tmp/tgsopd_teacher_${now}.log"
 
-    # 等教师 server ready（健康检查）
     echo "[auto-launch] waiting for teacher server healthy..."
     for i in {1..60}; do
         if curl -s "http://${TEACHER_HOST}:${TEACHER_PORT}/health_generate" >/dev/null 2>&1; then
@@ -110,18 +128,14 @@ if [ -z "$SKIP_AUTO_TEACHER" ] && ! nc -z "${TEACHER_HOST}" "${TEACHER_PORT}" 2>
 fi
 
 # ============================================================================
-# Step 3: 学生 Rollout / 训练参数
+# Step 3: 学生 Rollout / 训练参数（对齐 OPD verl 脚本）
 # ============================================================================
-# 学生 SGLang server 由 Relax 自己启（rollout pool），通过 sglang_engine.py 的
-# TGSOPD hook 自动加 --enable-custom-logit-processor flag + 注入 env。
-
 CKPT_ARGS=(
-    --hf-checkpoint "${EXP_DIR}/Qwen3-1.7B-SFT"
-    --ref-load "${EXP_DIR}/Qwen3-1.7B-SFT"
+    --hf-checkpoint "${STUDENT_MODEL}"
+    --ref-load "${STUDENT_MODEL}"
     --megatron-to-hf-mode bridge
 )
 
-PROMPT_SET="${EXP_DIR}/dapo-math-17k/dapo-math-17k.jsonl"
 ROLLOUT_ARGS=(
     --prompt-data "${PROMPT_SET}"
     --input-key prompt
@@ -133,12 +147,12 @@ ROLLOUT_ARGS=(
     --reward-key score
 
     --num-rollout "${NUM_ROLLOUT}"
-    --rollout-batch-size 32
-    --n-samples-per-prompt 4
-    --rollout-max-response-len 7168
-    --rollout-temperature 1.0
+    --rollout-batch-size "${MINI_BATCH_SIZE}"            # 对齐 MINI_BATCH_SIZE=64
+    --n-samples-per-prompt "${N_SAMPLES_PER_PROMPT}"     # 对齐 N_RESPONSES=4
+    --rollout-max-response-len "${MAX_RESP_LENGTH}"       # 对齐 MAX_RESP_LENGTH=7168
+    --rollout-temperature "${TEMPERATURE}"               # 对齐 TEMPERATURE=1.0
 
-    --global-batch-size 128
+    --global-batch-size "$((MINI_BATCH_SIZE * 2))"        # OPD 没显式 global，按 mini*2 默认
     --balance-data
     --use-fault-tolerance
 )
@@ -146,8 +160,8 @@ ROLLOUT_ARGS=(
 # === TGSOPD 关键参数 ===
 TGSOPD_ARGS=(
     --use-tgsopd
-    --tgsopd-top-k 32
-    --tgsopd-teacher-temperature 1.0
+    --tgsopd-top-k "${LOG_PROB_TOP_K}"                    # 对齐 LOG_PROB_TOP_K=16
+    --tgsopd-teacher-temperature "${TEACHER_TEMPERATURE}"  # 对齐 TEACHER_TEMPERATURE=1.0
     --tgsopd-coord-endpoint "${TGSOPD_COORD_ENDPOINT}"
     --tgsopd-teacher-router-url "http://${TEACHER_HOST}:${TEACHER_PORT}"
     --tgsopd-step-timeout-ms 30000
@@ -160,21 +174,24 @@ OPD_REUSE_ARGS=(
     --use-opd
     --opd-type sglang
     --opd-kl-coef 1.0
-    --opd-log-prob-top-k 32                                  # 与 --tgsopd-top-k 对齐
-    --rm-url "http://${TEACHER_HOST}:${TEACHER_PORT}/generate"  # 教师 server URL（OPD 也用同一个）
+    --opd-log-prob-top-k "${LOG_PROB_TOP_K}"              # 对齐 LOG_PROB_TOP_K=16
+    --rm-url "http://${TEACHER_HOST}:${TEACHER_PORT}/generate"
 )
 
 EVAL_ARGS=(
-    --skip-eval-before-train
-    --eval-interval 20
-    --eval-prompt-data aime "${EXP_DIR}/aime-2024/aime-2024.jsonl"
-    --n-samples-per-eval-prompt 8
-    --eval-max-response-len 16384
-    --eval-top-p 0.7
+    --eval-interval "${TEST_FREQ}"                        # 对齐 test_freq=50
+    --eval-prompt-data aime "${EVAL_PROMPT_SET}"
+    --n-samples-per-eval-prompt "${EVAL_N_SAMPLES}"       # 对齐 val_kwargs.n=16
+    --eval-max-response-len "${MAX_VAL_RESP_LENGTH}"      # 对齐 MAX_VAL_RESP_LENGTH=31744
+    --eval-top-p "${EVAL_TOP_P}"                          # 对齐 val_kwargs.top_p=0.95
 )
+# 对齐 OPD val_before_train=True：默认**不**跳过启动前的 eval
+if [ "${SKIP_EVAL_BEFORE_TRAIN}" = "1" ]; then
+    EVAL_ARGS+=(--skip-eval-before-train)
+fi
 
 PERF_ARGS=(
-    --tensor-model-parallel-size 2
+    --tensor-model-parallel-size 1                        # 对齐 PARALLEL_SIZE=1
     --sequence-parallel
     --pipeline-model-parallel-size 1
     --context-parallel-size 1
@@ -189,6 +206,7 @@ PERF_ARGS=(
     --max-tokens-per-gpu 9216
 )
 
+# === GRPO loss 配置（对齐 OPD: USE_KL=False，但保留 KL 通路系数=0）===
 GRPO_ARGS=(
     --advantage-estimator grpo
     --use-kl-loss
@@ -202,7 +220,7 @@ GRPO_ARGS=(
 
 OPTIMIZER_ARGS=(
     --optimizer adam
-    --lr 5e-7
+    --lr "${LR}"                                          # 对齐 OPD lr=1e-6
     --lr-decay-style constant
     --weight-decay 0.1
     --adam-beta1 0.9
@@ -214,12 +232,30 @@ SGLANG_ARGS=(
     --sglang-mem-fraction-static 0.8
 )
 
+EXPERIMENT_NAME="qwen3-1p7B-tgsopd-${now}"
 WANDB_ARGS=(
     --use-clearml
     --use-metrics-service
     --tb-project-name "${PROJECT_NAME}"
-    --tb-experiment-name "qwen3-1.7B-tgsopd-${now}"
+    --tb-experiment-name "${EXPERIMENT_NAME}"
 )
+
+# === SwanLab 上报（对齐 verl OPD trainer.logger=['console','swanlab']）===
+# 启用方式：export USE_SWANLAB=1 + SWANLAB_API_KEY=<key>（也可命令行覆盖）
+# 关闭：默认 USE_SWANLAB 未设置 → SWANLAB_ARGS 为空，不影响 wandb / tensorboard。
+SWANLAB_ARGS=()
+if [ "${USE_SWANLAB:-0}" = "1" ]; then
+    SWANLAB_ARGS=(
+        --use-swanlab
+        --swanlab-project "${SWANLAB_PROJECT:-${PROJECT_NAME}}"
+        --swanlab-experiment-name "${SWANLAB_EXPERIMENT_NAME:-${EXPERIMENT_NAME}}"
+        --swanlab-mode "${SWANLAB_MODE:-cloud}"
+    )
+    [ -n "${SWANLAB_API_KEY:-}" ] && SWANLAB_ARGS+=(--swanlab-api-key "${SWANLAB_API_KEY}")
+    [ -n "${SWANLAB_WORKSPACE:-}" ] && SWANLAB_ARGS+=(--swanlab-workspace "${SWANLAB_WORKSPACE}")
+    [ -n "${SWANLAB_LOGDIR:-}" ] && SWANLAB_ARGS+=(--swanlab-logdir "${SWANLAB_LOGDIR}")
+    [ -n "${SWANLAB_DESCRIPTION:-}" ] && SWANLAB_ARGS+=(--swanlab-description "${SWANLAB_DESCRIPTION}")
+fi
 
 MISC_ARGS=(
     --attention-dropout 0.0
@@ -230,16 +266,19 @@ MISC_ARGS=(
 )
 
 # ============================================================================
-# Step 4: 启动 Relax 训练
+# Step 4: 启动 Relax 训练（对齐 OPD trainer.n_gpus_per_node=4 + colocate）
 # ============================================================================
 echo "[$(date)] starting Relax training (use-tgsopd=True)..."
 
 MODE=${MODE:-"sync"}
+# 对齐 OPD trainer.n_gpus_per_node=4：actor + rollout colocate 在 4 张卡上
+# 剩下的 GPU 给教师 SGLang server（1.5B 教师 TP=1 用 1 张卡）
+STUDENT_GPUS="${STUDENT_GPUS:-4}"
 
 if [ "${MODE}" = "sync" ]; then
     ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
         -- python3 relax/entrypoints/train.py \
-        --resource '{"actor": [1, 8], "rollout": [1, 8]}' \
+        --resource "{\"actor\": [1, ${STUDENT_GPUS}], \"rollout\": [1, ${STUDENT_GPUS}]}" \
         --max-staleness 0 \
         --num-data-storage-units 1 \
         --colocate \
@@ -251,11 +290,12 @@ if [ "${MODE}" = "sync" ]; then
         "${OPTIMIZER_ARGS[@]}" \
         "${GRPO_ARGS[@]}" \
         "${WANDB_ARGS[@]}" \
+        "${SWANLAB_ARGS[@]}" \
         "${PERF_ARGS[@]}" \
         "${EVAL_ARGS[@]}" \
         "${SGLANG_ARGS[@]}" \
         "${MISC_ARGS[@]}" \
-        2>&1 | tee "qwen3-1.7B-tgsopd-${now}.log"
+        2>&1 | tee "qwen3-1p7B-tgsopd-${now}.log"
 elif [ "${MODE}" = "async" ]; then
     ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
         -- python3 relax/entrypoints/train.py \
@@ -273,11 +313,12 @@ elif [ "${MODE}" = "async" ]; then
         "${OPTIMIZER_ARGS[@]}" \
         "${GRPO_ARGS[@]}" \
         "${WANDB_ARGS[@]}" \
+        "${SWANLAB_ARGS[@]}" \
         "${PERF_ARGS[@]}" \
         "${EVAL_ARGS[@]}" \
         "${SGLANG_ARGS[@]}" \
         "${MISC_ARGS[@]}" \
-        2>&1 | tee "qwen3-1.7B-tgsopd-async-${now}.log"
+        2>&1 | tee "qwen3-1p7B-tgsopd-async-${now}.log"
 else
     echo "Unknown MODE: ${MODE}. Use 'sync' or 'async'."
     exit 1
