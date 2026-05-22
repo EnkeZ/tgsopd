@@ -19,11 +19,31 @@ echo "[$now] starting TGSOPD example..."
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 RELAX_DIR="$(cd "${SCRIPT_DIR}/../.." &>/dev/null && pwd)"
 
-# Auto-source local environment when not launched via an external entrypoint
-if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ]; then
+# Auto-source local environment when not launched via an external entrypoint.
+#
+# ⚠️ 重要：scripts/entrypoint/local.sh 在 source 时会 `pkill -9 sglang/ray/python`
+# 然后 `ray start --head` 重启 ray。如果你**已经**在 Terminal 1 启了协调器、
+# Terminal 2 启了教师 SGLang server，会被这套 cleanup 杀掉、ray 也会被重启。
+#
+# 两种工作流：
+#   - 推荐：单脚本启动（什么都不设），协调器 + 教师 SGLang 会在 source local.sh
+#     **之后**由本脚本自动后台启动（不会被误杀）。
+#   - 调试：手动外部启协调器/教师/ray，跑训练时设 KEEP_EXTERNAL_PROCESSES=1
+#     SKIP_AUTO_COORDINATOR=1 SKIP_AUTO_TEACHER=1，跳过 cleanup + 自动启动。
+if [ -z "${RELAX_ENTRYPOINT_MODE:-}" ] && [ -z "${KEEP_EXTERNAL_PROCESSES:-}" ]; then
     if [ -f "${RELAX_DIR}/scripts/entrypoint/local.sh" ]; then
         source "${RELAX_DIR}/scripts/entrypoint/local.sh"
     fi
+elif [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ]; then
+    echo "[TGSOPD] KEEP_EXTERNAL_PROCESSES=1: 跳过 local.sh cleanup + ray start"
+    echo "[TGSOPD] 请确认你已经手动 'ray start --head' 启动 Ray 集群"
+    # 仍需设置 RELAX 路径相关环境变量（local.sh 里也会做这些）
+    export PYTHONUNBUFFERED=1
+    export RELAX="${RELAX:-${RELAX_DIR}}"
+    export MEGATRON="${MEGATRON:-/root/Megatron-LM/}"
+    export PYTHONPATH="${RELAX}:${MEGATRON}:${RELAX}:${PYTHONPATH:-}"
+    export MODEL_CONFIG_DIR="${RELAX_DIR}/scripts/models"
+    export RELAX_ENTRYPOINT_MODE="external"
 fi
 [ -f "${MODEL_CONFIG_DIR:-${RELAX_DIR}/scripts/configs}/qwen3-4B.sh" ] && \
     source "${MODEL_CONFIG_DIR:-${RELAX_DIR}/scripts/configs}/qwen3-4B.sh"
@@ -40,15 +60,11 @@ NUM_ROLLOUT="${NUM_ROLLOUT:=200}"
 TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT:=ipc:///tmp/tgsopd_${SLURM_JOB_ID:-local_$$}.sock}"
 
 # ============================================================================
-# Step 1: 启动 TGSOPD 协调器（另一个 shell 跑）
+# Step 1: 启动 TGSOPD 协调器（默认自动后台启动）
 # ============================================================================
-# 在另一个 terminal 执行：
-#
-#   cd /root/Relax
-#   /usr/bin/python3 examples/tgsopd/start_coordinator.py \\
-#       --endpoint ${TGSOPD_COORD_ENDPOINT}
-#
-# 或者本脚本自动后台 fork（推荐先手动跑，看日志方便）：
+# 默认行为：本脚本自动后台 fork 协调器，日志写到 /tmp/tgsopd_coord_*.log。
+# 如果你想手动外部启（看实时日志方便调试），见 README "调试模式" 一节，
+# 并设置 SKIP_AUTO_COORDINATOR=1 跳过这里。
 if [ -z "$SKIP_AUTO_COORDINATOR" ] && ! pgrep -f "start_coordinator.py.*${TGSOPD_COORD_ENDPOINT}" > /dev/null; then
     echo "[auto-launch] TGSOPD coordinator at ${TGSOPD_COORD_ENDPOINT} (background)"
     nohup /usr/bin/python3 "${RELAX_DIR}/examples/tgsopd/start_coordinator.py" \

@@ -18,23 +18,75 @@
 
 ---
 
-## 启动顺序（3 个进程）
+## 🚀 推荐用法：一行命令启动（默认）
 
-### Terminal 1：启动 TGSOPD 协调器（ZMQ ROUTER）
+```bash
+cd /root/Relax
+bash examples/tgsopd/run-qwen3-1p7B-tgsopd-sglang.sh
+```
 
+**就这么简单。** 协调器 + 教师 SGLang server 会被脚本**自动后台启动**，不用手动开多个 Terminal。
+
+### 后台日志位置
+
+| 进程 | 日志路径 |
+|---|---|
+| TGSOPD 协调器 | `/tmp/tgsopd_coord_<时间戳>.log` |
+| 教师 SGLang server | `/tmp/tgsopd_teacher_<时间戳>.log` |
+| Relax 训练 | `qwen3-1.7B-tgsopd-<时间戳>.log`（前台输出 + tee） |
+
+实时观察：
+```bash
+tail -f /tmp/tgsopd_coord_*.log    # 协调器：每 5 秒打 paired_steps / aborts / active_requests
+tail -f /tmp/tgsopd_teacher_*.log  # 教师 SGLang server 启动 + 处理请求日志
+```
+
+### 关键环境变量（可选覆盖）
+
+```bash
+# 教师 SGLang 配置
+TEACHER_MODEL=/path/to/teacher TEACHER_PORT=30010 TEACHER_TP=2 \
+    bash examples/tgsopd/run-qwen3-1p7B-tgsopd-sglang.sh
+
+# 协调器 endpoint
+TGSOPD_COORD_ENDPOINT=tcp://0.0.0.0:5555 \
+    bash examples/tgsopd/run-qwen3-1p7B-tgsopd-sglang.sh
+```
+
+---
+
+## 🛠️ 调试模式：手动外部启动协调器 / 教师（可选）
+
+> ⚠️ **如果你只是想跑训练，请走"推荐用法"，不要看这一节。**
+>
+> 这一节只适用于"我想前台看协调器实时配对日志 / 我要调试某个 SGLang 异常"等开发场景。
+
+### 问题背景
+
+[`scripts/entrypoint/local.sh:44-53`](../../scripts/entrypoint/local.sh:44-53) 在 source 时会无差别清理所有 ray / python / sglang 进程：
+
+```bash
+pkill -9 sglang
+ray stop --force
+pkill -9 ray
+pkill -9 python
+```
+
+→ 如果你在 Terminal 1+2 手动启了协调器 / 教师 SGLang，再在 Terminal 3 跑训练脚本，**这两个会被 kill 掉、ray 会被重启**。
+
+### 解决方案：`KEEP_EXTERNAL_PROCESSES=1`
+
+设置这个环境变量，跳过 `local.sh` 的清理与 ray 启动：
+
+**Terminal 1（前台跑协调器）**：
 ```bash
 cd /root/Relax
 /usr/bin/python3 examples/tgsopd/start_coordinator.py \
     --endpoint ipc:///tmp/tgsopd.sock
-# 启动后会前台打印 stats（paired_steps / aborts / active_requests），方便观察
-# 跨节点用 tcp://0.0.0.0:5555
 ```
 
-### Terminal 2：启动教师 SGLang server
-
+**Terminal 2（前台跑教师 SGLang server）**：
 ```bash
-# 关键 flag: --enable-custom-logit-processor
-# 关键 env: TGSOPD_COORD_ENDPOINT + TGSOPD_ROLE=teacher
 TGSOPD_COORD_ENDPOINT=ipc:///tmp/tgsopd.sock \
 TGSOPD_ROLE=teacher \
 /usr/bin/python3 -m sglang.launch_server \
@@ -45,22 +97,22 @@ TGSOPD_ROLE=teacher \
     --mem-fraction-static 0.6
 ```
 
-> 教师 SGLang server 启动后，其 sampler 子进程内的 `TGSOPDTeacherLogitProcessor`
-> 实例会通过 env var `TGSOPD_COORD_ENDPOINT` 找到协调器并建立 ZMQ DEALER 连接。
-
-### Terminal 3：启动 Relax 训练
-
+**Terminal 3（必须自己先启 ray，然后跑训练）**：
 ```bash
+ray start --head --num-gpus 8 --disable-usage-stats \
+    --dashboard-host=0.0.0.0 --dashboard-port=8265
+
 cd /root/Relax
-bash examples/tgsopd/run-qwen3-1p7B-tgsopd-sglang.sh
-# 脚本会自动 fork Terminal 1+2（如未启动）+ 启动训练
-# 训练日志：qwen3-1.7B-tgsopd-<时间戳>.log
+KEEP_EXTERNAL_PROCESSES=1 \
+SKIP_AUTO_COORDINATOR=1 \
+SKIP_AUTO_TEACHER=1 \
+TGSOPD_COORD_ENDPOINT=ipc:///tmp/tgsopd.sock \
+TEACHER_PORT=30010 \
+    bash examples/tgsopd/run-qwen3-1p7B-tgsopd-sglang.sh
 ```
 
-> 学生 SGLang server 由 Relax 自动启动（rollout pool），通过
-> [`relax/backends/sglang/sglang_engine.py`](../../relax/backends/sglang/sglang_engine.py)
-> 的 TGSOPD hook 自动加 `--enable-custom-logit-processor` flag + 注入相同的
-> `TGSOPD_COORD_ENDPOINT` env。
+> `KEEP_EXTERNAL_PROCESSES=1` 会让训练脚本跳过 source `local.sh`（不 pkill、不重启 ray）；
+> `SKIP_AUTO_COORDINATOR=1` / `SKIP_AUTO_TEACHER=1` 防止脚本再次后台启动（避免重复）。
 
 ---
 
@@ -100,7 +152,7 @@ bash examples/tgsopd/run-qwen3-1p7B-tgsopd-sglang.sh
 
 | 模块 | OPD-sglang | TGSOPD-sglang | 复用程度 |
 |---|---|---|---|
-| 教师 SGLang server 启动 | 用户脚本独立启 | 同（加 `--enable-custom-logit-processor` flag）| 100% |
+| 教师 SGLang server 启动 | 训练脚本内 `nohup` 启 | 同（脚本内 auto-launch） | 100% |
 | 学生 SGLang server 启动 | Relax 自动 | 同（加 LP hook）| 改 1 行 |
 | 教师 logprob 拿取 | 学生 rollout 完后 HTTP fetch | **fanout 并发拿** | 改 1 处 generate |
 | `teacher_log_probs` 字段 | `sample.teacher_log_probs` | 同（fanout 自动写入） | 100% |
@@ -117,7 +169,12 @@ bash examples/tgsopd/run-qwen3-1p7B-tgsopd-sglang.sh
 - 教师 server 启动时漏了 `--enable-custom-logit-processor`
 - 学生 / 教师 endpoint 不一致
 
-调试：在 Terminal 1 看协调器 log，应该看到 `HELLO from <identity> role=student/teacher` 两次。
+调试：
+```bash
+tail -f /tmp/tgsopd_coord_*.log
+# 应该看到 "HELLO from <identity> role=student" 和 "role=teacher" 两次
+# 5 秒一次的 stats 行里 workers 字段应该有 stu_* 和 tch_* 两类 entry
+```
 
 ### 2. `paired_steps` 增长但 `val-acc` 不变
 
@@ -128,6 +185,14 @@ bash examples/tgsopd/run-qwen3-1p7B-tgsopd-sglang.sh
 
 教师 forward 太慢（教师模型太大 / TP 太小）。增大 `TEACHER_TP` 或减小教师模型。
 fanout 并发本身基本不增加学生 rollout 耗时（asyncio.gather）。
+
+### 4. 重跑前清理残留进程
+
+```bash
+pkill -9 -f start_coordinator.py
+pkill -9 -f "sglang.launch_server.*30010"
+ray stop --force
+```
 
 ---
 
