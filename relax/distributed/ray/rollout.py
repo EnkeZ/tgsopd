@@ -23,6 +23,7 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH, GPU_MEMORY_TYPE_KV_
 
 from relax.backends.sglang.sglang_engine import SGLangEngine
 from relax.engine.rollout.base_types import call_rollout_fn
+from relax.utils import device as device_utils
 from relax.utils import tracking_utils
 from relax.utils.health_monitor import RolloutHealthMonitor
 from relax.utils.http_utils import SLIME_HOST_IP_ENV, _wrap_ipv6, find_available_port, get_host_info, init_http_client
@@ -30,6 +31,7 @@ from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.metric_checker import MetricChecker
 from relax.utils.metrics.metric_utils import (
     compute_pass_rate,
+    compute_rollout_explicit_reward_metrics,
     compute_rollout_step,
     compute_statistics,
     dict_add_prefix,
@@ -467,6 +469,8 @@ class EngineGroup:
                     "SGLANG_ENABLE_STRICT_MEM_CHECK_DURING_IDLE": "false",
                 }.items()
             }
+            if getattr(self.args, "fp16", False):
+                env_vars["SGLANG_MAMBA_CONV_DTYPE"] = "float16"
 
             rollout_engine = RolloutRayActor.options(
                 num_cpus=num_cpus,
@@ -1425,7 +1429,8 @@ class RolloutManager(ReloadableMixin):
             per_replica_pgs = []
             for i in range(request.num_replicas):
                 num_gpus = gpus_per_engine
-                bundles = [{"GPU": 1, "CPU": 1} for _ in range(num_gpus)]
+                accel_resource = device_utils.get_ray_accelerator_name()
+                bundles = [{accel_resource: 1, "CPU": 1} for _ in range(num_gpus)]
                 pg = ray.util.placement_group(bundles, strategy="PACK")
                 per_replica_pgs.append(pg)
 
@@ -2065,13 +2070,14 @@ class RolloutManager(ReloadableMixin):
         )
 
         try:
+            dist_backend = device_utils.get_dist_backend()
             init_seed_ref = seed_engine.init_weights_send_group_for_remote_instance.remote(
                 master_address=master_address,
                 ports=ports_str,
                 group_rank=0,
                 world_size=2,
                 group_name=group_name,
-                backend="nccl",
+                backend=dist_backend,
             )
             init_new_ref = new_engine.init_weights_send_group_for_remote_instance.remote(
                 master_address=master_address,
@@ -2079,7 +2085,7 @@ class RolloutManager(ReloadableMixin):
                 group_rank=1,
                 world_size=2,
                 group_name=group_name,
-                backend="nccl",
+                backend=dist_backend,
             )
             init_results = await asyncio.wait_for(
                 asyncio.gather(init_seed_ref, init_new_ref),
@@ -3408,10 +3414,23 @@ def _start_router(args, *, has_pd_disaggregation: bool = False, force_new: bool 
     if not force_new and args.sglang_router_ip is not None:
         return args.sglang_router_ip, args.sglang_router_port
 
-    if env_overwrite_local_ip := os.getenv(SLIME_HOST_IP_ENV, None):
-        router_ip = _wrap_ipv6(env_overwrite_local_ip)
+    # Determine the bind address (can be 0.0.0.0 / wildcard) and the connection
+    # address (must be a reachable IP for engines).  When SLIME_HOST_IP is set
+    # to a wildcard ("0.0.0.0" / "::") the bind is fine but the wildcard is not
+    # a usable connection target, so fall back to the real local IP for the
+    # cross-node connection.  For any other explicit value (including the
+    # single-node default 127.0.0.1) honor it for both bind and connect so the
+    # two stay consistent.
+    real_local_ip = _wrap_ipv6(get_host_info()[1])
+    env_overwrite_local_ip = os.getenv(SLIME_HOST_IP_ENV, None)
+    if env_overwrite_local_ip:
+        bind_ip = _wrap_ipv6(env_overwrite_local_ip)
+        is_wildcard = env_overwrite_local_ip.strip("[]") in ("0.0.0.0", "::")
+        router_ip = real_local_ip if is_wildcard else bind_ip
     else:
-        router_ip = _wrap_ipv6(get_host_info()[1])
+        bind_ip = real_local_ip
+        router_ip = real_local_ip
+
     if force_new:
         router_port = find_available_port(random.randint(3000, 4000))
     else:
@@ -3426,7 +3445,7 @@ def _start_router(args, *, has_pd_disaggregation: bool = False, force_new: bool 
         from relax.engine.router.router import run_router
 
         router_args = copy.copy(args)
-        router_args.sglang_router_ip = router_ip
+        router_args.sglang_router_ip = bind_ip
         router_args.sglang_router_port = router_port
 
     else:
@@ -3435,7 +3454,7 @@ def _start_router(args, *, has_pd_disaggregation: bool = False, force_new: bool 
         from relax.utils.http_utils import run_router
 
         router_args = RouterArgs.from_cli_args(args, use_router_prefix=True)
-        router_args.host = router_ip
+        router_args.host = bind_ip
         router_args.port = router_port
         router_args.prometheus_port = find_available_port(random.randint(4000, 5000))
         router_args.log_level = "warn"
@@ -3457,7 +3476,7 @@ def _start_router(args, *, has_pd_disaggregation: bool = False, force_new: bool 
     process.start()
     time.sleep(3)
     assert process.is_alive()
-    logger.info(f"Router launched locally at {router_ip}:{router_port}")
+    logger.info(f"Router launched locally at {bind_ip}:{router_port} (connection address: {router_ip})")
 
     return router_ip, router_port
 
@@ -3619,7 +3638,10 @@ def compute_metrics_from_samples(args, samples):
 
     log_dict = {}
     log_dict |= dict_add_prefix(compute_statistics(response_lengths), "response_len/")
+    log_dict |= compute_rollout_explicit_reward_metrics(args, samples)
     log_dict |= _compute_zero_std_metrics(args, samples)
+    log_dict |= _compute_spec_metrics(args, samples)
+    log_dict |= _compute_prefix_cache_metrics(args, samples)
     log_dict |= _compute_reward_cat_metrics(args, samples)
     log_dict["repetition_frac"] = np.mean([int(has_repetition(s.response)) for s in samples]).item()
     log_dict["truncated_ratio"] = np.mean([int(s.status == Sample.Status.TRUNCATED) for s in samples]).item()

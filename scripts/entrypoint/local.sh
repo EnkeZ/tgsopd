@@ -211,6 +211,7 @@ export RELAX_ENTRYPOINT_MODE="local"
 
 # Runtime env for single-node (empty, env inherited from Ray cluster)
 export RUNTIME_ENV_JSON="{
+\"worker_process_setup_hook\": \"relax.utils.logging_utils.install_asyncio_noise_filter\",
 \"env_vars\": {
    \"PYTHONUNBUFFERED\": \"1\",
    \"PYTHONPATH\": \"${PYTHONPATH}\",
@@ -218,7 +219,12 @@ export RUNTIME_ENV_JSON="{
    \"RAY_OVERRIDE_JOB_RUNTIME_ENV\": \"1\",
    \"NCCL_NVLS_ENABLE\": \"${HAS_NVLINK}\",
    \"GLOO_SOCKET_IFNAME\": \"${GLOO_SOCKET_IFNAME:-eno1}\",
-   \"TP_SOCKET_IFNAME\": \"${TP_SOCKET_IFNAME:-${GLOO_SOCKET_IFNAME:-eno1}}\"
+   \"TP_SOCKET_IFNAME\": \"${TP_SOCKET_IFNAME:-${GLOO_SOCKET_IFNAME:-eno1}}\",
+   \"SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK\": \"${SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK:-32}\",
+   \"NVSHMEM_DISABLE_NCCL\": \"${NVSHMEM_DISABLE_NCCL:-1}\",
+   \"SGLANG_HEALTH_CHECK_TIMEOUT\": \"${SGLANG_HEALTH_CHECK_TIMEOUT:-180}\",
+   \"NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME\": \"${NVSHMEM_BOOTSTRAP_UID_SOCK_IFNAME:-${NCCL_SOCKET_IFNAME}}\",
+   \"INDEXER_ROPE_NEOX_STYLE\": \"${INDEXER_ROPE_NEOX_STYLE:-0}\"
 }
 }"
 
