@@ -1504,6 +1504,12 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
                 help="Enable metrics service for centralized metrics collection and reporting",
             )
             parser.add_argument(
+                "--serve-port",
+                type=int,
+                default=8000,
+                help="Ray Serve HTTP port for metrics/rollout/actor APIs (default: 8000)",
+            )
+            parser.add_argument(
                 "--timeline-dump-dir",
                 type=str,
                 default=None,

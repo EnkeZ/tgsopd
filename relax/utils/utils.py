@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import os
+import shutil
 import socket
 from argparse import Namespace
 from pathlib import Path
@@ -250,6 +251,73 @@ def _resolve_to_ip(addr: str) -> str:
         return "127.0.0.1"
 
 
+def _nic_exists(nic: str) -> bool:
+    from pathlib import Path
+
+    if not nic:
+        return False
+    if Path(f"/sys/class/net/{nic}").is_dir():
+        return True
+    import subprocess
+
+    if not shutil.which("ip"):
+        return False
+    try:
+        subprocess.run(["ip", "link", "show", nic], capture_output=True, check=True)
+        return True
+    except (FileNotFoundError, subprocess.CalledProcessError):
+        return False
+
+
+def detect_default_nic() -> str | None:
+    """Return the first usable host NIC for Gloo/NCCL socket binding."""
+    import subprocess
+    from pathlib import Path
+
+    if shutil.which("ip"):
+        for nic in ("eno1", "eno2", "eth0", "ens33", "enp0s31f6", "bond0"):
+            if _nic_exists(nic):
+                return nic
+        try:
+            result = subprocess.run(
+                ["ip", "route", "get", "1.1.1.1"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            parts = result.stdout.split()
+            for i, part in enumerate(parts):
+                if part == "dev" and i + 1 < len(parts):
+                    return parts[i + 1]
+        except (FileNotFoundError, subprocess.CalledProcessError, IndexError):
+            pass
+
+    net_sys = Path("/sys/class/net")
+    if net_sys.is_dir():
+        for nic in ("eno1", "eno2", "eth0", "ens33", "enp0s31f6", "bond0"):
+            if (net_sys / nic).is_dir():
+                return nic
+        for path in sorted(net_sys.iterdir()):
+            name = path.name
+            if name == "lo" or name.startswith(("docker", "br-", "veth")):
+                continue
+            return name
+    return None
+
+
+def _resolve_socket_ifname(env_vars: dict, key: str) -> None:
+    """Ensure *key* points at a NIC that exists on this host."""
+    preferred = os.environ.get(key) or env_vars.get(key)
+    if preferred and _nic_exists(preferred):
+        env_vars[key] = preferred
+        return
+    detected = detect_default_nic()
+    if detected:
+        if preferred and preferred != detected:
+            logger.warning("%s=%s not found on this host, using %s instead", key, preferred, detected)
+        env_vars[key] = detected
+
+
 def post_process_env(args, env):
     """Set and return environment variables required for rollout workers.
 
@@ -264,6 +332,9 @@ def post_process_env(args, env):
     env["env_vars"]["TQ_PRE_ALLOC_SAMPLE_NUM"] = str(args.rollout_batch_size * args.n_samples_per_prompt)
     env["env_vars"]["TQ_ZERO_COPY_SERIALIZATION"] = "true"
     env["env_vars"]["SLIME_HOST_IP"] = _resolve_to_ip(os.getenv("MASTER_ADDR", "127.0.0.1"))
+
+    for key in ("GLOO_SOCKET_IFNAME", "TP_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
+        _resolve_socket_ifname(env["env_vars"], key)
 
     if os.getenv("RAY_DEBUG", "0") == "1":
         env["env_vars"]["RAY_DEBUG_POST_MORTEM"] = "1"
@@ -400,6 +471,19 @@ def process_args(args: Namespace, role: str) -> None:
         args.load = args.ref_load
 
 
+_SERVE_PORT = 8000
+
+
+def set_serve_port(port: int) -> None:
+    """Set the Ray Serve HTTP port used by :func:`get_serve_url`."""
+    global _SERVE_PORT
+    _SERVE_PORT = port
+
+
+def get_serve_port() -> int:
+    return _SERVE_PORT
+
+
 def get_serve_url(route_prefix: str = "") -> str:
     """Return an accessible HTTP URL for the current Ray Serve deployment.
 
@@ -431,7 +515,7 @@ def get_serve_url(route_prefix: str = "") -> str:
     if route_prefix and not route_prefix.startswith("/"):
         route_prefix = "/" + route_prefix
 
-    serve_url = f"http://{head_ip}:{8000}{route_prefix}"
+    serve_url = f"http://{head_ip}:{_SERVE_PORT}{route_prefix}"
     logger.info("Serve URL: %s", serve_url)
     return serve_url
 

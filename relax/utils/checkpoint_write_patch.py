@@ -210,24 +210,41 @@ def patch_checkpoint_write():
     if _patched:
         return
 
-    _patch_write_preloaded_data_multiproc()
+    _patch_write_preloaded_data_parallel()
     _patch_temporal_async_caller()
 
     _patched = True
     logger.info(
-        "Patched FileSystemWriterAsync.write_preloaded_data_multiproc "
-        "and TemporalAsyncCaller.schedule_async_call to avoid fork() with CUDA"
+        "Patched Megatron checkpoint async write paths to avoid fork() with CUDA "
+        "(parallel bucket writer + TemporalAsyncCaller where applicable)"
     )
 
 
-def _patch_write_preloaded_data_multiproc():
-    """Patch ``write_preloaded_data_multiproc`` to use threaded parallel
-    writes."""
+def _patch_write_preloaded_data_parallel():
+    """Patch parallel bucket writer when the legacy fork-based API is present.
+
+    Newer Megatron builds expose ``write_preloaded_data_multithread`` instead of
+    ``write_preloaded_data_multiproc`` and already use threads, so no patch is
+    needed there.
+    """
     from megatron.core.dist_checkpointing.strategies.filesystem_async import FileSystemWriterAsync
 
-    # In Python 3, accessing a @staticmethod via the class returns the
-    # underlying function directly (no descriptor wrapper), so we can
-    # call ``_original_write(...)`` without ``.__func__``.
+    if not hasattr(FileSystemWriterAsync, "write_preloaded_data_multiproc"):
+        if hasattr(FileSystemWriterAsync, "write_preloaded_data_multithread"):
+            logger.info(
+                "FileSystemWriterAsync.write_preloaded_data_multithread already uses threads; "
+                "skipping legacy multiproc patch"
+            )
+        else:
+            logger.warning(
+                "FileSystemWriterAsync has no known parallel write method; "
+                "skipping bucket-writer patch"
+            )
+        return
+
+    # Legacy Megatron: ``write_preloaded_data_multiproc`` forks child processes.
+    # underlying function directly (no descriptor wrapper), so we can call
+    # ``_original_write(...)`` without ``.__func__``.
     _original_write = FileSystemWriterAsync.write_preloaded_data_multiproc
 
     @staticmethod

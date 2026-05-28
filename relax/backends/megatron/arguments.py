@@ -51,6 +51,15 @@ def validate_args(args):
     return args
 
 
+def _normalize_megatron_compat_args(args):
+    """Bridge Megatron-LM API differences between legacy and unified builds."""
+    if not hasattr(args, "norm_epsilon") and hasattr(args, "layernorm_epsilon"):
+        args.norm_epsilon = args.layernorm_epsilon
+    elif not hasattr(args, "layernorm_epsilon") and hasattr(args, "norm_epsilon"):
+        args.layernorm_epsilon = args.norm_epsilon
+    return args
+
+
 def _hf_validate_args(args, hf_config):
     def equal(x, y):
         return x == y
@@ -87,6 +96,8 @@ def _hf_validate_args(args, hf_config):
         ("rope_theta", "rotary_base", equal),
     ]:
         if hasattr(hf_config, hf_config_name):
+            if not hasattr(args, megatron_config_name):
+                continue
             if not compare_fn(getattr(hf_config, hf_config_name), getattr(args, megatron_config_name)):
                 errors.append(
                     f"{hf_config_name} in hf config {getattr(hf_config, hf_config_name)} is not equal to "
@@ -187,6 +198,7 @@ def _derive_cluster_args_from_resource(args):
 def megatron_parse_args(extra_args_provider, skip_hf_validate=False):
     """Parse megatron args, validate HF config, and set defaults."""
     args = _megatron_parse_args(extra_args_provider=extra_args_provider, ignore_unknown_args=True)
+    args = _normalize_megatron_compat_args(args)
 
     if args.hf_checkpoint and not skip_hf_validate:
         hf_config = AutoConfig.from_pretrained(args.hf_checkpoint, trust_remote_code=True)

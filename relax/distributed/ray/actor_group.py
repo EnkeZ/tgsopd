@@ -60,6 +60,9 @@ class RayTrainGroup:
             **self.runtime_env.get("env_vars", {}),
             **self.args.train_env_vars,
         }
+        for key in ("GLOO_SOCKET_IFNAME", "TP_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
+            if key in env_vars:
+                env_vars[key] = os.environ.get(key, env_vars[key])
 
         if self.args.offload_train and self.args.train_backend == "megatron":
             import torch_memory_saver

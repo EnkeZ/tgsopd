@@ -13,7 +13,7 @@ from ray import serve
 from relax.core.controller import Controller
 from relax.utils.arguments import parse_args
 from relax.utils.logging_utils import get_logger
-from relax.utils.utils import post_process_env
+from relax.utils.utils import post_process_env, set_serve_port
 
 
 cur_file_dir = Path(__file__).absolute().parent.parent.parent
@@ -59,13 +59,15 @@ def main(args):
         runtime_env = yaml.safe_load(file)
 
     runtime_env = post_process_env(args, runtime_env)
+    serve_port = getattr(args, "serve_port", 8000)
+    set_serve_port(serve_port)
     if not ray.is_initialized():
         # this is for local ray cluster
         ray.init(runtime_env=runtime_env)
         logger.info("Ray initialized successfully")
         try:
             serve.start(
-                http_options={"host": "0.0.0.0", "port": "8000"},
+                http_options={"host": "0.0.0.0", "port": str(serve_port)},
                 detached=True,
             )
         except RuntimeError:

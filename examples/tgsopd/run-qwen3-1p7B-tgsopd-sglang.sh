@@ -21,6 +21,17 @@ echo "[$now] starting TGSOPD example..."
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 RELAX_DIR="$(cd "${SCRIPT_DIR}/../.." &>/dev/null && pwd)"
 
+# shellcheck source=/dev/null
+source "${RELAX_DIR}/scripts/entrypoint/detect_nic.sh"
+_relax_ensure_socket_ifname
+echo "[TGSOPD] GLOO/TP socket ifname: ${GLOO_SOCKET_IFNAME}"
+
+# 日志目录：容器内 /root/logs/tgsopd 对应宿主机 /mnt/sda/ubuntu/zek/logs/tgsopd
+TGSOPD_LOG_DIR="${TGSOPD_LOG_DIR:-/root/logs/tgsopd}"
+mkdir -p "${TGSOPD_LOG_DIR}"
+export TGSOPD_LOG_DIR
+echo "[TGSOPD] log dir: ${TGSOPD_LOG_DIR}"
+
 # Auto-source local environment when not launched via an external entrypoint.
 #
 # ⚠️ scripts/entrypoint/local.sh 在 source 时会 pkill -9 sglang/ray/python 然后重启 ray。
@@ -40,13 +51,23 @@ elif [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ]; then
     echo "[TGSOPD] 请确认你已经手动 'ray start --head' 启动 Ray 集群"
     export PYTHONUNBUFFERED=1
     export RELAX="${RELAX:-${RELAX_DIR}}"
-    export MEGATRON="${MEGATRON:-/root/Megatron-LM/}"
-    export PYTHONPATH="${RELAX}:${MEGATRON}:${RELAX}:${PYTHONPATH:-}"
+    # shellcheck source=/dev/null
+    source "${RELAX_DIR}/scripts/entrypoint/prepare_megatron_unified.sh"
+    export MEGATRON="${MEGATRON:-${MODEL_DIR:-/workspace}/Megatron-LM-unified}"
+    relax_prepare_megatron_unified "${MEGATRON}" || exit 1
+    export PYTHONPATH="$(relax_megatron_pythonpath "${RELAX}" "${MEGATRON}")"
     export MODEL_CONFIG_DIR="${RELAX_DIR}/scripts/models"
     export RELAX_ENTRYPOINT_MODE="external"
 fi
-[ -f "${MODEL_CONFIG_DIR:-${RELAX_DIR}/scripts/configs}/qwen3-4B.sh" ] && \
-    source "${MODEL_CONFIG_DIR:-${RELAX_DIR}/scripts/configs}/qwen3-4B.sh"
+
+MODEL_CONFIG_FILE="${MODEL_CONFIG_FILE:-${MODEL_CONFIG_DIR:-${RELAX_DIR}/scripts/models}/qwen3-1.7B.sh}"
+if [ -f "${MODEL_CONFIG_FILE}" ]; then
+    # shellcheck source=/dev/null
+    source "${MODEL_CONFIG_FILE}"
+else
+    echo "ERROR: MODEL_CONFIG_FILE not found: ${MODEL_CONFIG_FILE}"
+    exit 1
+fi
 
 PROJECT_NAME="${PROJECT_NAME:=Relax/dev/tgsopd}"
 
@@ -67,6 +88,18 @@ MAX_RESP_LENGTH="${MAX_RESP_LENGTH:-7168}"
 MAX_VAL_RESP_LENGTH="${MAX_VAL_RESP_LENGTH:-31744}"
 MINI_BATCH_SIZE="${MINI_BATCH_SIZE:-64}"     # rollout-batch-size
 N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-4}"  # 对齐 N_RESPONSES=4
+# Megatron 要求 global_batch_size % (micro_batch_size * dp_size) == 0
+# OPD 原版 4 卡时 global=128 可行；3 卡学生时需向下对齐到 dp 的倍数（128→126）
+STUDENT_GPUS="${STUDENT_GPUS:-3}"
+_RAW_GLOBAL_BATCH="${GLOBAL_BATCH_SIZE:-$((MINI_BATCH_SIZE * 2))}"
+GLOBAL_BATCH_SIZE=$(( (_RAW_GLOBAL_BATCH / STUDENT_GPUS) * STUDENT_GPUS ))
+if [ "${GLOBAL_BATCH_SIZE}" -lt "${STUDENT_GPUS}" ]; then
+    GLOBAL_BATCH_SIZE="${STUDENT_GPUS}"
+fi
+if [ "${GLOBAL_BATCH_SIZE}" -ne "${_RAW_GLOBAL_BATCH}" ]; then
+    echo "[TGSOPD] global-batch-size ${_RAW_GLOBAL_BATCH} 不能被 STUDENT_GPUS=${STUDENT_GPUS} 整除，调整为 ${GLOBAL_BATCH_SIZE}"
+fi
+export GLOBAL_BATCH_SIZE
 TEMPERATURE="${TEMPERATURE:-1.0}"
 TEACHER_TEMPERATURE="${TEACHER_TEMPERATURE:-1.0}"
 LOG_PROB_TOP_K="${LOG_PROB_TOP_K:-16}"       # 对齐 OPD 默认 16
@@ -89,9 +122,9 @@ if [ -z "$SKIP_AUTO_COORDINATOR" ] && ! pgrep -f "start_coordinator.py.*${TGSOPD
     echo "[auto-launch] TGSOPD coordinator at ${TGSOPD_COORD_ENDPOINT} (background)"
     nohup /usr/bin/python3 "${RELAX_DIR}/examples/tgsopd/start_coordinator.py" \
         --endpoint "${TGSOPD_COORD_ENDPOINT}" \
-        > "/tmp/tgsopd_coord_${now}.log" 2>&1 &
+        > "${TGSOPD_LOG_DIR}/tgsopd_coord_${now}.log" 2>&1 &
     COORD_PID=$!
-    echo "[auto-launch] coordinator PID=${COORD_PID}, log=/tmp/tgsopd_coord_${now}.log"
+    echo "[auto-launch] coordinator PID=${COORD_PID}, log=${TGSOPD_LOG_DIR}/tgsopd_coord_${now}.log"
     sleep 2
 fi
 
@@ -102,8 +135,23 @@ TEACHER_HOST="${TEACHER_HOST:-127.0.0.1}"
 TEACHER_PORT="${TEACHER_PORT:-30010}"
 TEACHER_TP="${TEACHER_TP:-1}"   # 对齐：1.5B 不需要 TP=2
 
+# SGLang attention 后端：flashinfer（默认，需 flashinfer 版本匹配）| triton（不依赖 flashinfer）
+SGLANG_ATTENTION_BACKEND="${SGLANG_ATTENTION_BACKEND:-flashinfer}"
+case "${SGLANG_ATTENTION_BACKEND}" in
+    flashinfer|triton) ;;
+    *)
+        echo "ERROR: SGLANG_ATTENTION_BACKEND 只能是 flashinfer 或 triton，当前: ${SGLANG_ATTENTION_BACKEND}"
+        exit 1
+        ;;
+esac
+TEACHER_SGLANG_EXTRA_ARGS=(--attention-backend "${SGLANG_ATTENTION_BACKEND}")
+# triton attention 时，采样层也改用 pytorch，避免仍触发 flashinfer 版本检查
+if [ "${SGLANG_ATTENTION_BACKEND}" = "triton" ]; then
+    TEACHER_SGLANG_EXTRA_ARGS+=(--sampling-backend pytorch)
+fi
+
 if [ -z "$SKIP_AUTO_TEACHER" ] && ! nc -z "${TEACHER_HOST}" "${TEACHER_PORT}" 2>/dev/null; then
-    echo "[auto-launch] teacher SGLang server at ${TEACHER_HOST}:${TEACHER_PORT} (tp=${TEACHER_TP}, background)"
+    echo "[auto-launch] teacher SGLang server at ${TEACHER_HOST}:${TEACHER_PORT} (tp=${TEACHER_TP}, attention=${SGLANG_ATTENTION_BACKEND}, background)"
     # 关键 env：让教师 SGLang 子进程内的 LP 知道协调器 endpoint + role
     TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT}" \
     TGSOPD_ROLE=teacher \
@@ -113,9 +161,10 @@ if [ -z "$SKIP_AUTO_TEACHER" ] && ! nc -z "${TEACHER_HOST}" "${TEACHER_PORT}" 2>
         --tp-size "${TEACHER_TP}" \
         --port "${TEACHER_PORT}" \
         --mem-fraction-static 0.6 \
-        > "/tmp/tgsopd_teacher_${now}.log" 2>&1 &
+        "${TEACHER_SGLANG_EXTRA_ARGS[@]}" \
+        > "${TGSOPD_LOG_DIR}/tgsopd_teacher_${now}.log" 2>&1 &
     TEACHER_PID=$!
-    echo "[auto-launch] teacher PID=${TEACHER_PID}, log=/tmp/tgsopd_teacher_${now}.log"
+    echo "[auto-launch] teacher PID=${TEACHER_PID}, log=${TGSOPD_LOG_DIR}/tgsopd_teacher_${now}.log"
 
     echo "[auto-launch] waiting for teacher server healthy..."
     for i in {1..60}; do
@@ -152,7 +201,7 @@ ROLLOUT_ARGS=(
     --rollout-max-response-len "${MAX_RESP_LENGTH}"       # 对齐 MAX_RESP_LENGTH=7168
     --rollout-temperature "${TEMPERATURE}"               # 对齐 TEMPERATURE=1.0
 
-    --global-batch-size "$((MINI_BATCH_SIZE * 2))"        # OPD 没显式 global，按 mini*2 默认
+    --global-batch-size "${GLOBAL_BATCH_SIZE}"
     --balance-data
     --use-fault-tolerance
 )
@@ -230,12 +279,20 @@ OPTIMIZER_ARGS=(
 SGLANG_ARGS=(
     --rollout-num-gpus-per-engine 1
     --sglang-mem-fraction-static 0.8
+    --sglang-attention-backend "${SGLANG_ATTENTION_BACKEND}"
 )
+if [ "${SGLANG_ATTENTION_BACKEND}" = "triton" ]; then
+    SGLANG_ARGS+=(--sglang-sampling-backend pytorch)
+fi
 
 EXPERIMENT_NAME="qwen3-1p7B-tgsopd-${now}"
+# Ray Serve 默认 8000；宿主机 Jitsi 等常占用该端口，可通过 SERVE_PORT 覆盖
+SERVE_PORT="${SERVE_PORT:-18080}"
+echo "[TGSOPD] Ray Serve port: ${SERVE_PORT}"
 WANDB_ARGS=(
     --use-clearml
     --use-metrics-service
+    --serve-port "${SERVE_PORT}"
     --tb-project-name "${PROJECT_NAME}"
     --tb-experiment-name "${EXPERIMENT_NAME}"
 )
@@ -273,7 +330,7 @@ echo "[$(date)] starting Relax training (use-tgsopd=True)..."
 MODE=${MODE:-"sync"}
 # 对齐 OPD trainer.n_gpus_per_node=4：actor + rollout colocate 在 4 张卡上
 # 剩下的 GPU 给教师 SGLang server（1.5B 教师 TP=1 用 1 张卡）
-STUDENT_GPUS="${STUDENT_GPUS:-4}"
+STUDENT_GPUS="${STUDENT_GPUS:-3}"
 
 if [ "${MODE}" = "sync" ]; then
     ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
@@ -295,7 +352,7 @@ if [ "${MODE}" = "sync" ]; then
         "${EVAL_ARGS[@]}" \
         "${SGLANG_ARGS[@]}" \
         "${MISC_ARGS[@]}" \
-        2>&1 | tee "qwen3-1p7B-tgsopd-${now}.log"
+        2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-${now}.log"
 elif [ "${MODE}" = "async" ]; then
     ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
         -- python3 relax/entrypoints/train.py \
@@ -318,7 +375,7 @@ elif [ "${MODE}" = "async" ]; then
         "${EVAL_ARGS[@]}" \
         "${SGLANG_ARGS[@]}" \
         "${MISC_ARGS[@]}" \
-        2>&1 | tee "qwen3-1p7B-tgsopd-async-${now}.log"
+        2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-async-${now}.log"
 else
     echo "Unknown MODE: ${MODE}. Use 'sync' or 'async'."
     exit 1

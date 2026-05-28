@@ -50,5 +50,8 @@ tensorboard_log
 *.log
 *.out
 
+# Local secrets (API keys) for example scripts
+examples/tgsopd/secrets.env
+
 # .github
 .github/copilot-instructions.md

@@ -20,7 +20,7 @@ from relax.utils.async_utils import run
 from relax.utils.health_system import HealthManager
 from relax.utils.logging_utils import get_logger
 from relax.utils.misc import load_function
-from relax.utils.utils import compute_dp_size, recovery_load_path
+from relax.utils.utils import compute_dp_size, recovery_load_path, set_serve_port
 
 
 logger = get_logger(__name__)
@@ -35,6 +35,7 @@ def register_extra_roles(config, algo: dict) -> list[str]:
 class Controller:
     def __init__(self, config: Namespace, runtime_env: dict = None) -> None:
         self.config = config
+        set_serve_port(getattr(config, "serve_port", 8000))
         self.serve_dict = {}
         # Initialize health management system
         self.runtime_env = runtime_env
@@ -355,8 +356,9 @@ class Controller:
             error_traceback = traceback.format_exc()
 
             # Send to metrics service
+            serve_port = getattr(self.config, "serve_port", 8000)
             response = requests.post(
-                "http://localhost:8000/metrics/log_error",
+                f"http://localhost:{serve_port}/metrics/log_error",
                 json={"error_message": error_message, "error_traceback": error_traceback},
                 timeout=5.0,
             )
@@ -683,14 +685,15 @@ class Controller:
         # --- 1.7 Re-initialize Ray and Ray Serve (same as train.py) ---
         ray.init(runtime_env=runtime_env)
         logger.info("[Global Restart] Ray re-initialized")
+        serve_port = getattr(self.config, "serve_port", 8000)
         try:
             serve.start(
-                http_options={"host": "0.0.0.0", "port": "8000"},
+                http_options={"host": "0.0.0.0", "port": str(serve_port)},
                 detached=True,
             )
         except RuntimeError:
             pass
-        logger.info("[Global Restart] Ray Serve re-started")
+        logger.info("[Global Restart] Ray Serve re-started on port %s", serve_port)
 
         # =====================================================================
         # Phase 2: Re-initialize from zero by calling __init__
