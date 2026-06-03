@@ -68,6 +68,15 @@ def validate_args(args):
     return args
 
 
+def _normalize_megatron_compat_args(args):
+    """Bridge Megatron-LM API differences between legacy and Megatron-Bridge builds."""
+    if not hasattr(args, "norm_epsilon") and hasattr(args, "layernorm_epsilon"):
+        args.norm_epsilon = args.layernorm_epsilon
+    elif not hasattr(args, "layernorm_epsilon") and hasattr(args, "norm_epsilon"):
+        args.layernorm_epsilon = args.norm_epsilon
+    return args
+
+
 def _has_dense_moe_layers(args):
     moe_layer_freq = getattr(args, "moe_layer_freq", None)
     if moe_layer_freq is None:

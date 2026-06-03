@@ -31,6 +31,7 @@ from __future__ import annotations
 import logging
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Tuple
 
@@ -264,7 +265,7 @@ class _DealerChannel:
         poller.register(self._sock, zmq.POLLIN)
         while not self._stop_flag.is_set():
             try:
-                events = dict(poller.poll(200))
+                events = dict(poller.poll(10))
             except zmq.ZMQError:
                 break
             if self._sock not in events:
@@ -357,6 +358,30 @@ class _DealerChannel:
             except Exception as e:
                 logger.warning(f"[TGSOPD][{self.role}] _send_nowait failed: {e}")
 
+    def _wait_all_slots(self, slots: Sequence[tuple]) -> List[dict]:
+        """Wait for multiple reply slots concurrently (batch-safe, lower tail latency)."""
+        if len(slots) == 1:
+            req_id, slot = slots[0]
+            return [self._wait_slot(req_id, slot)]
+
+        replies: List[Optional[dict]] = [None] * len(slots)
+        first_error: Optional[BaseException] = None
+        with ThreadPoolExecutor(max_workers=len(slots)) as pool:
+            futures = {
+                pool.submit(self._wait_slot, req_id, slot): idx
+                for idx, (req_id, slot) in enumerate(slots)
+            }
+            for fut in as_completed(futures):
+                idx = futures[fut]
+                try:
+                    replies[idx] = fut.result()
+                except BaseException as e:
+                    if first_error is None:
+                        first_error = e
+        if first_error is not None:
+            raise first_error
+        return replies  # type: ignore[return-value]
+
 
 class StudentChannel(_DealerChannel):
     """学生侧通道：每步上报学生上一步采到的 token，拿教师 top-k。
@@ -393,10 +418,11 @@ class StudentChannel(_DealerChannel):
         for req_id, last_tok, step in items:
             slot = self._send_async(req_id, encode_student_step(req_id, last_tok, step))
             slots.append((req_id, slot))
-        # 2) 批量 wait
         out: List[TopKPayload] = []
-        for req_id, slot in slots:
-            reply = self._wait_slot(req_id, slot)
+        for req_id, reply in zip(
+            (req_id for req_id, _, _ in items),
+            self._wait_all_slots(slots),
+        ):
             out.append(self._decode_topk_reply(req_id, reply))
         return out
 
@@ -439,7 +465,9 @@ class TeacherChannel(_DealerChannel):
             slot = self._send_async(req_id, encode_teacher_step(req_id, ids, lps, step))
             slots.append((req_id, slot))
         out: List[Tuple[int, bool]] = []
-        for req_id, slot in slots:
-            reply = self._wait_slot(req_id, slot)
+        for req_id, reply in zip(
+            (req_id for req_id, _, _, _ in items),
+            self._wait_all_slots(slots),
+        ):
             out.append(self._decode_forced_reply(req_id, reply))
         return out

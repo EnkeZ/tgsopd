@@ -2,6 +2,7 @@
 
 import wandb
 
+from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.adapters.apprise import _AppriseAdapter
 from relax.utils.metrics.adapters.clearml import _ClearMLAdapter
 from relax.utils.metrics.adapters.tensorboard import _TensorboardAdapter
@@ -12,6 +13,10 @@ from relax.utils.metrics.adapters.swanlab import (
 )
 from relax.utils.metrics.adapters.wandb import init_wandb_primary, init_wandb_secondary
 from relax.utils.metrics.metrics_service_adapter import get_metrics_service_adapter, init_metrics_service_adapter
+from relax.utils.metrics.client import get_metrics_client
+
+
+logger = get_logger(__name__)
 
 
 def init_tracking(args, primary: bool = True, **kwargs):
@@ -68,6 +73,26 @@ def flush_metrics(args, step: int):
         adapter = get_metrics_service_adapter()
         if adapter:
             return adapter.flush(step)
+    return True
+
+
+def finish_metrics_service(args, timeout: float = 120.0) -> bool:
+    """Finish cloud tracking via MetricsService before Ray Serve shutdown."""
+    if not getattr(args, "use_metrics_service", False):
+        return True
+
+    from relax.utils.utils import get_serve_url
+
+    client = get_metrics_client(get_serve_url(route_prefix="/metrics"))
+    result = client.finish_tracking(timeout=timeout)
+    if result.get("status") != "success":
+        logger.warning(f"MetricsService finish failed: {result.get('message')}")
+        return False
+
+    swanlab_logdir = result.get("swanlab_logdir")
+    if swanlab_logdir and not getattr(args, "swanlab_run_logdir", None):
+        args.swanlab_run_logdir = swanlab_logdir
+    logger.info(f"MetricsService finish completed: {result.get('results', {})}")
     return True
 
 

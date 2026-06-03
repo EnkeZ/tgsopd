@@ -141,42 +141,39 @@ async def generate_with_teacher_fanout(
 ):
     """并发跑学生 + 教师 generate，返回 ``(student_output, teacher_output)``。
 
-    Args:
-        student_post_coro: 学生的 ``await post(url, payload, headers=headers)``
-            协程对象（caller 应当用 :func:`asyncio.ensure_future` 包好或直接传入）。
-        args, sample, student_payload, headers: 用于构造教师请求。
-
-    Returns:
-        ``(student_output, teacher_output)``。教师 output 可能为 None（fanout 失败/未启用），
-        调用方应据此决定是否抽取 ``teacher_log_probs`` 写到 sample。
-
-    用法（在 sglang_rollout.generate 内部）::
-
-        if has_tgsopd_teacher(args):
-            student_coro = post(student_url, payload, headers=headers)
-            output, teacher_output = await generate_with_teacher_fanout(
-                student_coro, args, sample, payload, headers
-            )
-            if teacher_output is not None:
-                extract_teacher_data_to_sample(
-                    sample, teacher_output, response_length, top_k=args.tgsopd_top_k,
-                )
-        else:
-            output = await post(student_url, payload, headers=headers)
+    学生完成后立即 ``notify_eos``，避免教师 LP 在学生已结束时逐步 30s 超时。
     """
     teacher_task = asyncio.ensure_future(
         fanout_teacher_request(args, sample, student_payload, headers)
     )
-    # 学生与教师并发跑
     try:
-        student_output, teacher_output = await asyncio.gather(
-            student_post_coro, teacher_task
-        )
+        student_output = await student_post_coro
     except Exception:
-        # 学生失败 → 取消教师任务，避免占用 SGLang 槽位
         if not teacher_task.done():
             teacher_task.cancel()
         raise
+
+    req_id = None
+    if hasattr(sample, "metadata") and isinstance(sample.metadata, dict):
+        req_id = sample.metadata.get("tgsopd_req_id")
+    if not req_id:
+        req_id = getattr(sample, "session_id", None)
+    if req_id:
+        from relax.algorithms.tgsopd.sglang_integration import notify_tgsopd_student_finished
+
+        notify_tgsopd_student_finished(args, str(req_id))
+
+    drain_s = float(getattr(args, "tgsopd_teacher_drain_timeout_s", 60.0))
+    try:
+        teacher_output = await asyncio.wait_for(teacher_task, timeout=drain_s)
+    except asyncio.TimeoutError:
+        logger.warning(
+            f"[TGSOPD][fanout] teacher drain timeout ({drain_s}s) after student finished"
+        )
+        teacher_task.cancel()
+        teacher_output = None
+    except asyncio.CancelledError:
+        teacher_output = None
     return student_output, teacher_output
 
 

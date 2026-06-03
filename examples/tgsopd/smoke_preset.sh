@@ -1,0 +1,100 @@
+#!/bin/bash
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+#
+# TGSOPD 极速冒烟预设。由 start_all.sh 与 run-qwen3-1p7B-tgsopd-sglang.sh 共同 source。
+#
+# SMOKE=1 时 **强制** GPU/batch/eval 拓扑；下列变量可在命令行覆盖（无需 SMOKE_ALLOW_OVERRIDE）：
+#   SGLANG_ATTENTION_BACKEND=fa3|triton|flashinfer
+#   MAX_RESP_LENGTH / NUM_ROLLOUT
+
+# shellcheck disable=SC2034
+relax_tgsopd_apply_smoke_preset() {
+    # 在强制写入前捕获 CLI 覆盖（必须在 start_all 正式默认值之前调用，或 run 脚本超参默认值之前）
+    local _cli_backend="${SGLANG_ATTENTION_BACKEND:-}"
+    local _cli_max_resp="${MAX_RESP_LENGTH:-}"
+    local _cli_num_rollout="${NUM_ROLLOUT:-}"
+
+    export SMOKE=1
+    export SKIP_ALL_EVAL=1
+    export SKIP_EVAL_BEFORE_TRAIN=1
+
+    # 核心拓扑：始终强制（1 学生 GPU + 1 教师 GPU，避免 3 卡 + rbs=63）
+    export NUM_GPUS=2
+    export STUDENT_GPUS=1
+    export TEACHER_GPU_ID=1
+    export MINI_BATCH_SIZE=1
+    export GLOBAL_BATCH_SIZE=1
+    export N_SAMPLES_PER_PROMPT=1
+    export MAX_RESP_LENGTH=64
+    export NUM_ROLLOUT=1
+    export SWANLAB_RUN_SUFFIX="${SWANLAB_RUN_SUFFIX:-smoke}"
+    export TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-3000}"
+
+    # 可选 CLI 覆盖（不影响 GPU/batch 拓扑）
+    case "${_cli_backend}" in
+        triton|fa3|flashinfer)
+            export SGLANG_ATTENTION_BACKEND="${_cli_backend}"
+            ;;
+        "")
+            export SGLANG_ATTENTION_BACKEND=triton
+            ;;
+        *)
+            echo "WARNING: [SMOKE] 未知 SGLANG_ATTENTION_BACKEND=${_cli_backend}，回退 triton"
+            export SGLANG_ATTENTION_BACKEND=triton
+            ;;
+    esac
+
+    if [ -n "${_cli_max_resp}" ]; then
+        export MAX_RESP_LENGTH="${_cli_max_resp}"
+    fi
+    if [ -n "${_cli_num_rollout}" ]; then
+        export NUM_ROLLOUT="${_cli_num_rollout}"
+    fi
+}
+
+relax_tgsopd_smoke_validate() {
+    [ "${SMOKE:-0}" = "1" ] || return 0
+
+    local train_iters
+    train_iters=$(( NUM_ROLLOUT * MINI_BATCH_SIZE * N_SAMPLES_PER_PROMPT / GLOBAL_BATCH_SIZE ))
+    echo "[TGSOPD][SMOKE] student_gpus=${STUDENT_GPUS} rbs=${MINI_BATCH_SIZE} gbs=${GLOBAL_BATCH_SIZE} num_rollout=${NUM_ROLLOUT} max_resp=${MAX_RESP_LENGTH} backend=${SGLANG_ATTENTION_BACKEND} train_iters=${train_iters}"
+
+    if [ "${STUDENT_GPUS}" != "1" ] || [ "${MINI_BATCH_SIZE}" != "1" ] || [ "${GLOBAL_BATCH_SIZE}" != "1" ]; then
+        echo "ERROR: [SMOKE] GPU/batch 未对齐（期望 student=1 rbs=1 gbs=1）。"
+        echo "       请使用: SMOKE=1 bash examples/tgsopd/start_all.sh"
+        echo "       勿只 export 部分变量；勿混用正式训练默认值。"
+        return 1
+    fi
+    if [ "${train_iters}" -lt 1 ]; then
+        echo "ERROR: [SMOKE] train_iters=${train_iters} < 1（num_rollout×rbs×ns//gbs 须 ≥ 1）"
+        return 1
+    fi
+    case "${SGLANG_ATTENTION_BACKEND}" in
+        triton|fa3|flashinfer) ;;
+        *)
+            echo "ERROR: [SMOKE] 无效 SGLANG_ATTENTION_BACKEND=${SGLANG_ATTENTION_BACKEND}"
+            return 1
+            ;;
+    esac
+    return 0
+}
+
+# 检测「像冒烟但没开 SMOKE=1」的手动 env，避免误跑 eval / 3 卡正式配置
+relax_tgsopd_warn_partial_smoke_env() {
+    [ "${SMOKE:-0}" = "1" ] && return 0
+
+    local looks_like_smoke=0
+    if [ "${NUM_ROLLOUT:-}" = "1" ] && [ "${MAX_RESP_LENGTH:-7168}" -le 128 ]; then
+        looks_like_smoke=1
+    fi
+    if [ "${MINI_BATCH_SIZE:-64}" -le 3 ] && [ "${N_SAMPLES_PER_PROMPT:-4}" = "1" ]; then
+        looks_like_smoke=1
+    fi
+
+    if [ "${looks_like_smoke}" -eq 1 ]; then
+        echo "⚠ 检测到部分冒烟参数（如 NUM_ROLLOUT=1 / MAX_RESP_LENGTH≤128），但未设置 SMOKE=1。"
+        echo "  当前 STUDENT_GPUS=${STUDENT_GPUS:-?} MINI_BATCH_SIZE=${MINI_BATCH_SIZE:-?} 可能仍是正式训练默认值。"
+        echo "  请改用: SMOKE=1 bash examples/tgsopd/start_all.sh"
+        echo "  或: SMOKE=1 SGLANG_ATTENTION_BACKEND=fa3 bash examples/tgsopd/start_all.sh"
+    fi
+}

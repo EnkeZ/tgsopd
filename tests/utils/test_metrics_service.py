@@ -106,6 +106,25 @@ class TestMetricsClient(unittest.TestCase):
         mock_post.assert_not_called()
         self.assertEqual(self.client.get_buffered_metrics_count(step=2), 3)
 
+    @patch("requests.post")
+    def test_finish_tracking(self, mock_post):
+        """Test finish_tracking calls MetricsService /finish."""
+        mock_response = Mock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {
+            "status": "success",
+            "results": {"swanlab": "success"},
+            "swanlab_logdir": "/tmp/swanlog/run-test",
+        }
+        mock_post.return_value = mock_response
+
+        result = self.client.finish_tracking(timeout=30.0)
+
+        self.assertEqual(result["status"], "success")
+        mock_post.assert_called_once()
+        call_args = mock_post.call_args
+        self.assertIn("/finish", call_args[0][0])
+
     def test_clear_buffer(self):
         """Test clearing the buffer."""
         # Add some metrics

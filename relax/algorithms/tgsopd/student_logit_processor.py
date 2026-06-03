@@ -46,6 +46,12 @@ import torch
 # SGLang server 进程内使用，所以这是预期行为。
 from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
 
+from relax.algorithms.tgsopd.tgsopd_utils import (
+    get_step_timeout_ms,
+    resolve_eos_token_id,
+    resolve_tgsopd_req_id,
+)
+
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("TGSOPD_LOG_LEVEL", "WARN"))
 
@@ -85,6 +91,9 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
     _channel = None
     _channel_lock = threading.Lock()
     _worker_id_counter = 0
+    _warned_skip_no_req_id = False
+    _eos_notified: set[str] = set()
+    _eos_notified_lock = threading.Lock()
 
     @classmethod
     def _get_channel(cls):
@@ -106,7 +115,11 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
                 )
             worker_id = f"stu_pid{os.getpid()}_n{cls._worker_id_counter}"
             cls._worker_id_counter += 1
-            ch = StudentChannel(endpoint, worker_id=worker_id, timeout_ms=30000)
+            ch = StudentChannel(
+                endpoint,
+                worker_id=worker_id,
+                timeout_ms=get_step_timeout_ms(),
+            )
             ch.connect()
             cls._channel = ch
             logger.warning(
@@ -114,6 +127,17 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
                 f"endpoint={endpoint}"
             )
         return cls._channel
+
+    @classmethod
+    def _mark_eos_once(cls, ch, req_id: str) -> None:
+        with cls._eos_notified_lock:
+            if req_id in cls._eos_notified:
+                return
+            cls._eos_notified.add(req_id)
+        try:
+            ch.notify_eos(req_id)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[TGSOPD][student-lp] notify_eos failed req={req_id}: {e}")
 
     def __call__(
         self,
@@ -151,7 +175,7 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
         for i, param in enumerate(custom_param_list):
             if param is None:
                 continue
-            req_id = param.get("tgsopd_req_id")
+            req_id = resolve_tgsopd_req_id(param)
             if req_id is None:
                 continue
             req = param.get("__req__")
@@ -159,10 +183,20 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
             step = len(output_ids)
             last_tok = output_ids[-1] if output_ids else -1  # NO_LAST_TOK = -1
             items.append((req_id, int(last_tok), int(step)))
-            eos_per_row.append(int(param.get("eos_token_id", 0)))
+            eos_per_row.append(resolve_eos_token_id(param))
             row_indices.append(i)
 
         if not items:
+            if (
+                not self.__class__._warned_skip_no_req_id
+                and any(p is not None for p in custom_param_list)
+            ):
+                self.__class__._warned_skip_no_req_id = True
+                logger.warning(
+                    "[TGSOPD][student-lp] batch_exchange skipped: no tgsopd_req_id "
+                    "in custom_params (router may drop sampling_params.custom_params; "
+                    "ensure payload rid is set and SGLang Req patch is active)"
+                )
             return logits
 
         # 2. 一次性批量 RPC：发送 + 等回包
@@ -170,24 +204,27 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
             payloads = ch.batch_exchange(items)
         except TimeoutError as e:
             logger.warning(f"[TGSOPD][student-lp] batch_exchange timeout: {e}")
-            # 兜底：所有行强制 EOS
+            for req_id, _, _ in items:
+                self._mark_eos_once(ch, req_id)
             for i, eos in zip(row_indices, eos_per_row):
                 self._force_eos(logits, i, eos)
             return logits
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[TGSOPD][student-lp] batch_exchange error: {e}")
+            for req_id, _, _ in items:
+                self._mark_eos_once(ch, req_id)
             for i, eos in zip(row_indices, eos_per_row):
                 self._force_eos(logits, i, eos)
             return logits
 
         # 3. 对每行 mask logits 到 top-K 内
-        vocab_size = logits.size(-1)
-        for row, payload, eos in zip(row_indices, payloads, eos_per_row):
+        req_ids_in_batch = [req_id for req_id, _, _ in items]
+        for row, payload, eos, req_id in zip(row_indices, payloads, eos_per_row, req_ids_in_batch):
             if not payload.top_k_ids:
-                # 收到 ABORT 或空 top-K → 强制 EOS
+                self._mark_eos_once(ch, req_id)
                 self._force_eos(logits, row, eos)
                 continue
-            self._mask_to_topk(logits, row, payload.top_k_ids, vocab_size, eos)
+            self._mask_to_topk(logits, row, payload.top_k_ids, eos)
 
         return logits
 
@@ -199,26 +236,20 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
         logits: torch.Tensor,
         row: int,
         top_k_ids: List[int],
-        vocab_size: int,
         eos_token_id: int,
     ):
-        """把 logits[row] 中不在 top_k_ids 的位置设为 -inf。
-
-        兜底：始终保留 ``eos_token_id`` 在 allow set 内，避免极端情况下
-        sampler 拿到全 -inf。
-        """
-        mask = torch.full(
-            (vocab_size,), float("-inf"),
-            device=logits.device, dtype=logits.dtype,
-        )
-        # 用 tensor 化 + index_fill_ 比 Python list 循环快一点
-        idx = torch.tensor(top_k_ids, dtype=torch.long, device=logits.device)
-        mask.index_fill_(0, idx, 0.0)
-        # 兜底 EOS
-        if 0 <= eos_token_id < vocab_size:
-            mask[eos_token_id] = max(mask[eos_token_id].item(), 0.0)
-        # 加上 mask（top-K 位置不变，其他位置变 -inf）
-        logits[row] = logits[row] + mask
+        """把 logits[row] 中不在 top_k_ids 的位置设为 -inf。"""
+        allow = {int(t) for t in top_k_ids}
+        if 0 <= eos_token_id < logits.size(-1):
+            allow.add(int(eos_token_id))
+        if not allow:
+            TGSOPDStudentLogitProcessor._force_eos(logits, row, eos_token_id)
+            return
+        idx = torch.tensor(sorted(allow), dtype=torch.long, device=logits.device)
+        row_logits = logits[row]
+        kept = row_logits.index_select(0, idx).clone()
+        row_logits.fill_(float("-inf"))
+        row_logits.index_copy_(0, idx, kept)
 
     @staticmethod
     def _force_eos(logits: torch.Tensor, row: int, eos_token_id: int):

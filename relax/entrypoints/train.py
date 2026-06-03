@@ -26,6 +26,8 @@ if _telemetry_hook:
 from relax.core.controller import Controller  # noqa: E402
 from relax.utils.arguments import parse_args  # noqa: E402
 from relax.utils.logging_utils import get_logger  # noqa: E402
+from relax.utils.metrics.adapters.swanlab import finish_swanlab
+from relax.utils.tracking_utils import finish_metrics_service, init_tracking
 from relax.utils.utils import post_process_env, set_serve_port  # noqa: E402
 
 
@@ -37,6 +39,17 @@ _ctrl: Controller | None = None
 _shutdown_done = False
 
 
+def _finish_tracking(config) -> None:
+    """Flush cloud tracking before tearing down Ray Serve."""
+    if config is None:
+        return
+    if getattr(config, "use_metrics_service", False):
+        if getattr(config, "use_swanlab", False):
+            finish_metrics_service(config)
+    elif getattr(config, "use_swanlab", False):
+        finish_swanlab()
+
+
 def _graceful_shutdown(sig=None, frame=None):
     """Shut down SGLang engines and Ray on SIGTERM / SIGINT / atexit."""
     global _shutdown_done
@@ -46,11 +59,17 @@ def _graceful_shutdown(sig=None, frame=None):
 
     sig_name = signal.Signals(sig).name if sig else "atexit"
     logger.info(f"Graceful shutdown triggered ({sig_name}) — cleaning up SGLang engines...")
+    config = getattr(_ctrl, "config", None) if _ctrl is not None else None
     if _ctrl is not None:
         try:
             _ctrl.shutdown()
         except Exception as e:
             logger.warning(f"Controller shutdown error during {sig_name}: {e}")
+    # Finish SwanLab / other cloud trackers while MetricsService is still alive.
+    try:
+        _finish_tracking(config)
+    except Exception as e:
+        logger.warning(f"Tracking finish error during {sig_name}: {e}")
     if ray.is_initialized():
         try:
             serve.shutdown()
@@ -74,6 +93,8 @@ def main(args):
     runtime_env = post_process_env(args, runtime_env)
     serve_port = getattr(args, "serve_port", 8000)
     set_serve_port(serve_port)
+    if not getattr(args, "use_metrics_service", False):
+        init_tracking(args, primary=True)
     if not ray.is_initialized():
         # this is for local ray cluster
         ray.init(runtime_env=runtime_env)

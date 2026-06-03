@@ -24,38 +24,41 @@ from __future__ import annotations
 
 import logging
 import os
-from copy import deepcopy
 from typing import Any, Optional
+
+from relax.utils.metrics.adapters.swanlab_config import build_swanlab_config, build_swanlab_description
 
 logger = logging.getLogger(__name__)
 
 
 def _compute_config_for_logging(args) -> dict:
-    output = deepcopy(args.__dict__)
-    whitelist_env_vars = ["SLURM_JOB_ID"]
-    output["env_vars"] = {k: v for k, v in os.environ.items() if k in whitelist_env_vars}
-    return output
+    """Structured config for SwanLab (replaces dumping raw ``args.__dict__``)."""
+    return build_swanlab_config(args)
 
 
-def init_swanlab_primary(args, **_kwargs: Any) -> None:
+def init_swanlab_primary(args, **_kwargs: Any) -> bool:
     """主进程 init swanlab 实验。
 
     Args:
         args: argparse.Namespace，至少含 ``use_swanlab``。
+
+    Returns:
+        True if SwanLab run was initialized successfully.
     """
     if not getattr(args, "use_swanlab", False):
         args.swanlab_run_id = None
-        return
+        return False
 
     try:
         import swanlab  # 延迟 import，没装时不影响其他 logger
-    except ImportError:
+    except ImportError as exc:
         logger.error(
             "SwanLab is not installed. Please `pip install swanlab` or "
-            "disable --use-swanlab."
+            "disable --use-swanlab. ImportError: %s",
+            exc,
         )
         args.swanlab_run_id = None
-        return
+        return False
 
     # 1. API key（如果配置了）
     api_key = getattr(args, "swanlab_api_key", None) or os.environ.get("SWANLAB_API_KEY")
@@ -71,15 +74,16 @@ def init_swanlab_primary(args, **_kwargs: Any) -> None:
     # swanlab 接受的 mode: cloud / local / disabled / offline
     mode = mode.lower() if isinstance(mode, str) else "cloud"
 
-    # 3. 实验名 / 项目名
+    # 3. 实验名 / 项目名（SwanLab 不允许 `/` 等项目名字符）
     project = getattr(args, "swanlab_project", None) or getattr(args, "tb_project_name", None) or "Relax"
+    project = project.replace("/", "-")
     experiment_name = (
         getattr(args, "swanlab_experiment_name", None)
         or getattr(args, "tb_experiment_name", None)
         or "default"
     )
     workspace = getattr(args, "swanlab_workspace", None)
-    description = getattr(args, "swanlab_description", None)
+    description = getattr(args, "swanlab_description", None) or build_swanlab_description(args)
     log_dir = getattr(args, "swanlab_logdir", None)
 
     init_kwargs: dict = {
@@ -97,16 +101,29 @@ def init_swanlab_primary(args, **_kwargs: Any) -> None:
         init_kwargs["logdir"] = log_dir
 
     try:
-        run = swanlab.init(**init_kwargs)
-    except TypeError:
-        # 旧版本 swanlab 可能不支持 mode 等参数 → 降级
-        init_kwargs.pop("mode", None)
-        run = swanlab.init(**init_kwargs)
+        try:
+            run = swanlab.init(**init_kwargs)
+        except TypeError:
+            # 旧版本 swanlab 可能不支持 mode 等参数 → 降级
+            init_kwargs.pop("mode", None)
+            run = swanlab.init(**init_kwargs)
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"swanlab.init failed: {e}")
+        args.swanlab_run_id = None
+        return False
 
     args.swanlab_run_id = getattr(run, "id", None) if run else None
+    run_logdir = None
+    if run is not None:
+        settings = getattr(run, "settings", None)
+        run_logdir = getattr(settings, "logdir", None) if settings is not None else None
+        if run_logdir is None:
+            run_logdir = getattr(run, "logdir", None)
+    args.swanlab_run_logdir = run_logdir or log_dir
     logger.warning(
         f"[swanlab] initialized project={project!r} experiment={experiment_name!r} mode={mode!r}"
     )
+    return True
 
 
 def init_swanlab_secondary(args, **_kwargs: Any) -> None:
@@ -134,11 +151,35 @@ def log_swanlab(metrics: dict, step: Optional[int] = None) -> None:
         logger.warning(f"[swanlab] log failed: {e}")
 
 
-def finish_swanlab() -> None:
-    """Finish 主进程的 swanlab run（脚本退出时调用）。"""
+def finish_swanlab() -> dict[str, Any]:
+    """Finish 主进程的 swanlab run（脚本退出时调用）。
+
+    Returns:
+        Dict with ``status`` (``success`` / ``error`` / ``skipped``) and optional
+        ``logdir`` for post-run ``swanlab sync`` fallback.
+    """
+    result: dict[str, Any] = {"status": "skipped"}
     try:
         import swanlab
+    except ImportError:
+        return result
 
-        swanlab.finish()
+    logdir: Optional[str] = None
+    try:
+        run = swanlab.get_run()
+        if run is not None:
+            settings = getattr(run, "settings", None)
+            logdir = getattr(settings, "logdir", None) if settings is not None else None
+            if logdir is None:
+                logdir = getattr(run, "logdir", None)
     except Exception:
         pass
+
+    try:
+        swanlab.finish()
+        result = {"status": "success", "logdir": logdir}
+        logger.info(f"[swanlab] finish completed logdir={logdir!r}")
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[swanlab] finish failed: {e}")
+        result = {"status": "error", "message": str(e), "logdir": logdir}
+    return result

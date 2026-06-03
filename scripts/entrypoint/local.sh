@@ -22,6 +22,8 @@
 #   RELAX                  - Path to Relax project (default: ../../)
 #   SKIP_RAY_PORT_CLEANUP  - Set to 1 to skip Ray port detection/cleanup
 #   RELAX_RAY_PORTS        - Space-separated Ray ports (default: 6379 8265 10001)
+#   RELAX_RAY_REDIS_PORT   - Ray GCS/redis port if 6379 is used by host (e.g. 6380)
+#   RELAX_FORCE_FRESH_RAY  - Set to 1 to skip reusing an existing Ray cluster (set by start_all cleanup)
 
 # Guard: skip if already sourced by another entrypoint
 if [ -n "${RELAX_ENTRYPOINT_MODE:-}" ]; then
@@ -30,15 +32,22 @@ fi
 
 _LOCAL_SH_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 
-# ── delegate to ray-job.sh when inside an existing Ray cluster ─────────────
-# When RAY_ADDRESS is set AND `ray status` succeeds, we're already part of an
-# externally-managed Ray cluster. Skip local Ray startup / process cleanup and
-# fall through to ray-job.sh (source mode) for env setup.
-if [ -n "${RAY_ADDRESS:-}" ] && timeout 5 ray status >/dev/null 2>&1; then
-    echo "=== Detected existing Ray cluster (RAY_ADDRESS=$RAY_ADDRESS); delegating to ray-job.sh ==="
-    # shellcheck source=./ray-job.sh
-    source "${_LOCAL_SH_DIR}/ray-job.sh"
-    return 0 2>/dev/null || exit 0
+# start_all.sh 清理后强制新 Ray 集群，避免复用旧 Serve / 旧 job 导致 Actor 冲突。
+if [ "${RELAX_FORCE_FRESH_RAY:-0}" = "1" ]; then
+    echo "=== RELAX_FORCE_FRESH_RAY=1: 不复用旧 Ray 集群，将 ray start --head ==="
+    _RELAX_REUSE_RAY=0
+elif RAY_ADDRESS="${RAY_ADDRESS:-http://127.0.0.1:${RELAX_RAY_DASHBOARD_PORT:-8265}}" \
+    timeout 5 ray status >/dev/null 2>&1; then
+    if [ -n "${RAY_ADDRESS:-}" ]; then
+        echo "=== Detected existing Ray cluster (RAY_ADDRESS=$RAY_ADDRESS); delegating to ray-job.sh ==="
+        # shellcheck source=./ray-job.sh
+        source "${_LOCAL_SH_DIR}/ray-job.sh"
+        return 0 2>/dev/null || exit 0
+    fi
+    echo "=== Local Ray cluster already running; will reuse (skip cleanup / ray start) ==="
+    _RELAX_REUSE_RAY=1
+else
+    _RELAX_REUSE_RAY=0
 fi
 
 set -eo pipefail
@@ -46,7 +55,9 @@ set -eo pipefail
 # ── Ray port cleanup helpers ────────────────────────────────────────────────
 # Relax 默认 Ray 端口；host 网络容器会与宿主机共享，残留进程会导致 ray start 失败。
 # 跳过清理：export SKIP_RAY_PORT_CLEANUP=1
-RELAX_RAY_PORTS="${RELAX_RAY_PORTS:-6379 8265 10001}"
+# 注意：只杀 Ray 自有进程，不用 fuser / 不杀宿主机 Redis（--network=host 多用户场景）。
+RELAX_RAY_REDIS_PORT="${RELAX_RAY_REDIS_PORT:-6379}"
+RELAX_RAY_PORTS="${RELAX_RAY_PORTS:-${RELAX_RAY_REDIS_PORT} 8265 10001}"
 
 _relax_pids_on_port() {
     local port="$1"
@@ -56,6 +67,36 @@ _relax_pids_on_port() {
     elif command -v lsof >/dev/null 2>&1; then
         lsof -tiTCP:"${port}" -sTCP:LISTEN 2>/dev/null | sort -u
     fi
+}
+
+# True if PID belongs to Ray (embedded redis under /tmp/ray, gcs, raylet, etc.).
+_relax_is_ray_pid() {
+    local pid="$1"
+    [ -r "/proc/${pid}/cmdline" ] || return 1
+    local cmd
+    cmd=$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null)
+    case "${cmd}" in
+        *"/ray/"*|*"/raylet/"*|*"gcs_server"*|*"/tmp/ray/"*)
+            return 0
+            ;;
+    esac
+    return 1
+}
+
+_relax_ray_pids_on_port() {
+    local port="$1" pid ray_pids="" has_foreign=0
+    for pid in $(_relax_pids_on_port "${port}"); do
+        if _relax_is_ray_pid "${pid}"; then
+            ray_pids="${ray_pids} ${pid}"
+        else
+            has_foreign=1
+            echo "  port ${port}: non-Ray PID ${pid} — will NOT kill (may be host Redis/service)" >&2
+        fi
+    done
+    if [ "${has_foreign}" -eq 1 ] && [ -z "${ray_pids// /}" ]; then
+        return 1
+    fi
+    echo "${ray_pids}" | xargs
 }
 
 _relax_list_occupied_ray_ports() {
@@ -76,8 +117,56 @@ _relax_kill_pids() {
     done
 }
 
+_relax_kill_ray_on_port() {
+    local port="$1" pids
+    pids=$(_relax_ray_pids_on_port "${port}") || return 1
+    if [ -n "${pids}" ]; then
+        echo "  port ${port}: killing Ray PID(s) ${pids}"
+        # shellcheck disable=SC2086
+        _relax_kill_pids ${pids}
+    fi
+    return 0
+}
+
+# Ray-only reset before `ray start --head`. Does NOT use fuser or kill host redis.
+_relax_reset_ray_state() {
+    echo "=== Resetting Ray session state (Ray processes only) ==="
+    unset RAY_ADDRESS RAY_REDIS_ADDRESS RAY_SESSION_DIR 2>/dev/null || true
+    ray stop --force 2>/dev/null || true
+
+    local port foreign=0
+    for port in ${RELAX_RAY_PORTS}; do
+        if ! _relax_kill_ray_on_port "${port}"; then
+            foreign=1
+        fi
+    done
+
+    pkill -9 -f 'ray/core/src/ray/gcs/gcs_server' 2>/dev/null || true
+    pkill -9 -f 'ray/core/src/ray/raylet/raylet' 2>/dev/null || true
+    pkill -9 -f 'ray/dashboard/dashboard.py' 2>/dev/null || true
+    rm -rf /tmp/ray /tmp/ray_* 2>/dev/null || true
+    sleep 2
+
+    if [ "${foreign}" -eq 1 ]; then
+        echo "ERROR: Ray port(s) held by non-Ray process (e.g. host Redis on ${RELAX_RAY_REDIS_PORT})."
+        echo "  Will NOT kill it. Use another port, e.g.:"
+        echo "    export RELAX_RAY_REDIS_PORT=6380"
+        echo "    export RELAX_RAY_PORTS=\"6380 8265 10001\""
+        return 1
+    fi
+
+    local occupied
+    occupied=$(_relax_list_occupied_ray_ports)
+    if [ -n "${occupied}" ]; then
+        echo "WARNING: Ray ports still occupied after reset: ${occupied}"
+        return 1
+    fi
+    echo "=== Ray state reset OK (${RELAX_RAY_PORTS}) ==="
+    return 0
+}
+
 _relax_cleanup_ray_ports() {
-    local port pids occupied
+    local port pids occupied foreign=0
     occupied=$(_relax_list_occupied_ray_ports)
     if [ -z "${occupied}" ]; then
         echo "=== Ray ports free (${RELAX_RAY_PORTS}) ==="
@@ -86,38 +175,39 @@ _relax_cleanup_ray_ports() {
 
     echo "=== Occupied Ray ports detected: ${occupied} ==="
     for port in ${occupied}; do
-        pids=$(_relax_pids_on_port "${port}")
-        if [ -n "${pids}" ]; then
-            echo "  port ${port}: killing PID(s) ${pids}"
-            # shellcheck disable=SC2086
-            _relax_kill_pids ${pids}
+        if ! _relax_kill_ray_on_port "${port}"; then
+            foreign=1
         fi
     done
 
-    # 兜底：按进程名清理 Ray 组件（ray stop 有时找不到“活跃”进程但端口仍被占）
     pkill -9 -f 'ray/core/src/ray/gcs/gcs_server' 2>/dev/null || true
     pkill -9 -f 'ray/core/src/ray/raylet/raylet' 2>/dev/null || true
     pkill -9 -f 'ray/dashboard/dashboard.py' 2>/dev/null || true
     pkill -9 -f 'ray/scripts/scripts.py' 2>/dev/null || true
     sleep 2
 
+    if [ "${foreign}" -eq 1 ]; then
+        echo "WARNING: Some ports held by non-Ray services; not killed."
+        return 1
+    fi
+
     occupied=$(_relax_list_occupied_ray_ports)
     if [ -n "${occupied}" ]; then
         echo "WARNING: Ray ports still occupied after cleanup: ${occupied}"
-        echo "  Check manually: ss -tlnp | grep -E '6379|8265|10001'"
         return 1
     fi
     echo "=== Ray ports cleaned (${RELAX_RAY_PORTS}) ==="
 }
 
+if [ "${_RELAX_REUSE_RAY:-0}" = "0" ]; then
 # ── process cleanup ─────────────────────────────────────────────────────────
 echo "=== Cleaning up stale processes ==="
 pkill -9 sglang 2>/dev/null || true
 sleep 3
 ray stop --force 2>/dev/null || true
 pkill -9 -f '[r]ay/' 2>/dev/null || true
-pkill -9 gcs_server 2>/dev/null || true
-pkill -9 raylet 2>/dev/null || true
+pkill -9 -f 'ray/core/src/ray/gcs/gcs_server' 2>/dev/null || true
+pkill -9 -f 'ray/core/src/ray/raylet/raylet' 2>/dev/null || true
 sleep 2
 rm -rf /tmp/ray 2>/dev/null || true
 
@@ -125,14 +215,13 @@ if [ "${SKIP_RAY_PORT_CLEANUP:-0}" != "1" ]; then
     _relax_cleanup_ray_ports || true
 fi
 
-pkill -9 ray 2>/dev/null || true
+pkill -9 -f '[r]ay/' 2>/dev/null || true
 pkill -9 python 2>/dev/null || true
 sleep 3
-pkill -9 ray 2>/dev/null || true
-pkill -9 python 2>/dev/null || true
 
 if [ "${SKIP_RAY_PORT_CLEANUP:-0}" != "1" ]; then
     _relax_cleanup_ray_ports || true
+fi
 fi
 
 set -x
@@ -141,7 +230,7 @@ set -x
 unset MASTER_ADDR 2>/dev/null || true
 export PYTHONUNBUFFERED=1
 export CUDA_DEVICE_MAX_CONNECTIONS=1
-export RELAX=${RELAX:-${_LOCAL_SH_DIR}/../../}
+export RELAX=${RELAX:-$(cd "${_LOCAL_SH_DIR}/../.." && pwd)}
 # shellcheck source=/dev/null
 source "${_LOCAL_SH_DIR}/prepare_megatron_unified.sh"
 if [ -z "${MEGATRON:-}" ]; then
@@ -185,26 +274,34 @@ fi
 
 # ── Ray cluster startup (single node) ──────────────────────────────────────
 export MASTER_ADDR=${MASTER_ADDR:-"127.0.0.1"}
-echo "Starting Ray head node: MASTER_ADDR=$MASTER_ADDR, NUM_GPUS=$NUM_GPUS"
 
-if [ "${SKIP_RAY_PORT_CLEANUP:-0}" != "1" ]; then
-    if ! _relax_cleanup_ray_ports; then
-        echo "ERROR: Cannot start Ray because default ports are still in use."
-        echo "  Manual cleanup on host/container:"
-        echo "    ray stop --force"
-        echo "    ss -tlnp | grep -E '6379|8265|10001'"
-        echo "    kill -9 <pid>   # for each PID listed above"
-        echo "    rm -rf /tmp/ray"
-        return 1 2>/dev/null || exit 1
+if [ "${_RELAX_REUSE_RAY:-0}" = "1" ]; then
+    echo "=== Reusing existing Ray cluster (skip ray start --head) ==="
+else
+    echo "Starting Ray head node: MASTER_ADDR=$MASTER_ADDR, NUM_GPUS=$NUM_GPUS, port=${RELAX_RAY_REDIS_PORT}"
+
+    if [ "${SKIP_RAY_PORT_CLEANUP:-0}" != "1" ]; then
+        if ! _relax_reset_ray_state; then
+            echo "ERROR: Cannot start Ray."
+            echo "  If host Redis uses port ${RELAX_RAY_REDIS_PORT}, try:"
+            echo "    export RELAX_RAY_REDIS_PORT=6380"
+            echo "    export RELAX_RAY_PORTS=\"6380 8265 10001\""
+            echo "  Or stop your own stale Ray only: ray stop --force && rm -rf /tmp/ray"
+            return 1 2>/dev/null || exit 1
+        fi
     fi
-fi
 
-ray start --head \
-    --node-ip-address "${MASTER_ADDR}" \
-    --num-gpus "${NUM_GPUS}" \
-    --disable-usage-stats \
-    --dashboard-host=0.0.0.0 \
-    --dashboard-port=8265
+    ray start --head \
+        --node-ip-address "${MASTER_ADDR}" \
+        --port "${RELAX_RAY_REDIS_PORT}" \
+        --num-gpus "${NUM_GPUS}" \
+        --disable-usage-stats \
+        --dashboard-host=0.0.0.0 \
+        --dashboard-port="${RELAX_RAY_DASHBOARD_PORT:-8265}"
+    export RAY_ADDRESS="http://127.0.0.1:${RELAX_RAY_DASHBOARD_PORT:-8265}"
+    export RAY_JOB_ADDRESS="${RAY_JOB_ADDRESS:-${RAY_ADDRESS}}"
+    echo "=== Ray head started: GCS port=${RELAX_RAY_REDIS_PORT}, dashboard=${RAY_ADDRESS} ==="
+fi
 
 # ── set entrypoint mode ────────────────────────────────────────────────────
 export RELAX_ENTRYPOINT_MODE="local"

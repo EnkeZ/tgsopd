@@ -46,6 +46,12 @@ import torch
 
 from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
 
+from relax.algorithms.tgsopd.tgsopd_utils import (
+    get_step_timeout_ms,
+    resolve_eos_token_id,
+    resolve_tgsopd_req_id,
+)
+
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("TGSOPD_LOG_LEVEL", "WARN"))
 
@@ -106,7 +112,11 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
                 )
             worker_id = f"tch_pid{os.getpid()}_n{cls._worker_id_counter}"
             cls._worker_id_counter += 1
-            ch = TeacherChannel(endpoint, worker_id=worker_id, timeout_ms=30000)
+            ch = TeacherChannel(
+                endpoint,
+                worker_id=worker_id,
+                timeout_ms=get_step_timeout_ms(),
+            )
             ch.connect()
             cls._channel = ch
             logger.warning(
@@ -156,7 +166,7 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
         for i, param in enumerate(custom_param_list):
             if param is None:
                 continue
-            req_id = param.get("tgsopd_req_id")
+            req_id = resolve_tgsopd_req_id(param)
             if req_id is None:
                 continue
             req = param.get("__req__")
@@ -166,13 +176,9 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
             K = min(K, vocab_size)
             temp = float(param.get("tgsopd_teacher_temperature", _DEFAULT_TEACHER_TEMPERATURE))
 
-            # 真实 log_softmax 下的 top-K log-prob
-            # （不在 K 维重归一化；重归一化交给下游 compute_reward_weights）
             scaled = logits[i].float() / max(temp, 1e-6)
-            top_logits, top_ids = torch.topk(scaled, K, dim=-1)
-            # log_softmax = top_logits - logsumexp(全 vocab)
-            lse = torch.logsumexp(scaled, dim=-1)
-            top_log_probs = top_logits - lse
+            log_probs = torch.nn.functional.log_softmax(scaled, dim=-1)
+            top_log_probs, top_ids = torch.topk(log_probs, K, dim=-1)
 
             items.append((
                 req_id,
@@ -180,7 +186,7 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
                 top_log_probs.cpu().tolist(),
                 int(step),
             ))
-            eos_per_row.append(int(param.get("eos_token_id", 0)))
+            eos_per_row.append(resolve_eos_token_id(param))
             row_indices.append(i)
 
         if not items:

@@ -59,17 +59,25 @@ def _to_local_gpu_id(physical_gpu_id: int) -> int:
 
 
 def _patched_run_scheduler_process(*args, **kwargs):
-    """Wrapper around SGLang's ``run_scheduler_process`` that applies the async
-    D→H monkey-patch before the scheduler creates the model runner (and thus
-    the routed-experts capturer).
+    """Wrapper around SGLang's ``run_scheduler_process`` that applies Relax
+    monkey-patches before the scheduler creates the model runner.
 
-    This function is used as ``run_scheduler_process_func`` when ``--optimize-
-    routing-replay`` is enabled.  It runs inside the spawned scheduler
-    subprocess.
+    Patches (when enabled via env):
+
+    - ``TGSOPD_COORD_ENDPOINT``: ensure ``Req.custom_params`` + ``tgsopd_req_id``
+      survive SGLang router forwarding (student STU signals).
+    - ``RELAX_OPTIMIZE_ROUTING_REPLAY=1``: async D→H routing-replay patch.
+
+    Runs inside the spawned scheduler subprocess.
     """
-    from relax.backends.sglang.routing_replay_patch import apply_patch
+    if os.environ.get("TGSOPD_COORD_ENDPOINT"):
+        from relax.algorithms.tgsopd.sglang_req_patch import apply_patch as apply_tgsopd_patch
 
-    apply_patch()
+        apply_tgsopd_patch()
+    if os.environ.get("RELAX_OPTIMIZE_ROUTING_REPLAY", "0") == "1":
+        from relax.backends.sglang.routing_replay_patch import apply_patch
+
+        apply_patch()
 
     from sglang.srt.managers.scheduler import run_scheduler_process
 
@@ -77,11 +85,11 @@ def _patched_run_scheduler_process(*args, **kwargs):
 
 
 def _launch_server_with_patch(server_args: ServerArgs):
-    """Top-level picklable target for ``multiprocessing.Process`` when the
-    async D→H optimisation is enabled.
+    """Top-level picklable target for ``multiprocessing.Process`` when Relax
+    scheduler patches are required.
 
     Passes ``_patched_run_scheduler_process`` into ``launch_server`` so that
-    every scheduler subprocess applies the monkey-patch.
+    every scheduler subprocess applies the monkey-patches.
     """
     from sglang.srt.entrypoints.http_server import launch_server
 
@@ -97,9 +105,13 @@ def launch_server_process(server_args: ServerArgs) -> multiprocessing.Process:
     multiprocessing.set_start_method("spawn", force=True)
     server_args.host = server_args.host.strip("[]")
 
+    use_tgsopd = bool(os.environ.get("TGSOPD_COORD_ENDPOINT"))
     optimize = os.environ.get("RELAX_OPTIMIZE_ROUTING_REPLAY", "0") == "1"
-    if optimize:
-        logger.info("Launching SGLang server with async D→H routing-replay patch")
+    if use_tgsopd or optimize:
+        if use_tgsopd:
+            logger.info("Launching SGLang server with TGSOPD Req custom_params patch")
+        if optimize:
+            logger.info("Launching SGLang server with async D→H routing-replay patch")
         target_func = _launch_server_with_patch
     else:
         target_func = launch_server

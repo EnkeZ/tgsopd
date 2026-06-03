@@ -374,6 +374,10 @@ class TGSOPDCoordinator:
             return
         state.student_eos = True
         state.last_activity = time.time()
+        if state.pending_student is not None:
+            self._send(state.pending_student.identity, encode_abort(req_id))
+            state.pending_student = None
+        state.teacher_topk = None
         # 如果教师当前在等 forced，告诉它 abort
         if state.teacher_waiting is not None:
             tw = state.teacher_waiting

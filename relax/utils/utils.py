@@ -354,6 +354,31 @@ def post_process_env(args, env):
 
     env["env_vars"]["PYTHONPATH"] = ":".join(python_paths)
     logger.info(f"Ray runtime env: {env['env_vars']}")
+
+    # SwanLab：仅由 train.py → post_process_env 注入，勿在 ray job submit 的
+    # RUNTIME_ENV_JSON 里重复写 SWANLAB_*，否则 ray.init 合并 runtime env 会冲突。
+    if getattr(args, "use_swanlab", False):
+        api_key = getattr(args, "swanlab_api_key", None) or os.environ.get("SWANLAB_API_KEY")
+        if api_key:
+            env["env_vars"]["SWANLAB_API_KEY"] = api_key
+        swanlab_mode = getattr(args, "swanlab_mode", None) or os.environ.get("SWANLAB_MODE")
+        if swanlab_mode:
+            env["env_vars"]["SWANLAB_MODE"] = swanlab_mode
+        # 容器内已 pip install 时不再加 runtime pip，避免与 job runtime env 冲突
+        try:
+            import importlib.util
+
+            swanlab_missing = importlib.util.find_spec("swanlab") is None
+        except Exception:
+            swanlab_missing = True
+        if swanlab_missing:
+            pip_deps = env.setdefault("pip", [])
+            if isinstance(pip_deps, str):
+                pip_deps = [pip_deps]
+                env["pip"] = pip_deps
+            if "swanlab" not in pip_deps:
+                pip_deps.append("swanlab")
+
     return env
 
 

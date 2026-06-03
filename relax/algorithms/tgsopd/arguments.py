@@ -38,16 +38,22 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         type=str,
         default=None,
         help=(
-            "ZMQ ROUTER endpoint。默认自动生成 "
-            "``ipc:///tmp/tgsopd_<SLURM_JOB_ID|pid>.sock``。"
+            "ZMQ ROUTER endpoint。默认 ``tcp://127.0.0.1:29555``（或环境变量 "
+            "TGSOPD_COORD_ENDPOINT / TGSOPD_COORD_PORT）。"
             "跨节点请用 ``tcp://<coord_host>:<port>``。"
         ),
     )
     group.add_argument(
         "--tgsopd-step-timeout-ms",
         type=int,
-        default=30000,
-        help="单步同步超时（毫秒）。超时则该 row 兜底为只允许 EOS。",
+        default=5000,
+        help="单步 ZMQ 同步超时（毫秒）。超时则 notify EOS 并兜底只允许 EOS。",
+    )
+    group.add_argument(
+        "--tgsopd-teacher-drain-timeout-s",
+        type=float,
+        default=60.0,
+        help="学生 generate 完成后等待教师 fanout 收尾的最长时间（秒）。",
     )
     group.add_argument(
         "--tgsopd-teacher-temperature",

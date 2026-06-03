@@ -16,7 +16,12 @@
 #   或写入 examples/tgsopd/secrets.env（已被 .gitignore 忽略）
 #
 # 覆盖单项配置示例：
-#   STUDENT_GPUS=2 SGLANG_ATTENTION_BACKEND=flashinfer bash examples/tgsopd/start_all.sh
+#   SMOKE=1 bash examples/tgsopd/start_all.sh                    # 极速冒烟（1+1 卡、triton、跳过 eval）
+#   SMOKE=1 SGLANG_ATTENTION_BACKEND=fa3 bash examples/tgsopd/start_all.sh  # 冒烟 + fa3 后端
+#   SMOKE=1 MAX_RESP_LENGTH=128 bash examples/tgsopd/start_all.sh             # 冒烟 + 更长回答
+#   SKIP_EVAL_BEFORE_TRAIN=1 bash examples/tgsopd/start_all.sh   # 跳过训练前 AIME eval
+#   SKIP_TGSOPD_CLEANUP=1 bash examples/tgsopd/start_all.sh      # 跳过启动前清理（调试）
+#   RELAX_RAY_REDIS_PORT=6380 bash examples/tgsopd/start_all.sh  # 默认已是 6380（避开宿主机 Redis 6379）
 #
 # 调试模式（外部启协调器/教师 server）见 README.md "调试模式"。
 
@@ -36,13 +41,73 @@ if [ -f "${SCRIPT_DIR}/secrets.env" ]; then
 fi
 
 # ============================================================================
-# 默认路径 / GPU / 日志 / 后端（可被环境变量覆盖）
+# Ray 端口（须在清理之前设置；host 网络下宿主机 Redis 常占 6379）
+# ============================================================================
+# GCS 端口：ray start --port
+RELAX_RAY_REDIS_PORT="${RELAX_RAY_REDIS_PORT:-6380}"
+# Dashboard / ray job submit 端口
+RELAX_RAY_DASHBOARD_PORT="${RELAX_RAY_DASHBOARD_PORT:-8265}"
+# Ray client 端口
+RELAX_RAY_CLIENT_PORT="${RELAX_RAY_CLIENT_PORT:-10001}"
+RELAX_RAY_PORTS="${RELAX_RAY_PORTS:-${RELAX_RAY_REDIS_PORT} ${RELAX_RAY_DASHBOARD_PORT} ${RELAX_RAY_CLIENT_PORT}}"
+# ray job list / ray status 默认连 Dashboard（勿用 6379/6380 GCS 端口）
+RAY_ADDRESS="${RAY_ADDRESS:-http://127.0.0.1:${RELAX_RAY_DASHBOARD_PORT}}"
+RAY_JOB_ADDRESS="${RAY_JOB_ADDRESS:-${RAY_ADDRESS}}"
+export RELAX_RAY_REDIS_PORT RELAX_RAY_DASHBOARD_PORT RELAX_RAY_CLIENT_PORT
+export RELAX_RAY_PORTS RAY_ADDRESS RAY_JOB_ADDRESS
+
+# TGSOPD 协调器（默认 tcp：Ray worker 与主进程共享 ipc:///tmp 易失效）
+TGSOPD_COORD_PORT="${TGSOPD_COORD_PORT:-29555}"
+TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT:-tcp://127.0.0.1:${TGSOPD_COORD_PORT}}"
+export TGSOPD_COORD_PORT TGSOPD_COORD_ENDPOINT
+
+# ============================================================================
+# 启动前清理上一轮残留（Ray job / Serve / 协调器 / SGLang）
+# ============================================================================
+# shellcheck source=/dev/null
+source "${RELAX_DIR}/scripts/entrypoint/cleanup_tgsopd_stale.sh"
+
+# 默认 29555（避开 VS Code/Cursor extensionHost 常占用的 19555）
+if ! relax_resolve_tgsopd_coord_port "${TGSOPD_COORD_PORT}" 30; then
+    echo "❌ 找不到可用协调器端口，请 export TGSOPD_COORD_PORT=29655 后重试"
+    exit 1
+fi
+
+if [ "${SKIP_TGSOPD_CLEANUP:-0}" != "1" ] && [ -z "${KEEP_EXTERNAL_PROCESSES:-}" ]; then
+    if ! relax_cleanup_tgsopd_stale; then
+        echo "❌ 启动前清理未完成。常见原因：协调器端口被占用 / 旧 Ray 未停干净。"
+        echo "   可尝试：export TGSOPD_COORD_PORT=29655 && bash examples/tgsopd/start_all.sh"
+        exit 1
+    fi
+    export RELAX_FORCE_FRESH_RAY=1
+else
+    echo "跳过 TGSOPD 启动前清理 (SKIP_TGSOPD_CLEANUP=${SKIP_TGSOPD_CLEANUP:-0}, KEEP_EXTERNAL_PROCESSES=${KEEP_EXTERNAL_PROCESSES:-})"
+    echo "⚠ 若上一轮训练仍在跑，新 job 会与旧 Serve/Actor 冲突并导致 ray.kill 报错"
+fi
+
+# ============================================================================
+# 默认路径 / GPU / 日志 / 后端
 # ============================================================================
 MODEL_DIR="${MODEL_DIR:-/workspace}"
-# Ray 集群 GPU 数（local.sh 启动 ray 时使用）
-NUM_GPUS="${NUM_GPUS:-4}"
-# 学生 actor+rollout 占用 GPU 数（剩余给教师 SGLang）
-STUDENT_GPUS="${STUDENT_GPUS:-3}"
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/smoke_preset.sh"
+
+if [ "${SMOKE:-0}" = "1" ]; then
+    echo "[SMOKE] 启用极速冒烟模式（强制 1+1 卡、跳过 eval；backend 默认 triton，可 CLI 覆盖 fa3）"
+    relax_tgsopd_apply_smoke_preset
+else
+    # Ray 集群 GPU 数（local.sh 启动 ray 时使用）
+    NUM_GPUS="${NUM_GPUS:-4}"
+    # 学生 actor+rollout 占用 GPU 数（剩余给教师 SGLang）
+    STUDENT_GPUS="${STUDENT_GPUS:-3}"
+    # rollout-batch-size 默认 64；3 卡时会自动对齐为 63（须能被 STUDENT_GPUS 整除）
+    MINI_BATCH_SIZE="${MINI_BATCH_SIZE:-64}"
+    SKIP_EVAL_BEFORE_TRAIN="${SKIP_EVAL_BEFORE_TRAIN:-0}"  # 1=跳过训练前 AIME eval（加快启动）
+    # SGLang attention 后端：triton | fa3 | flashinfer
+    SGLANG_ATTENTION_BACKEND="${SGLANG_ATTENTION_BACKEND:-triton}"
+fi
+relax_tgsopd_warn_partial_smoke_env
+
 # 对齐 OPD: ACTOR_MODEL_PATH=model/Qwen3-1.7B-Base
 STUDENT_MODEL="${STUDENT_MODEL:-${MODEL_DIR}/Qwen3-1.7B-Base}"
 # 对齐 OPD: REWARD_MODEL_PATH=model/JustRL-DeepSeek-1.5B
@@ -55,9 +120,14 @@ EVAL_PROMPT_SET="${EVAL_PROMPT_SET:-${MODEL_DIR}/aime-2024/aime-2024.jsonl}"
 TEACHER_HOST="${TEACHER_HOST:-127.0.0.1}"
 TEACHER_PORT="${TEACHER_PORT:-30010}"
 TEACHER_TP="${TEACHER_TP:-1}"
-TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT:-ipc:///tmp/tgsopd_${SLURM_JOB_ID:-local_$$}.sock}"
+# 教师独占 GPU：默认最后一张卡（3 卡学生 + 1 卡教师 → GPU 3）
+TEACHER_GPU_ID="${TEACHER_GPU_ID:-${STUDENT_GPUS}}"
+# 教师独占整卡时可设高一些；若与学生共卡请调低（如 0.45）
+TEACHER_MEM_FRACTION_STATIC="${TEACHER_MEM_FRACTION_STATIC:-0.75}"
 # 日志目录（容器 /root = 宿主机 /mnt/sda/ubuntu/zek）
 TGSOPD_LOG_DIR="${TGSOPD_LOG_DIR:-${MODEL_DIR}/logs/tgsopd}"
+# SwanLab 本地日志（持久化，便于 finish 失败时 swanlab sync 兜底）
+SWANLAB_LOGDIR="${SWANLAB_LOGDIR:-${TGSOPD_LOG_DIR}/swanlab}"
 # Megatron-LM：自动合并 /root（bridge+core）与 /workspace（training/tokenizer）
 MEGATRON="${MEGATRON:-${MODEL_DIR}/Megatron-LM-unified}"
 # shellcheck source=/dev/null
@@ -66,12 +136,10 @@ if ! relax_prepare_megatron_unified "${MEGATRON}"; then
     echo "✗ 无法准备 Megatron-LM-unified，请检查 /root/Megatron-LM 与 ${MODEL_DIR}/Megatron-LM"
     exit 1
 fi
-# SGLang attention 后端：flashinfer | triton（透传到 run-qwen3-1p7B-tgsopd-sglang.sh）
-SGLANG_ATTENTION_BACKEND="${SGLANG_ATTENTION_BACKEND:-triton}"
 # Ray Serve 端口（Metrics Service）；避开宿主机 Jitsi 占用的 8000
 SERVE_PORT="${SERVE_PORT:-18080}"
-# 实验 / 指标项目名
-PROJECT_NAME="${PROJECT_NAME:-Relax/dev/tgsopd}"
+# 实验 / 指标项目名（SwanLab 项目名不允许 `/`，用 `-` 代替）
+PROJECT_NAME="${PROJECT_NAME:-Relax-dev-tgsopd}"
 
 # ============================================================================
 # SwanLab 上报（默认启用；关闭：USE_SWANLAB=0 bash examples/tgsopd/start_all.sh）
@@ -84,13 +152,17 @@ SWANLAB_MODE="${SWANLAB_MODE:-cloud}"
 # Sanity check
 # ============================================================================
 echo "================================================================"
-echo "TGSOPD 一键启动（超参数对齐 OPD verl）"
+if [ "${SMOKE:-0}" = "1" ]; then
+    echo "TGSOPD 一键启动（SMOKE 极速冒烟）"
+else
+    echo "TGSOPD 一键启动（超参数对齐 OPD verl）"
+fi
 echo "================================================================"
 echo "  学生模型 (student):      ${STUDENT_MODEL}"
 echo "  教师模型 (teacher):      ${TEACHER_MODEL}"
 echo "  训练数据 (prompt-data):  ${PROMPT_SET}"
 echo "  评估数据 (eval-data):    ${EVAL_PROMPT_SET}"
-echo "  教师 SGLang server:      ${TEACHER_HOST}:${TEACHER_PORT} (tp=${TEACHER_TP})"
+echo "  教师 SGLang server:      ${TEACHER_HOST}:${TEACHER_PORT} (tp=${TEACHER_TP}, gpu=${TEACHER_GPU_ID}, mem=${TEACHER_MEM_FRACTION_STATIC})"
 echo "  协调器 endpoint:         ${TGSOPD_COORD_ENDPOINT}"
 echo "  日志目录 (log-dir):      ${TGSOPD_LOG_DIR}"
 echo "  Megatron-LM (megatron):  ${MEGATRON}"
@@ -98,16 +170,55 @@ echo "  GPU 总数 (num-gpus):     ${NUM_GPUS}"
 echo "  学生 GPU (student):      ${STUDENT_GPUS}（教师约 $((NUM_GPUS - STUDENT_GPUS)) 卡）"
 _GBS_RAW="${GLOBAL_BATCH_SIZE:-$(( ${MINI_BATCH_SIZE:-64} * 2 ))}"
 _GBS_ALIGNED=$(( (_GBS_RAW / STUDENT_GPUS) * STUDENT_GPUS ))
-echo "  global-batch-size:       ${_GBS_ALIGNED}（3 卡时由 128 自动对齐为 126）"
+_MINI_ALIGNED=$(( (MINI_BATCH_SIZE / STUDENT_GPUS) * STUDENT_GPUS ))
+if [ "${_MINI_ALIGNED}" -lt "${STUDENT_GPUS}" ]; then
+    _MINI_ALIGNED="${STUDENT_GPUS}"
+fi
+echo "  rollout-batch-size:      ${MINI_BATCH_SIZE} → ${_MINI_ALIGNED}（${STUDENT_GPUS} 卡 DP 对齐）"
+echo "  global-batch-size:       ${_GBS_ALIGNED}（按 STUDENT_GPUS=${STUDENT_GPUS} 对齐）"
+_EFF_NUM_ROLLOUT="${NUM_ROLLOUT:-200}"
+_EFF_N_SAMPLES="${N_SAMPLES_PER_PROMPT:-4}"
+_EFF_MAX_RESP="${MAX_RESP_LENGTH:-7168}"
+echo "  num-rollout:             ${_EFF_NUM_ROLLOUT}"
+echo "  n-samples-per-prompt:    ${_EFF_N_SAMPLES}"
+echo "  max-response-len:        ${_EFF_MAX_RESP}"
+_TRAIN_ITERS=$(( _EFF_NUM_ROLLOUT * _MINI_ALIGNED * _EFF_N_SAMPLES / _GBS_ALIGNED ))
+echo "  train_iters (预估):      ${_TRAIN_ITERS}（须 ≥ 1，否则 Actor lr_decay_steps 报错）"
+if [ "${_TRAIN_ITERS}" -lt 1 ]; then
+    echo "  ⚠ train_iters=0：请增大 NUM_ROLLOUT 或减小 GLOBAL_BATCH_SIZE（SMOKE=1 已自动对齐）"
+fi
+if [ "${SMOKE:-0}" = "1" ]; then
+    _EVAL_BEFORE_TRAIN_MSG="跳过（SMOKE）"
+elif [ "${SKIP_EVAL_BEFORE_TRAIN}" = "1" ]; then
+    _EVAL_BEFORE_TRAIN_MSG="跳过"
+else
+    _EVAL_BEFORE_TRAIN_MSG="启用（较慢，可 SKIP_EVAL_BEFORE_TRAIN=1 跳过）"
+fi
+echo "  训练前 eval (AIME):      ${_EVAL_BEFORE_TRAIN_MSG}"
+if [ "${SMOKE:-0}" = "1" ]; then
+    echo "  训练中 eval:           跳过（SMOKE，不传 eval-interval / eval-prompt-data）"
+fi
+echo "  启动前清理:            $([ "${SKIP_TGSOPD_CLEANUP:-0}" = "1" ] || [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ] && echo '跳过' || echo '启用（默认）')"
 echo "  SGLang attention:        ${SGLANG_ATTENTION_BACKEND}"
+echo "  Ray GCS 端口:            ${RELAX_RAY_REDIS_PORT}（GCS，训练 job 内 ray.init 会连此端口）"
+echo "  Ray Dashboard 端口:      ${RELAX_RAY_DASHBOARD_PORT}（ray job submit / list 用 http://127.0.0.1:${RELAX_RAY_DASHBOARD_PORT}）"
+echo "  注意: 6379 若仍有旧 Ray 未清，job 会误连旧集群；启动前清理会自动处理"
 echo "  Ray Serve 端口:          ${SERVE_PORT}"
 echo "  通信网卡 (gloo/tp):      ${GLOO_SOCKET_IFNAME}"
 echo "  指标项目 (project):      ${PROJECT_NAME}"
 if [ "${USE_SWANLAB}" = "1" ]; then
     echo "  SwanLab:                 启用 (project=${SWANLAB_PROJECT}, mode=${SWANLAB_MODE})"
+    echo "  SwanLab 实验名:          由关键超参自动生成（可用 SWANLAB_EXPERIMENT_NAME 覆盖）"
+    if python3 -c "import swanlab" 2>/dev/null; then
+        _SWANLAB_VER="$(python3 -c "import swanlab; print(getattr(swanlab, '__version__', 'unknown'))" 2>/dev/null || true)"
+        echo "  ✓ SwanLab 已安装 (python3, v${_SWANLAB_VER:-?})"
+    else
+        echo "  ⚠ python3 无法 import swanlab；Ray job 启动时会通过 runtime pip 安装"
+    fi
     if [ -z "${SWANLAB_API_KEY:-}" ]; then
         echo "  ⚠ SWANLAB_API_KEY 未设置，请在环境变量或 ${SCRIPT_DIR}/secrets.env 中配置"
     fi
+    echo "  SwanLab 本地目录:        ${SWANLAB_LOGDIR}"
 else
     echo "  SwanLab:                 关闭"
 fi
@@ -161,22 +272,13 @@ if [ "${missing}" -eq 1 ]; then
     exit 1
 fi
 
-# 检查端口是否已被占用（避免重启教师 server 失败）
-if nc -z "${TEACHER_HOST}" "${TEACHER_PORT}" 2>/dev/null; then
-    echo "⚠ TEACHER_PORT ${TEACHER_PORT} 已被占用（可能上次教师 server 还在跑）"
-    echo "  若想清理：  pkill -9 -f 'sglang.launch_server.*${TEACHER_PORT}'"
-fi
-
-# 检查协调器进程
-if pgrep -f "start_coordinator.py.*${TGSOPD_COORD_ENDPOINT}" > /dev/null 2>&1; then
-    echo "⚠ 协调器进程已在跑 (endpoint=${TGSOPD_COORD_ENDPOINT})"
-    echo "  若想清理：  pkill -9 -f 'start_coordinator.py.*${TGSOPD_COORD_ENDPOINT}'"
-fi
-
 echo "----------------------------------------------------------------"
 echo "✓ Sanity check 通过，开始启动..."
 echo ""
 mkdir -p "${TGSOPD_LOG_DIR}"
+if [ "${USE_SWANLAB}" = "1" ]; then
+    mkdir -p "${SWANLAB_LOGDIR}"
+fi
 echo "后台日志位置（启动后约 5 秒可 tail -f 看）："
 echo "  tail -f ${TGSOPD_LOG_DIR}/tgsopd_coord_*.log     # 协调器"
 echo "  tail -f ${TGSOPD_LOG_DIR}/tgsopd_teacher_*.log   # 教师 SGLang"
@@ -187,11 +289,17 @@ echo "================================================================"
 # 调用主训练脚本（透传所有环境变量）
 # ============================================================================
 export MODEL_DIR STUDENT_MODEL TEACHER_MODEL PROMPT_SET EVAL_PROMPT_SET
-export TEACHER_HOST TEACHER_PORT TEACHER_TP TGSOPD_COORD_ENDPOINT TGSOPD_LOG_DIR
+export RELAX_STUDENT_MODEL="${STUDENT_MODEL}" RELAX_TEACHER_MODEL="${TEACHER_MODEL}"
+export TEACHER_HOST TEACHER_PORT TEACHER_TP TEACHER_GPU_ID TEACHER_MEM_FRACTION_STATIC TGSOPD_COORD_ENDPOINT TGSOPD_LOG_DIR
 export MEGATRON SGLANG_ATTENTION_BACKEND NUM_GPUS STUDENT_GPUS SERVE_PORT PROJECT_NAME
+export MINI_BATCH_SIZE GLOBAL_BATCH_SIZE N_SAMPLES_PER_PROMPT MAX_RESP_LENGTH NUM_ROLLOUT
+export SKIP_ALL_EVAL SKIP_EVAL_BEFORE_TRAIN SKIP_TGSOPD_CLEANUP RELAX_FORCE_FRESH_RAY SMOKE
+export RELAX_RAY_REDIS_PORT RELAX_RAY_DASHBOARD_PORT RELAX_RAY_CLIENT_PORT RELAX_RAY_PORTS
+export RAY_ADDRESS RAY_JOB_ADDRESS TGSOPD_COORD_PORT TGSOPD_COORD_ENDPOINT
 export GLOO_SOCKET_IFNAME TP_SOCKET_IFNAME
-export USE_SWANLAB SWANLAB_API_KEY SWANLAB_PROJECT SWANLAB_EXPERIMENT_NAME
+export USE_SWANLAB SWANLAB_API_KEY SWANLAB_PROJECT SWANLAB_EXPERIMENT_NAME SWANLAB_RUN_SUFFIX
 export SWANLAB_MODE SWANLAB_WORKSPACE SWANLAB_LOGDIR SWANLAB_DESCRIPTION
+export TGSOPD_STEP_TIMEOUT_MS TGSOPD_TEACHER_DRAIN_TIMEOUT_S
 
 echo "================================================================"
 

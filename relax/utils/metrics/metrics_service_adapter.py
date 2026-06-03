@@ -7,7 +7,7 @@ from loguru import logger
 
 from relax.utils.metrics.client import get_metrics_client
 from relax.utils.timer import Timer
-from relax.utils.utils import get_serve_url
+from relax.utils.utils import get_serve_url, set_serve_port
 
 
 # Special key to mark timeline events in metrics
@@ -17,6 +17,11 @@ TIMELINE_EVENTS_KEY = "__timeline_events__"
 class MetricsServiceAdapter:
     def __init__(self, args: Namespace):
         self.args = args
+
+        # Ray workers are separate processes; they do not inherit set_serve_port()
+        # from the driver. Always honor CLI --serve-port here.
+        serve_port = getattr(args, "serve_port", 8000)
+        set_serve_port(serve_port)
 
         # Get service URL from get_serve_url with /metrics route prefix
         actual_service_url = get_serve_url(route_prefix="/metrics")
@@ -99,8 +104,7 @@ _global_adapter: Optional[MetricsServiceAdapter] = None
 def init_metrics_service_adapter(args: Namespace) -> MetricsServiceAdapter:
     """Initialize the global metrics service adapter.
 
-    The service URL is automatically determined using get_serve_url() with
-    the /metrics route prefix.
+    The service URL is built from ``args.serve_port`` and the Ray head node IP.
 
     Args:
         args: Configuration arguments
@@ -110,6 +114,7 @@ def init_metrics_service_adapter(args: Namespace) -> MetricsServiceAdapter:
     """
     global _global_adapter
     if _global_adapter is None:
+        set_serve_port(getattr(args, "serve_port", 8000))
         _global_adapter = MetricsServiceAdapter(args)
     return _global_adapter
 

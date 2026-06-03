@@ -20,6 +20,9 @@ echo "[$now] starting TGSOPD example..."
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
 RELAX_DIR="$(cd "${SCRIPT_DIR}/../.." &>/dev/null && pwd)"
+export RELAX="${RELAX:-${RELAX_DIR}}"
+WORKING_DIR="${WORKING_DIR:-${RELAX_DIR}}"
+cd "${RELAX_DIR}"
 
 # shellcheck source=/dev/null
 source "${RELAX_DIR}/scripts/entrypoint/detect_nic.sh"
@@ -31,6 +34,15 @@ TGSOPD_LOG_DIR="${TGSOPD_LOG_DIR:-/root/logs/tgsopd}"
 mkdir -p "${TGSOPD_LOG_DIR}"
 export TGSOPD_LOG_DIR
 echo "[TGSOPD] log dir: ${TGSOPD_LOG_DIR}"
+
+# SMOKE=1 须在读取超参默认值之前强制应用（run 脚本也可被直接调用）
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/smoke_preset.sh"
+if [ "${SMOKE:-0}" = "1" ]; then
+    echo "[TGSOPD][SMOKE] apply smoke preset before hyperparameter defaults"
+    relax_tgsopd_apply_smoke_preset
+fi
+relax_tgsopd_warn_partial_smoke_env
 
 # Auto-source local environment when not launched via an external entrypoint.
 #
@@ -60,6 +72,10 @@ elif [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ]; then
     export RELAX_ENTRYPOINT_MODE="external"
 fi
 
+# 复用 TGSOPD 清理 helper（协调器 / 教师端口释放、启动前校验）
+# shellcheck source=/dev/null
+source "${RELAX_DIR}/scripts/entrypoint/cleanup_tgsopd_stale.sh"
+
 MODEL_CONFIG_FILE="${MODEL_CONFIG_FILE:-${MODEL_CONFIG_DIR:-${RELAX_DIR}/scripts/models}/qwen3-1.7B.sh}"
 if [ -f "${MODEL_CONFIG_FILE}" ]; then
     # shellcheck source=/dev/null
@@ -83,14 +99,29 @@ EVAL_PROMPT_SET="${EVAL_PROMPT_SET:=${MODEL_DIR}/aime-2024/aime-2024.jsonl}"
 # ============================================================================
 # 超参数（对齐 on_policy_distillation.sh）
 # ============================================================================
-# 对齐 OPD 的 MAX_RESP_LENGTH=7168 / MAX_VAL_RESP_LENGTH=31744 / MINI_BATCH_SIZE=64 等
-MAX_RESP_LENGTH="${MAX_RESP_LENGTH:-7168}"
+if [ "${SMOKE:-0}" = "1" ]; then
+    # local.sh / model config 之后再次强制冒烟拓扑（避免中间步骤污染 env）
+    relax_tgsopd_apply_smoke_preset
+else
+    # 对齐 OPD 的 MAX_RESP_LENGTH=7168 / MAX_VAL_RESP_LENGTH=31744 / MINI_BATCH_SIZE=64 等
+    MAX_RESP_LENGTH="${MAX_RESP_LENGTH:-7168}"
+    MAX_VAL_RESP_LENGTH="${MAX_VAL_RESP_LENGTH:-31744}"
+    MINI_BATCH_SIZE="${MINI_BATCH_SIZE:-64}"     # rollout-batch-size
+    N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-4}"  # 对齐 N_RESPONSES=4
+    STUDENT_GPUS="${STUDENT_GPUS:-3}"
+fi
 MAX_VAL_RESP_LENGTH="${MAX_VAL_RESP_LENGTH:-31744}"
-MINI_BATCH_SIZE="${MINI_BATCH_SIZE:-64}"     # rollout-batch-size
-N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-4}"  # 对齐 N_RESPONSES=4
 # Megatron 要求 global_batch_size % (micro_batch_size * dp_size) == 0
-# OPD 原版 4 卡时 global=128 可行；3 卡学生时需向下对齐到 dp 的倍数（128→126）
-STUDENT_GPUS="${STUDENT_GPUS:-3}"
+# 否则每卡样本数不是 n_samples_per_prompt 的整数倍（例如 64/3 → batch_size=255 报错）。
+_RAW_MINI_BATCH="${MINI_BATCH_SIZE}"
+MINI_BATCH_SIZE=$(( (_RAW_MINI_BATCH / STUDENT_GPUS) * STUDENT_GPUS ))
+if [ "${MINI_BATCH_SIZE}" -lt "${STUDENT_GPUS}" ]; then
+    MINI_BATCH_SIZE="${STUDENT_GPUS}"
+fi
+if [ "${MINI_BATCH_SIZE}" -ne "${_RAW_MINI_BATCH}" ]; then
+    echo "[TGSOPD] rollout-batch-size ${_RAW_MINI_BATCH} 不能被 STUDENT_GPUS=${STUDENT_GPUS} 整除，调整为 ${MINI_BATCH_SIZE}（每轮 $((MINI_BATCH_SIZE * N_SAMPLES_PER_PROMPT)) 条样本）"
+fi
+export MINI_BATCH_SIZE
 _RAW_GLOBAL_BATCH="${GLOBAL_BATCH_SIZE:-$((MINI_BATCH_SIZE * 2))}"
 GLOBAL_BATCH_SIZE=$(( (_RAW_GLOBAL_BATCH / STUDENT_GPUS) * STUDENT_GPUS ))
 if [ "${GLOBAL_BATCH_SIZE}" -lt "${STUDENT_GPUS}" ]; then
@@ -106,26 +137,58 @@ LOG_PROB_TOP_K="${LOG_PROB_TOP_K:-16}"       # 对齐 OPD 默认 16
 LR="${LR:-1e-6}"                              # 对齐 OPD lr=1e-6
 NUM_ROLLOUT="${NUM_ROLLOUT:-200}"
 
+if [ "${SMOKE:-0}" = "1" ]; then
+    relax_tgsopd_smoke_validate || exit 1
+fi
+
 # 评估
 TEST_FREQ="${TEST_FREQ:-50}"                  # 对齐 OPD test_freq=50
 EVAL_N_SAMPLES="${EVAL_N_SAMPLES:-16}"        # 对齐 val_kwargs.n=16
 EVAL_TEMPERATURE="${EVAL_TEMPERATURE:-0.7}"   # 对齐 val_kwargs.temperature=0.7
 EVAL_TOP_P="${EVAL_TOP_P:-0.95}"              # 对齐 val_kwargs.top_p=0.95
-SKIP_EVAL_BEFORE_TRAIN="${SKIP_EVAL_BEFORE_TRAIN:-0}"  # OPD val_before_train=True
+SKIP_EVAL_BEFORE_TRAIN="${SKIP_EVAL_BEFORE_TRAIN:-0}"  # 1=跳过训练前 AIME eval
 
 # ============================================================================
 # Step 1: 启动 TGSOPD 协调器（默认自动后台启动）
 # ============================================================================
-TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT:=ipc:///tmp/tgsopd_${SLURM_JOB_ID:-local_$$}.sock}"
+TGSOPD_COORD_PORT="${TGSOPD_COORD_PORT:-29555}"
+TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT:-tcp://127.0.0.1:${TGSOPD_COORD_PORT}}"
+export TGSOPD_COORD_PORT TGSOPD_COORD_ENDPOINT
+TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-5000}"
+export TGSOPD_STEP_TIMEOUT_MS
+COORD_LOG="${TGSOPD_LOG_DIR}/tgsopd_coord_${now}.log"
 
-if [ -z "$SKIP_AUTO_COORDINATOR" ] && ! pgrep -f "start_coordinator.py.*${TGSOPD_COORD_ENDPOINT}" > /dev/null; then
-    echo "[auto-launch] TGSOPD coordinator at ${TGSOPD_COORD_ENDPOINT} (background)"
-    nohup /usr/bin/python3 "${RELAX_DIR}/examples/tgsopd/start_coordinator.py" \
-        --endpoint "${TGSOPD_COORD_ENDPOINT}" \
-        > "${TGSOPD_LOG_DIR}/tgsopd_coord_${now}.log" 2>&1 &
-    COORD_PID=$!
-    echo "[auto-launch] coordinator PID=${COORD_PID}, log=${TGSOPD_LOG_DIR}/tgsopd_coord_${now}.log"
-    sleep 2
+if [ -z "$SKIP_AUTO_COORDINATOR" ]; then
+    if pgrep -f "start_coordinator.py.*${TGSOPD_COORD_ENDPOINT}" > /dev/null; then
+        echo "[auto-launch] TGSOPD coordinator already running at ${TGSOPD_COORD_ENDPOINT}"
+    else
+        if nc -z 127.0.0.1 "${TGSOPD_COORD_PORT}" 2>/dev/null; then
+            echo "[auto-launch] 协调器端口 ${TGSOPD_COORD_PORT} 被占用，尝试释放..."
+            _relax_cleanup_force_free_port "${TGSOPD_COORD_PORT}"
+            if ! _relax_cleanup_wait_port_free 127.0.0.1 "${TGSOPD_COORD_PORT}" 15; then
+                echo "ERROR: 协调器端口 127.0.0.1:${TGSOPD_COORD_PORT} 仍被占用，无法启动"
+                exit 1
+            fi
+        fi
+        echo "[auto-launch] TGSOPD coordinator at ${TGSOPD_COORD_ENDPOINT} (background)"
+        nohup /usr/bin/python3 "${RELAX_DIR}/examples/tgsopd/start_coordinator.py" \
+            --endpoint "${TGSOPD_COORD_ENDPOINT}" \
+            > "${COORD_LOG}" 2>&1 &
+        COORD_PID=$!
+        echo "[auto-launch] coordinator PID=${COORD_PID}, log=${COORD_LOG}"
+        sleep 2
+        if ! nc -z 127.0.0.1 "${TGSOPD_COORD_PORT}" 2>/dev/null; then
+            echo "ERROR: 协调器启动失败，端口 ${TGSOPD_COORD_PORT} 未监听"
+            tail -n 30 "${COORD_LOG}" 2>/dev/null || true
+            exit 1
+        fi
+        if ! pgrep -f "start_coordinator.py.*${TGSOPD_COORD_ENDPOINT}" > /dev/null; then
+            echo "ERROR: 协调器进程已退出"
+            tail -n 30 "${COORD_LOG}" 2>/dev/null || true
+            exit 1
+        fi
+        echo "[auto-launch] coordinator is listening on ${TGSOPD_COORD_ENDPOINT}"
+    fi
 fi
 
 # ============================================================================
@@ -134,46 +197,64 @@ fi
 TEACHER_HOST="${TEACHER_HOST:-127.0.0.1}"
 TEACHER_PORT="${TEACHER_PORT:-30010}"
 TEACHER_TP="${TEACHER_TP:-1}"   # 对齐：1.5B 不需要 TP=2
+# 教师默认独占最后一张 GPU（3 卡学生时 → GPU 3），避免与学生 rollout 抢 GPU 0
+TEACHER_GPU_ID="${TEACHER_GPU_ID:-${STUDENT_GPUS}}"
+TEACHER_MEM_FRACTION_STATIC="${TEACHER_MEM_FRACTION_STATIC:-0.75}"
+TEACHER_LOG="${TGSOPD_LOG_DIR}/tgsopd_teacher_${now}.log"
 
-# SGLang attention 后端：flashinfer（默认，需 flashinfer 版本匹配）| triton（不依赖 flashinfer）
-SGLANG_ATTENTION_BACKEND="${SGLANG_ATTENTION_BACKEND:-flashinfer}"
+# SGLang attention 后端：triton（默认，Ampere 稳）| fa3 | flashinfer（需 flashinfer≥0.6.4）
+SGLANG_ATTENTION_BACKEND="${SGLANG_ATTENTION_BACKEND:-triton}"
 case "${SGLANG_ATTENTION_BACKEND}" in
-    flashinfer|triton) ;;
+    triton|fa3|flashinfer) ;;
     *)
-        echo "ERROR: SGLANG_ATTENTION_BACKEND 只能是 flashinfer 或 triton，当前: ${SGLANG_ATTENTION_BACKEND}"
+        echo "ERROR: SGLANG_ATTENTION_BACKEND 只能是 triton、fa3 或 flashinfer，当前: ${SGLANG_ATTENTION_BACKEND}"
         exit 1
         ;;
 esac
 TEACHER_SGLANG_EXTRA_ARGS=(--attention-backend "${SGLANG_ATTENTION_BACKEND}")
-# triton attention 时，采样层也改用 pytorch，避免仍触发 flashinfer 版本检查
-if [ "${SGLANG_ATTENTION_BACKEND}" = "triton" ]; then
+# 非 flashinfer 时采样用 pytorch，避免 flashinfer 版本检查 / 依赖冲突
+if [ "${SGLANG_ATTENTION_BACKEND}" != "flashinfer" ]; then
     TEACHER_SGLANG_EXTRA_ARGS+=(--sampling-backend pytorch)
 fi
 
 if [ -z "$SKIP_AUTO_TEACHER" ] && ! nc -z "${TEACHER_HOST}" "${TEACHER_PORT}" 2>/dev/null; then
-    echo "[auto-launch] teacher SGLang server at ${TEACHER_HOST}:${TEACHER_PORT} (tp=${TEACHER_TP}, attention=${SGLANG_ATTENTION_BACKEND}, background)"
-    # 关键 env：让教师 SGLang 子进程内的 LP 知道协调器 endpoint + role
+    echo "[auto-launch] teacher SGLang server at ${TEACHER_HOST}:${TEACHER_PORT} (tp=${TEACHER_TP}, gpu=${TEACHER_GPU_ID}, mem=${TEACHER_MEM_FRACTION_STATIC}, attention=${SGLANG_ATTENTION_BACKEND})"
+    # 关键 env：让教师 SGLang 子进程内的 LP 知道协调器 endpoint + role；CUDA_VISIBLE_DEVICES 绑定独占 GPU
     TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT}" \
     TGSOPD_ROLE=teacher \
+    TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-5000}" \
+    CUDA_VISIBLE_DEVICES="${TEACHER_GPU_ID}" \
     nohup /usr/bin/python3 -m sglang.launch_server \
         --model-path "${TEACHER_MODEL}" \
         --enable-custom-logit-processor \
         --tp-size "${TEACHER_TP}" \
         --port "${TEACHER_PORT}" \
-        --mem-fraction-static 0.6 \
+        --mem-fraction-static "${TEACHER_MEM_FRACTION_STATIC}" \
         "${TEACHER_SGLANG_EXTRA_ARGS[@]}" \
-        > "${TGSOPD_LOG_DIR}/tgsopd_teacher_${now}.log" 2>&1 &
+        > "${TEACHER_LOG}" 2>&1 &
     TEACHER_PID=$!
-    echo "[auto-launch] teacher PID=${TEACHER_PID}, log=${TGSOPD_LOG_DIR}/tgsopd_teacher_${now}.log"
+    echo "[auto-launch] teacher PID=${TEACHER_PID}, log=${TEACHER_LOG}"
 
     echo "[auto-launch] waiting for teacher server healthy..."
+    TEACHER_HEALTHY=0
     for i in {1..60}; do
         if curl -s "http://${TEACHER_HOST}:${TEACHER_PORT}/health_generate" >/dev/null 2>&1; then
             echo "[auto-launch] teacher server is healthy."
+            TEACHER_HEALTHY=1
             break
+        fi
+        if ! kill -0 "${TEACHER_PID}" 2>/dev/null; then
+            echo "ERROR: 教师 SGLang 进程已退出（可能显存不足 OOM）"
+            tail -n 40 "${TEACHER_LOG}" 2>/dev/null || true
+            exit 1
         fi
         sleep 5
     done
+    if [ "${TEACHER_HEALTHY}" -ne 1 ]; then
+        echo "ERROR: 教师 SGLang 在 300 秒内未就绪，请检查 ${TEACHER_LOG}"
+        tail -n 40 "${TEACHER_LOG}" 2>/dev/null || true
+        exit 1
+    fi
 fi
 
 # ============================================================================
@@ -213,30 +294,41 @@ TGSOPD_ARGS=(
     --tgsopd-teacher-temperature "${TEACHER_TEMPERATURE}"  # 对齐 TEACHER_TEMPERATURE=1.0
     --tgsopd-coord-endpoint "${TGSOPD_COORD_ENDPOINT}"
     --tgsopd-teacher-router-url "http://${TEACHER_HOST}:${TEACHER_PORT}"
-    --tgsopd-step-timeout-ms 30000
+    --tgsopd-teacher-load "${TEACHER_MODEL}"
+    --tgsopd-step-timeout-ms "${TGSOPD_STEP_TIMEOUT_MS:-5000}"
+    --tgsopd-teacher-drain-timeout-s "${TGSOPD_TEACHER_DRAIN_TIMEOUT_S:-60}"
 )
 
 # === 复用现有 OPD KL loss 路径 ===
 # fanout 后的教师 logprob 被写到 sample.teacher_log_probs，
 # 由 apply_opd_kl_to_advantages 直接计算 OPD KL，作为 reward 注入 advantage。
+OPD_KL_COEF="${OPD_KL_COEF:-1.0}"
 OPD_REUSE_ARGS=(
     --use-opd
     --opd-type sglang
-    --opd-kl-coef 1.0
+    --opd-kl-coef "${OPD_KL_COEF}"
     --opd-log-prob-top-k "${LOG_PROB_TOP_K}"              # 对齐 LOG_PROB_TOP_K=16
     --rm-url "http://${TEACHER_HOST}:${TEACHER_PORT}/generate"
 )
 
-EVAL_ARGS=(
-    --eval-interval "${TEST_FREQ}"                        # 对齐 test_freq=50
-    --eval-prompt-data aime "${EVAL_PROMPT_SET}"
-    --n-samples-per-eval-prompt "${EVAL_N_SAMPLES}"       # 对齐 val_kwargs.n=16
-    --eval-max-response-len "${MAX_VAL_RESP_LENGTH}"      # 对齐 MAX_VAL_RESP_LENGTH=31744
-    --eval-top-p "${EVAL_TOP_P}"                          # 对齐 val_kwargs.top_p=0.95
-)
-# 对齐 OPD val_before_train=True：默认**不**跳过启动前的 eval
-if [ "${SKIP_EVAL_BEFORE_TRAIN}" = "1" ]; then
-    EVAL_ARGS+=(--skip-eval-before-train)
+EVAL_ARGS=()
+if [ "${SMOKE:-0}" = "1" ] || [ "${SKIP_ALL_EVAL:-0}" = "1" ]; then
+    # 冒烟 / 调试：不传 eval 数据集与 eval-interval，彻底跳过训练前 AIME 与训练中 eval
+    EVAL_ARGS=(--skip-eval-before-train)
+    echo "[TGSOPD] SMOKE/SKIP_ALL_EVAL: skip all eval (no eval-prompt-data, no eval-interval)"
+else
+    EVAL_ARGS=(
+        --eval-interval "${TEST_FREQ}"                # 对齐 test_freq=50
+        --eval-prompt-data aime "${EVAL_PROMPT_SET}"
+        --n-samples-per-eval-prompt "${EVAL_N_SAMPLES}"   # 对齐 val_kwargs.n=16
+        --eval-max-response-len "${MAX_VAL_RESP_LENGTH}"  # 对齐 MAX_VAL_RESP_LENGTH=31744
+        --eval-top-p "${EVAL_TOP_P}"                      # 对齐 val_kwargs.top_p=0.95
+    )
+    # 训练前 eval：默认开启（对齐 OPD val_before_train=True）；SKIP_EVAL_BEFORE_TRAIN=1 跳过
+    if [ "${SKIP_EVAL_BEFORE_TRAIN}" = "1" ]; then
+        EVAL_ARGS+=(--skip-eval-before-train)
+    fi
+    echo "[TGSOPD] skip-eval-before-train=${SKIP_EVAL_BEFORE_TRAIN} (1=跳过训练前 AIME eval)"
 fi
 
 PERF_ARGS=(
@@ -281,14 +373,51 @@ SGLANG_ARGS=(
     --sglang-mem-fraction-static 0.8
     --sglang-attention-backend "${SGLANG_ATTENTION_BACKEND}"
 )
-if [ "${SGLANG_ATTENTION_BACKEND}" = "triton" ]; then
+if [ "${SGLANG_ATTENTION_BACKEND}" != "flashinfer" ]; then
     SGLANG_ARGS+=(--sglang-sampling-backend pytorch)
 fi
 
-EXPERIMENT_NAME="qwen3-1p7B-tgsopd-${now}"
 # Ray Serve 默认 8000；宿主机 Jitsi 等常占用该端口，可通过 SERVE_PORT 覆盖
 SERVE_PORT="${SERVE_PORT:-18080}"
 echo "[TGSOPD] Ray Serve port: ${SERVE_PORT}"
+
+# SwanLab / TensorBoard 实验名：师生模型名 + 关键超参，不含时间戳
+_sanitize_run_tag() {
+    echo "$1" | tr ' /' '__' | sed 's/[^a-zA-Z0-9._-]/-/g' | sed 's/--*/-/g'
+}
+_model_short_name() {
+    _sanitize_run_tag "$(basename "$1")"
+}
+_build_experiment_name() {
+    local stu_tag tch_tag data_tag name
+    stu_tag="$(_model_short_name "${STUDENT_MODEL}")"
+    tch_tag="$(_model_short_name "${TEACHER_MODEL}")"
+    data_tag="$(_model_short_name "${PROMPT_SET}")"
+    data_tag="${data_tag%.jsonl}"
+    name="stu-${stu_tag}_tch-${tch_tag}_data-${data_tag}"
+    name="${name}_k${LOG_PROB_TOP_K}_lr${LR}_rbs${MINI_BATCH_SIZE}_ns${N_SAMPLES_PER_PROMPT}"
+    name="${name}_gbs${GLOBAL_BATCH_SIZE}_resp${MAX_RESP_LENGTH}_T${TEMPERATURE}_tt${TEACHER_TEMPERATURE}"
+    name="${name}_opd${OPD_KL_COEF:-1.0}_sg${STUDENT_GPUS:-3}"
+    if [ -n "${SWANLAB_RUN_SUFFIX:-}" ]; then
+        name="${name}_${SWANLAB_RUN_SUFFIX}"
+    fi
+    echo "${name}"
+}
+_build_swanlab_description() {
+    local stu_tag tch_tag data_tag
+    stu_tag="$(_model_short_name "${STUDENT_MODEL}")"
+    tch_tag="$(_model_short_name "${TEACHER_MODEL}")"
+    data_tag="$(_model_short_name "${PROMPT_SET}")"
+    data_tag="${data_tag%.jsonl}"
+    cat <<EOF
+TGSOPD+OPD | student=${stu_tag} | teacher=${tch_tag} | data=${data_tag} | k=${LOG_PROB_TOP_K} | lr=${LR} | rbs=${MINI_BATCH_SIZE} | ns=${N_SAMPLES_PER_PROMPT} | gbs=${GLOBAL_BATCH_SIZE} | max_resp=${MAX_RESP_LENGTH} | T=${TEMPERATURE} | tch_T=${TEACHER_TEMPERATURE} | opd_kl=${OPD_KL_COEF:-1.0} | student_gpus=${STUDENT_GPUS:-3} | eval_n=${EVAL_N_SAMPLES} | num_rollout=${NUM_ROLLOUT}
+EOF
+}
+EXPERIMENT_NAME="${SWANLAB_EXPERIMENT_NAME:-$(_build_experiment_name)}"
+SWANLAB_DESCRIPTION="${SWANLAB_DESCRIPTION:-$(_build_swanlab_description)}"
+echo "[TGSOPD] SwanLab experiment: ${EXPERIMENT_NAME}"
+echo "[TGSOPD] SwanLab description: ${SWANLAB_DESCRIPTION}"
+
 WANDB_ARGS=(
     --use-clearml
     --use-metrics-service
@@ -300,6 +429,27 @@ WANDB_ARGS=(
 # === SwanLab 上报（对齐 verl OPD trainer.logger=['console','swanlab']）===
 # 启用方式：export USE_SWANLAB=1 + SWANLAB_API_KEY=<key>（也可命令行覆盖）
 # 关闭：默认 USE_SWANLAB 未设置 → SWANLAB_ARGS 为空，不影响 wandb / tensorboard。
+SWANLAB_LOGDIR="${SWANLAB_LOGDIR:-${TGSOPD_LOG_DIR}/swanlab}"
+_swanlab_sync_fallback() {
+    if [ "${USE_SWANLAB:-0}" != "1" ] || [ "${SWANLAB_MODE:-cloud}" != "cloud" ]; then
+        return 0
+    fi
+    local swanlog_root="${SWANLAB_LOGDIR}/swanlog"
+    if [ ! -d "${swanlog_root}" ]; then
+        return 0
+    fi
+    if ! python3 -c "import swanlab" 2>/dev/null; then
+        echo "[TGSOPD] SwanLab sync fallback skipped: swanlab not installed"
+        return 0
+    fi
+    local latest_run=""
+    latest_run="$(find "${swanlog_root}" -maxdepth 1 -type d -name 'run-*' -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-)"
+    if [ -z "${latest_run}" ]; then
+        return 0
+    fi
+    echo "[TGSOPD] SwanLab sync fallback: ${latest_run}"
+    python3 -m swanlab sync "${latest_run}" || echo "[TGSOPD] ⚠ SwanLab sync fallback failed (check network / SWANLAB_API_KEY)"
+}
 SWANLAB_ARGS=()
 if [ "${USE_SWANLAB:-0}" = "1" ]; then
     SWANLAB_ARGS=(
@@ -310,8 +460,9 @@ if [ "${USE_SWANLAB:-0}" = "1" ]; then
     )
     [ -n "${SWANLAB_API_KEY:-}" ] && SWANLAB_ARGS+=(--swanlab-api-key "${SWANLAB_API_KEY}")
     [ -n "${SWANLAB_WORKSPACE:-}" ] && SWANLAB_ARGS+=(--swanlab-workspace "${SWANLAB_WORKSPACE}")
-    [ -n "${SWANLAB_LOGDIR:-}" ] && SWANLAB_ARGS+=(--swanlab-logdir "${SWANLAB_LOGDIR}")
+    SWANLAB_ARGS+=(--swanlab-logdir "${SWANLAB_LOGDIR}")
     [ -n "${SWANLAB_DESCRIPTION:-}" ] && SWANLAB_ARGS+=(--swanlab-description "${SWANLAB_DESCRIPTION}")
+    mkdir -p "${SWANLAB_LOGDIR}"
 fi
 
 MISC_ARGS=(
@@ -333,8 +484,10 @@ MODE=${MODE:-"sync"}
 STUDENT_GPUS="${STUDENT_GPUS:-3}"
 
 if [ "${MODE}" = "sync" ]; then
-    ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
-        -- python3 relax/entrypoints/train.py \
+    ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOB_ADDRESS:-http://127.0.0.1:${RELAX_RAY_DASHBOARD_PORT:-8265}}" \
+        --working-dir "${WORKING_DIR}" \
+        --runtime-env-json="${RUNTIME_ENV_JSON}" \
+        -- python3 -m relax.entrypoints.train \
         --resource "{\"actor\": [1, ${STUDENT_GPUS}], \"rollout\": [1, ${STUDENT_GPUS}]}" \
         --max-staleness 0 \
         --num-data-storage-units 1 \
@@ -354,8 +507,10 @@ if [ "${MODE}" = "sync" ]; then
         "${MISC_ARGS[@]}" \
         2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-${now}.log"
 elif [ "${MODE}" = "async" ]; then
-    ray job submit ${RAY_NO_WAIT:+--no-wait} --address="http://127.0.0.1:8265" \
-        -- python3 relax/entrypoints/train.py \
+    ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOB_ADDRESS:-http://127.0.0.1:${RELAX_RAY_DASHBOARD_PORT:-8265}}" \
+        --working-dir "${WORKING_DIR}" \
+        --runtime-env-json="${RUNTIME_ENV_JSON}" \
+        -- python3 -m relax.entrypoints.train \
         --resource '{"actor": [1, 2], "rollout": [1, 4], "reference": [1, 1], "actor_fwd": [1, 1], "advantages": [1, 0]}' \
         --max-staleness 2 \
         --num-data-storage-units 1 \
@@ -380,3 +535,5 @@ else
     echo "Unknown MODE: ${MODE}. Use 'sync' or 'async'."
     exit 1
 fi
+
+_swanlab_sync_fallback

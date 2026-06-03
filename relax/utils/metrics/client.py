@@ -241,6 +241,24 @@ class MetricsClient:
             print(f"[MetricsClient] report_step exception: {e}")
             return {"status": "error", "message": str(e)}
 
+    def finish_tracking(self, timeout: float = 120.0) -> Dict[str, Any]:
+        """Ask MetricsService to flush tracking backends (e.g. SwanLab finish).
+
+        Must be called before Ray Serve shutdown when using cloud tracking.
+        """
+        try:
+            response = requests.post(f"{self.service_url}/finish", json={}, timeout=timeout)
+            if response.status_code != 200:
+                print(f"[MetricsClient] finish failed: HTTP {response.status_code}, response: {response.text}")
+                return {"status": "error", "message": f"HTTP {response.status_code}: {response.text}"}
+            result = response.json()
+            if result.get("status") != "success":
+                print(f"[MetricsClient] finish failed: {result}")
+            return result
+        except Exception as e:
+            print(f"[MetricsClient] finish exception: {e}")
+            return {"status": "error", "message": str(e)}
+
     def health_check(self) -> Dict[str, Any]:
         """Check the health of the metrics service.
 

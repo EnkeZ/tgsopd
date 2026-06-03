@@ -40,8 +40,11 @@ def _resolve_coord_endpoint(args) -> str:
     explicit = getattr(args, "tgsopd_coord_endpoint", None)
     if explicit:
         return str(explicit)
-    job_id = os.environ.get("SLURM_JOB_ID") or str(os.getpid())
-    return f"ipc:///tmp/tgsopd_{job_id}.sock"
+    env_endpoint = os.environ.get("TGSOPD_COORD_ENDPOINT")
+    if env_endpoint:
+        return str(env_endpoint)
+    port = os.environ.get("TGSOPD_COORD_PORT", "29555")
+    return f"tcp://127.0.0.1:{port}"
 
 
 def apply_tgsopd_server_args(
@@ -68,6 +71,7 @@ def apply_tgsopd_server_args(
         return server_args_dict
 
     endpoint = _resolve_coord_endpoint(args)
+    timeout_ms = int(getattr(args, "tgsopd_step_timeout_ms", 5000))
 
     # 1. 启用 SGLang 的 CustomLogitProcessor 支持
     server_args_dict["enable_custom_logit_processor"] = True
@@ -75,12 +79,22 @@ def apply_tgsopd_server_args(
     # 2. 注入环境变量（必须在 launch_server_process 之前设；spawn 模式子进程会继承）
     os.environ["TGSOPD_COORD_ENDPOINT"] = endpoint
     os.environ["TGSOPD_ROLE"] = role
+    os.environ["TGSOPD_STEP_TIMEOUT_MS"] = str(timeout_ms)
 
     logger.warning(
         f"[TGSOPD] apply_tgsopd_server_args: role={role} endpoint={endpoint} "
-        f"enable_custom_logit_processor=True"
+        f"step_timeout_ms={timeout_ms} enable_custom_logit_processor=True"
     )
     return server_args_dict
+
+
+def notify_tgsopd_student_finished(args, req_id: str) -> None:
+    """After student generate completes, abort the paired teacher decode promptly."""
+    if not getattr(args, "use_tgsopd", False) or not req_id:
+        return
+    from relax.algorithms.tgsopd.tgsopd_utils import notify_coordinator_eos
+
+    notify_coordinator_eos(_resolve_coord_endpoint(args), str(req_id))
 
 
 # ---------------------------------------------------------------------------
@@ -140,6 +154,17 @@ def inject_tgsopd_payload(
     if evaluation:
         return payload
 
+    req_id = _build_request_id(sample, args)
+    if hasattr(sample, "metadata"):
+        if sample.metadata is None:
+            sample.metadata = {}
+        if isinstance(sample.metadata, dict):
+            sample.metadata["tgsopd_req_id"] = req_id
+
+    # Router 可能丢弃 nested custom_params；顶层 rid 可由 SGLang Req patch 回填 tgsopd_req_id。
+    payload["rid"] = req_id
+    payload["routing_key"] = req_id
+
     # 延迟 import：只有真启用 TGSOPD 时才 import sglang 相关依赖
     if role == "student":
         from relax.algorithms.tgsopd.student_logit_processor import (
@@ -148,7 +173,7 @@ def inject_tgsopd_payload(
 
         lp_str = TGSOPDStudentLogitProcessor.to_str()
         custom_params = {
-            "tgsopd_req_id": _build_request_id(sample, args),
+            "tgsopd_req_id": req_id,
             "eos_token_id": _get_eos_token_id(args),
         }
     elif role == "teacher":
@@ -158,7 +183,7 @@ def inject_tgsopd_payload(
 
         lp_str = TGSOPDTeacherLogitProcessor.to_str()
         custom_params = {
-            "tgsopd_req_id": _build_request_id(sample, args),
+            "tgsopd_req_id": req_id,
             "tgsopd_top_k": int(getattr(args, "tgsopd_top_k", 32)),
             "tgsopd_teacher_temperature": float(
                 getattr(args, "tgsopd_teacher_temperature", 1.0)

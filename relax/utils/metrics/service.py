@@ -13,6 +13,7 @@ from ray import serve
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.adapters.apprise import _AppriseAdapter
 from relax.utils.metrics.adapters.clearml import _ClearMLAdapter
+from relax.utils.metrics.adapters.swanlab import finish_swanlab, init_swanlab_primary, log_swanlab
 from relax.utils.metrics.adapters.tensorboard import _TensorboardAdapter
 from relax.utils.metrics.adapters.wandb import _is_offline_mode
 from relax.utils.metrics.timeline_trace import TimelineTraceAdapter
@@ -97,7 +98,7 @@ class MetricsService:
 
     Deployed as a Ray Serve endpoint, this service collects metrics from
     training/inference processes and forwards them to configured backends
-    (TensorBoard, W&B, ClearML) at step boundaries.
+    (TensorBoard, W&B, ClearML, SwanLab) at step boundaries.
     """
 
     def __init__(self, healthy: Any, pg: Optional[Any], config: Namespace, role: str = "metrics") -> None:
@@ -138,6 +139,19 @@ class MetricsService:
                 logger.error(f"Failed to initialize W&B adapter: {e}")
                 self._use_wandb = False
 
+        self._use_swanlab = False
+        self._swanlab_logdir: Optional[str] = getattr(config, "swanlab_logdir", None)
+        if getattr(config, "use_swanlab", False):
+            try:
+                self._use_swanlab = init_swanlab_primary(config)
+                if self._use_swanlab:
+                    logger.info("SwanLab adapter initialized")
+                    run_logdir = getattr(config, "swanlab_run_logdir", None)
+                    if run_logdir:
+                        self._swanlab_logdir = run_logdir
+            except Exception as e:
+                logger.error(f"Failed to initialize SwanLab adapter: {e}")
+
         # Initialize TimelineTrace adapter
         timeline_dump_dir = getattr(config, "timeline_dump_dir", None)
         if timeline_dump_dir:
@@ -146,7 +160,12 @@ class MetricsService:
         else:
             self._timeline_adapter = None
 
-        logger.info(f"MetricsService initialized with adapters: {list(self._adapters.keys())}")
+        backends = list(self._adapters.keys())
+        if self._use_wandb:
+            backends.append("wandb")
+        if self._use_swanlab:
+            backends.append("swanlab")
+        logger.info(f"MetricsService initialized with adapters: {backends}")
 
     @staticmethod
     def _init_wandb(config: Namespace) -> None:
@@ -296,6 +315,15 @@ class MetricsService:
                         report_results["apprise"] = f"error: {e}"
                         logger.exception(f"Failed to report to Apprise: {e}")
 
+                if self._use_swanlab:
+                    try:
+                        log_swanlab(metrics_dict, step=step)
+                        report_results["swanlab"] = "success"
+                        logger.debug(f"Reported {len(metrics_dict)} metrics to SwanLab for step {step}")
+                    except Exception as e:
+                        report_results["swanlab"] = f"error: {e}"
+                        logger.exception(f"Failed to report to SwanLab: {e}")
+
             # Handle timeline events dumping
             # Timeline events are accumulated directly in the adapter, dump on step report
             if self._timeline_adapter and self._timeline_adapter.get_event_count() > 0:
@@ -320,6 +348,34 @@ class MetricsService:
             logger.error(f"Failed to report step {request.step}: {e}")
             return {"status": "error", "message": str(e)}
 
+    @app.post("/finish")
+    async def finish(self) -> Dict[str, Any]:
+        """Flush tracking backends before Ray Serve shutdown.
+
+        SwanLab runs inside this MetricsService replica; callers must invoke
+        this endpoint before ``serve.shutdown()`` so cloud uploads complete.
+        """
+        results: Dict[str, Any] = {}
+        if self._use_swanlab:
+            try:
+                finish_result = finish_swanlab()
+                results["swanlab"] = finish_result.get("status", "unknown")
+                run_logdir = finish_result.get("logdir")
+                if run_logdir:
+                    self._swanlab_logdir = run_logdir
+                if finish_result.get("message"):
+                    results["swanlab_message"] = finish_result["message"]
+            except Exception as e:
+                results["swanlab"] = f"error: {e}"
+                logger.exception(f"Failed to finish SwanLab: {e}")
+
+        return {
+            "status": "success",
+            "message": "MetricsService finish completed",
+            "results": results,
+            "swanlab_logdir": self._swanlab_logdir,
+        }
+
     @app.get("/health")
     async def health(self) -> Dict[str, Any]:
         """Health check endpoint for the metrics service."""
@@ -328,6 +384,7 @@ class MetricsService:
             "service": "metrics",
             "adapters": list(self._adapters.keys()),
             "wandb_enabled": self._use_wandb,
+            "swanlab_enabled": self._use_swanlab,
         }
 
     @app.get("/query_metrics")
@@ -371,5 +428,6 @@ class MetricsService:
             "service": "metrics",
             "adapters_configured": list(self._adapters.keys()),
             "use_wandb": self._use_wandb,
+            "use_swanlab": self._use_swanlab,
             "buffer_size": len(self.metrics_buffer._buffer),
         }
