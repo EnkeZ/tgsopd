@@ -169,6 +169,9 @@ class Sample:
         if "weight_version" in meta_info:
             self.weight_versions.append(meta_info["weight_version"])
 
+        if "tgsopd_teacher_topk_token_ids" in meta_info:
+            self.teacher_topk_token_ids = meta_info["tgsopd_teacher_topk_token_ids"]
+
         match meta_info["finish_reason"]["type"]:
             case "length":
                 self.status = Sample.Status.TRUNCATED

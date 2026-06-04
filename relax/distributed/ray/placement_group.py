@@ -10,6 +10,7 @@ from relax.utils.http_utils import get_host_info
 from relax.utils.logging_utils import get_logger
 
 from .actor_group import RayTrainGroup
+from .utils import NOSET_VISIBLE_DEVICES_ENV_VARS_LIST
 
 
 logger = get_logger(__name__)
@@ -79,6 +80,18 @@ def allocate_train_group(args, num_gpus, pg, runtime_env=None):
     )
 
 
+def _uses_native_tgsopd(args):
+    return getattr(args, "use_tgsopd", False) and getattr(args, "tgsopd_mode", "legacy-zmq") == "native-sglang"
+
+
+def _runtime_env_with_visible_device_passthrough(runtime_env):
+    merged = dict(runtime_env or {})
+    env_vars = dict(merged.get("env_vars") or {})
+    env_vars.update({name: "1" for name in NOSET_VISIBLE_DEVICES_ENV_VARS_LIST})
+    merged["env_vars"] = env_vars
+    return merged
+
+
 def create_rollout_manager(args, pg, data_source=None, runtime_env=None):
     from .rollout import RolloutManager
 
@@ -88,10 +101,15 @@ def create_rollout_manager(args, pg, data_source=None, runtime_env=None):
     head_node_id = _get_head_node_id()
     logger.info(f"Scheduling RolloutManager on head node: {head_node_id}")
 
+    rollout_manager_num_gpus = 0.1 if _uses_native_tgsopd(args) else 0
+    rollout_manager_runtime_env = (
+        _runtime_env_with_visible_device_passthrough(runtime_env) if _uses_native_tgsopd(args) else runtime_env
+    )
+
     rollout_manager = RolloutManager.options(
         num_cpus=1,
-        num_gpus=0,
-        runtime_env=runtime_env,
+        num_gpus=rollout_manager_num_gpus,
+        runtime_env=rollout_manager_runtime_env,
         scheduling_strategy=NodeAffinitySchedulingStrategy(
             node_id=head_node_id,
             soft=False,  # Hard constraint: must run on the specified node

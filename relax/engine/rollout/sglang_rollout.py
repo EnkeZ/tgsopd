@@ -309,9 +309,12 @@ async def generate(
     # 仅当 --use-tgsopd 且配了 --tgsopd-teacher-router-url 时启用。
     # 非评估场景；评估走原 path。
     _tgsopd_teacher_output: dict | None = None
-    if not evaluation and getattr(args, "use_tgsopd", False) and getattr(
-        args, "tgsopd_teacher_router_url", None
-    ):
+    if not evaluation and getattr(args, "use_tgsopd", False):
+        from relax.algorithms.tgsopd.teacher_fanout import has_tgsopd_teacher
+    else:
+        has_tgsopd_teacher = lambda _args: False
+
+    if has_tgsopd_teacher(args):
         from relax.algorithms.tgsopd.teacher_fanout import generate_with_teacher_fanout
 
         student_coro = post(url, payload, headers=headers)

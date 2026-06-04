@@ -44,6 +44,9 @@ relax_tgsopd_apply_smoke_preset() {
             ;;
     esac
 
+    # 通用环境变量（flashinfer 版本冲突修复）
+    export FLASHINFER_DISABLE_VERSION_CHECK="${FLASHINFER_DISABLE_VERSION_CHECK:-1}"
+
     if [ -n "${_cli_max_resp}" ]; then
         export MAX_RESP_LENGTH="${_cli_max_resp}"
     fi
@@ -52,8 +55,31 @@ relax_tgsopd_apply_smoke_preset() {
     fi
 }
 
+relax_tgsopd_validate_mode() {
+    export TGSOPD_MODE="${TGSOPD_MODE:-legacy-zmq}"
+    case "${TGSOPD_MODE}" in
+        legacy-zmq|native-sglang)
+            ;;
+        *)
+            echo "ERROR: invalid TGSOPD_MODE=${TGSOPD_MODE}; expected legacy-zmq or native-sglang"
+            return 1
+            ;;
+    esac
+    if [ "${TGSOPD_MODE}" = "native-sglang" ]; then
+        export CUSTOM_GENERATE_FUNCTION_PATH="relax.algorithms.tgsopd.native_engine_generate.generate_native_engine_tgsopd"
+        # Ensure Ray workers import SGLang from the tgsopd checkout.
+        export PYTHONPATH="/workspace/sglang-tgsopd/python:${PYTHONPATH:-}"
+        export FLASHINFER_DISABLE_VERSION_CHECK="${FLASHINFER_DISABLE_VERSION_CHECK:-1}"
+        # We have 8 free GPUs; the native actor needs one outside the placement group.
+        export NUM_GPUS=8
+        export TGSOPD_NATIVE_DECODE_MODE="${TGSOPD_NATIVE_DECODE_MODE:-strict}"
+        export TGSOPD_NATIVE_STUDENT_DRAFT_LEN="${TGSOPD_NATIVE_STUDENT_DRAFT_LEN:-4}"
+    fi
+}
+
 relax_tgsopd_smoke_validate() {
     [ "${SMOKE:-0}" = "1" ] || return 0
+    relax_tgsopd_validate_mode || return 1
 
     local train_iters
     train_iters=$(( NUM_ROLLOUT * MINI_BATCH_SIZE * N_SAMPLES_PER_PROMPT / GLOBAL_BATCH_SIZE ))

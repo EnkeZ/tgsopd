@@ -67,7 +67,7 @@ def apply_tgsopd_server_args(
         SGLang scheduler 子进程（通过 ``multiprocessing.Process(spawn)``）继承到，
         然后 LP 类在 ``_get_channel()`` 时读取。
     """
-    if not getattr(args, "use_tgsopd", False):
+    if not getattr(args, "use_tgsopd", False) or is_tgsopd_native_mode(args):
         return server_args_dict
 
     endpoint = _resolve_coord_endpoint(args)
@@ -126,6 +126,36 @@ def _get_eos_token_id(args, default: int = 0) -> int:
     return int(getattr(args, "eos_token_id", default) or default)
 
 
+def _get_tgsopd_mode(args) -> str:
+    return str(getattr(args, "tgsopd_mode", "legacy-zmq") or "legacy-zmq")
+
+
+def is_tgsopd_legacy_mode(args) -> bool:
+    return getattr(args, "use_tgsopd", False) and _get_tgsopd_mode(args) == "legacy-zmq"
+
+
+def is_tgsopd_native_mode(args) -> bool:
+    return getattr(args, "use_tgsopd", False) and _get_tgsopd_mode(args) == "native-sglang"
+
+
+def _inject_native_tgsopd_payload(payload: Dict[str, Any], args) -> Dict[str, Any]:
+    teacher_model_path = getattr(args, "tgsopd_teacher_load", None) or getattr(args, "opd_teacher_load", None)
+    if not teacher_model_path:
+        raise ValueError("native-sglang TGSOPD requires --tgsopd-teacher-load or --opd-teacher-load")
+
+    payload["tgsopd"] = {
+        "enabled": True,
+        "mode": "native_sglang",
+        "teacher_model_path": str(teacher_model_path),
+        "top_k": int(getattr(args, "tgsopd_top_k", 32)),
+        "teacher_temperature": float(getattr(args, "tgsopd_teacher_temperature", 1.0)),
+        "require_same_tokenizer": True,
+        "return_teacher_logprobs": True,
+        "return_teacher_topk": True,
+    }
+    return payload
+
+
 def inject_tgsopd_payload(
     payload: Dict[str, Any],
     sampling_params: Dict[str, Any],
@@ -153,6 +183,10 @@ def inject_tgsopd_payload(
         return payload
     if evaluation:
         return payload
+    if is_tgsopd_native_mode(args):
+        if role != "student":
+            raise ValueError("native-sglang TGSOPD payload is only injected on the student request")
+        return _inject_native_tgsopd_payload(payload, args)
 
     req_id = _build_request_id(sample, args)
     if hasattr(sample, "metadata"):
@@ -214,7 +248,7 @@ def spawn_tgsopd_coordinator_if_needed(args):
     Returns:
         Ray actor handle 或 None（未启用时）。
     """
-    if not getattr(args, "use_tgsopd", False):
+    if not is_tgsopd_legacy_mode(args):
         return None
 
     from relax.algorithms.tgsopd.coordinator import spawn_coordinator_ray

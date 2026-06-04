@@ -28,6 +28,17 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         ),
     )
     group.add_argument(
+        "--tgsopd-mode",
+        type=str,
+        choices=("legacy-zmq", "native-sglang"),
+        default="legacy-zmq",
+        help=(
+            "TGSOPD implementation mode. 'legacy-zmq' keeps the current coordinator + "
+            "custom logit processor path. 'native-sglang' sends a native TGSOPD payload "
+            "to an SGLang checkout that implements the fast path."
+        ),
+    )
+    group.add_argument(
         "--tgsopd-top-k",
         type=int,
         default=32,
@@ -92,5 +103,70 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
             "并发 fanout 一份相同 prompt 的 generate 请求。"
             "缺省时不启用 fanout（适用于只有协调器 + 单侧 LP 调试场景）。"
         ),
+    )
+    group.add_argument(
+        "--tgsopd-native-mem-fraction-static",
+        type=float,
+        default=0.20,
+        help="native-sglang Engine smoke path static memory fraction for both teacher and student engines.",
+    )
+    group.add_argument(
+        "--tgsopd-native-attention-backend",
+        type=str,
+        default="triton",
+        help="native-sglang Engine smoke path attention backend; use triton first to avoid FlashInfer issues.",
+    )
+    group.add_argument(
+        "--tgsopd-native-sampling-backend",
+        type=str,
+        default="pytorch",
+        help="native-sglang Engine smoke path sampling backend.",
+    )
+    group.add_argument(
+        "--tgsopd-native-moe-runner-backend",
+        type=str,
+        default="triton",
+        help="native-sglang Engine smoke path MoE runner backend.",
+    )
+    group.add_argument(
+        "--tgsopd-native-fp8-gemm-runner-backend",
+        type=str,
+        default="triton",
+        help="native-sglang Engine smoke path FP8 GEMM runner backend.",
+    )
+    group.add_argument(
+        "--tgsopd-native-max-total-tokens",
+        type=int,
+        default=2048,
+        help="native-sglang Engine smoke path max_total_tokens for both teacher and student engines.",
+    )
+    group.add_argument(
+        "--tgsopd-native-teacher-gpu-id",
+        type=int,
+        default=0,
+        help="GPU device id for the native-sglang teacher engine.  Same as student by default (shared GPU).",
+    )
+    group.add_argument(
+        "--tgsopd-native-student-gpu-id",
+        type=int,
+        default=0,
+        help="GPU device id for the native-sglang student engine.  Same as teacher by default (shared GPU).",
+    )
+    group.add_argument(
+        "--tgsopd-native-decode-mode",
+        type=str,
+        choices=("strict", "student-draft-replay"),
+        default="strict",
+        help=(
+            "native-sglang decode mode. 'strict' keeps per-token paired decode. "
+            "'student-draft-replay' lets the student draft multiple tokens and verifies "
+            "them with one teacher forced-replay prefill/scoring request."
+        ),
+    )
+    group.add_argument(
+        "--tgsopd-native-student-draft-len",
+        type=int,
+        default=4,
+        help="Number of candidate tokens drafted by the student per teacher forced-replay verification chunk.",
     )
     return parser

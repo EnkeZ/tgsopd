@@ -43,6 +43,10 @@ if [ "${SMOKE:-0}" = "1" ]; then
     relax_tgsopd_apply_smoke_preset
 fi
 relax_tgsopd_warn_partial_smoke_env
+TGSOPD_MODE="${TGSOPD_MODE:-legacy-zmq}"
+if ! relax_tgsopd_validate_mode; then
+    exit 1
+fi
 
 # Auto-source local environment when not launched via an external entrypoint.
 #
@@ -158,7 +162,7 @@ TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-5000}"
 export TGSOPD_STEP_TIMEOUT_MS
 COORD_LOG="${TGSOPD_LOG_DIR}/tgsopd_coord_${now}.log"
 
-if [ -z "$SKIP_AUTO_COORDINATOR" ]; then
+if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_COORDINATOR" ]; then
     if pgrep -f "start_coordinator.py.*${TGSOPD_COORD_ENDPOINT}" > /dev/null; then
         echo "[auto-launch] TGSOPD coordinator already running at ${TGSOPD_COORD_ENDPOINT}"
     else
@@ -189,6 +193,8 @@ if [ -z "$SKIP_AUTO_COORDINATOR" ]; then
         fi
         echo "[auto-launch] coordinator is listening on ${TGSOPD_COORD_ENDPOINT}"
     fi
+elif [ "${TGSOPD_MODE}" = "native-sglang" ]; then
+    echo "[TGSOPD] native-sglang mode: skipping ZMQ coordinator startup"
 fi
 
 # ============================================================================
@@ -217,7 +223,7 @@ if [ "${SGLANG_ATTENTION_BACKEND}" != "flashinfer" ]; then
     TEACHER_SGLANG_EXTRA_ARGS+=(--sampling-backend pytorch)
 fi
 
-if [ -z "$SKIP_AUTO_TEACHER" ] && ! nc -z "${TEACHER_HOST}" "${TEACHER_PORT}" 2>/dev/null; then
+if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_TEACHER" ] && ! nc -z "${TEACHER_HOST}" "${TEACHER_PORT}" 2>/dev/null; then
     echo "[auto-launch] teacher SGLang server at ${TEACHER_HOST}:${TEACHER_PORT} (tp=${TEACHER_TP}, gpu=${TEACHER_GPU_ID}, mem=${TEACHER_MEM_FRACTION_STATIC}, attention=${SGLANG_ATTENTION_BACKEND})"
     # 关键 env：让教师 SGLang 子进程内的 LP 知道协调器 endpoint + role；CUDA_VISIBLE_DEVICES 绑定独占 GPU
     TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT}" \
@@ -255,6 +261,16 @@ if [ -z "$SKIP_AUTO_TEACHER" ] && ! nc -z "${TEACHER_HOST}" "${TEACHER_PORT}" 2>
         tail -n 40 "${TEACHER_LOG}" 2>/dev/null || true
         exit 1
     fi
+elif [ "${TGSOPD_MODE}" = "native-sglang" ]; then
+    echo "[TGSOPD] native-sglang mode: skipping legacy teacher SGLang fanout startup"
+    export PYTHONPATH="/workspace/sglang-tgsopd/python:${PYTHONPATH:-}"
+    python - <<'PY'
+import sglang
+path = str(sglang.__file__)
+print(f"[TGSOPD] native-sglang import path: {path}")
+if not path.startswith("/workspace/sglang-tgsopd/python/sglang"):
+    raise SystemExit("native-sglang mode requires PYTHONPATH to import /workspace/sglang-tgsopd/python/sglang")
+PY
 fi
 
 # ============================================================================
@@ -290,6 +306,7 @@ ROLLOUT_ARGS=(
 # === TGSOPD 关键参数 ===
 TGSOPD_ARGS=(
     --use-tgsopd
+    --tgsopd-mode "${TGSOPD_MODE}"
     --tgsopd-top-k "${LOG_PROB_TOP_K}"                    # 对齐 LOG_PROB_TOP_K=16
     --tgsopd-teacher-temperature "${TEACHER_TEMPERATURE}"  # 对齐 TEACHER_TEMPERATURE=1.0
     --tgsopd-coord-endpoint "${TGSOPD_COORD_ENDPOINT}"
@@ -299,9 +316,19 @@ TGSOPD_ARGS=(
     --tgsopd-teacher-drain-timeout-s "${TGSOPD_TEACHER_DRAIN_TIMEOUT_S:-60}"
 )
 
+# native-sglang mode: point actor at GPU 1 (the GPU reserved for teacher server
+# in legacy mode; no teacher server runs in native mode so the GPU is free).
+if [ "${TGSOPD_MODE}" = "native-sglang" ]; then
+    TGSOPD_ARGS+=(--tgsopd-native-teacher-gpu-id "${TGSOPD_NATIVE_TEACHER_GPU_ID:-1}")
+    TGSOPD_ARGS+=(--tgsopd-native-student-gpu-id "${TGSOPD_NATIVE_STUDENT_GPU_ID:-1}")
+    TGSOPD_ARGS+=(--tgsopd-native-decode-mode "${TGSOPD_NATIVE_DECODE_MODE:-strict}")
+    TGSOPD_ARGS+=(--tgsopd-native-student-draft-len "${TGSOPD_NATIVE_STUDENT_DRAFT_LEN:-4}")
+fi
+
 # === 复用现有 OPD KL loss 路径 ===
 # fanout 后的教师 logprob 被写到 sample.teacher_log_probs，
 # 由 apply_opd_kl_to_advantages 直接计算 OPD KL，作为 reward 注入 advantage。
+# native-sglang: TGSOPD 本身已提供教师约束，OPD KL 冗余且教师 server 不存在。
 OPD_KL_COEF="${OPD_KL_COEF:-1.0}"
 OPD_REUSE_ARGS=(
     --use-opd
@@ -310,6 +337,9 @@ OPD_REUSE_ARGS=(
     --opd-log-prob-top-k "${LOG_PROB_TOP_K}"              # 对齐 LOG_PROB_TOP_K=16
     --rm-url "http://${TEACHER_HOST}:${TEACHER_PORT}/generate"
 )
+if [ "${TGSOPD_MODE}" = "native-sglang" ]; then
+    OPD_REUSE_ARGS=()
+fi
 
 EVAL_ARGS=()
 if [ "${SMOKE:-0}" = "1" ] || [ "${SKIP_ALL_EVAL:-0}" = "1" ]; then
@@ -375,6 +405,11 @@ SGLANG_ARGS=(
 )
 if [ "${SGLANG_ATTENTION_BACKEND}" != "flashinfer" ]; then
     SGLANG_ARGS+=(--sglang-sampling-backend pytorch)
+fi
+
+CUSTOM_GENERATE_ARGS=()
+if [ -n "${CUSTOM_GENERATE_FUNCTION_PATH:-}" ]; then
+    CUSTOM_GENERATE_ARGS+=(--custom-generate-function-path "${CUSTOM_GENERATE_FUNCTION_PATH}")
 fi
 
 # Ray Serve 默认 8000；宿主机 Jitsi 等常占用该端口，可通过 SERVE_PORT 覆盖
@@ -504,6 +539,7 @@ if [ "${MODE}" = "sync" ]; then
         "${PERF_ARGS[@]}" \
         "${EVAL_ARGS[@]}" \
         "${SGLANG_ARGS[@]}" \
+        "${CUSTOM_GENERATE_ARGS[@]}" \
         "${MISC_ARGS[@]}" \
         2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-${now}.log"
 elif [ "${MODE}" = "async" ]; then
@@ -529,6 +565,7 @@ elif [ "${MODE}" = "async" ]; then
         "${PERF_ARGS[@]}" \
         "${EVAL_ARGS[@]}" \
         "${SGLANG_ARGS[@]}" \
+        "${CUSTOM_GENERATE_ARGS[@]}" \
         "${MISC_ARGS[@]}" \
         2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-async-${now}.log"
 else

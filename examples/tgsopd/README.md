@@ -18,6 +18,66 @@
 
 ---
 
+## TGSOPD modes
+
+`TGSOPD_MODE=legacy-zmq` is the default. It uses the existing ZMQ coordinator, student/teacher custom logit processors, and teacher fanout request.
+
+`TGSOPD_MODE=native-sglang` is the experimental native SGLang path. It requires `/workspace/sglang-tgsopd` and sets `PYTHONPATH=/workspace/sglang-tgsopd/python:$PYTHONPATH`. This mode skips the legacy coordinator and teacher fanout startup. During early development it may fail with a clear native-support error; it must not silently fall back to legacy behavior.
+
+### Native SGLang Engine paired decode route (M4)
+
+`TGSOPD_MODE=native-sglang` currently targets the strict paired-decode mainline. The smoke path uses the reusable SGLang Engine paired decode API from `/workspace/sglang-tgsopd/python/sglang/srt/tgsopd/engine_paired_decode.py` through Relax's custom generation hook:
+
+```text
+relax.algorithms.tgsopd.native_engine_generate.generate_native_engine_tgsopd
+```
+
+This path keeps the strict invariant: every accepted student token is sampled under the teacher top-K for the same prefix. It uses Triton/PyTorch backends first to avoid FlashInfer environment issues:
+
+```text
+attention_backend=triton
+sampling_backend=pytorch
+moe_runner_backend=triton
+fp8_gemm_runner_backend=triton
+```
+
+For large-teacher/small-student settings, teacher decode can still be the bottleneck. The future optimization direction is speculative/MTP-style TGSOPD: student drafts multiple tokens, teacher verifies a chunk, and only the accepted prefix is kept. That is not the current M4 implementation target.
+
+#### Native student draft-replay mode (experimental)
+
+`TGSOPD_MODE=native-sglang` also supports `TGSOPD_NATIVE_DECODE_MODE=student-draft-replay`. In this mode the student acts as the draft model: it generates a short candidate chunk, the teacher scores `prefix + draft` in one forced-replay prefill/logprob request, and the runner accepts the longest prefix whose tokens are in the teacher top-K. If the first rejected token appears, the rejected suffix is discarded and one strict TGSOPD recovery token is sampled from the teacher top-K.
+
+Example:
+
+```bash
+SMOKE=1 \
+TGSOPD_MODE=native-sglang \
+TGSOPD_NATIVE_DECODE_MODE=student-draft-replay \
+TGSOPD_NATIVE_STUDENT_DRAFT_LEN=4 \
+bash examples/tgsopd/start_all.sh
+```
+
+This mode is intended to reduce teacher verification overhead for large teachers by replacing multiple teacher decode calls with one teacher prefill/scoring call per draft chunk.
+
+Smoke examples:
+
+```bash
+SMOKE=1 TGSOPD_MODE=legacy-zmq bash examples/tgsopd/start_all.sh
+SMOKE=1 TGSOPD_MODE=native-sglang bash examples/tgsopd/start_all.sh
+```
+
+Verify the active SGLang import path:
+
+```bash
+PYTHONPATH=/workspace/sglang-tgsopd/python:$PYTHONPATH python - <<'PY'
+import sglang
+print(sglang.__file__)
+print(getattr(sglang, '__version__', None))
+PY
+```
+
+---
+
 ## 🚀 推荐用法：一行命令启动（默认）
 
 ```bash

@@ -236,7 +236,7 @@ source "${_LOCAL_SH_DIR}/prepare_megatron_unified.sh"
 if [ -z "${MEGATRON:-}" ]; then
     export MEGATRON="${MODEL_DIR:-/workspace}/Megatron-LM-unified"
 fi
-if [ ! -d "${MEGATRON}/megatron/training/tokenizer" ] || [ ! -d "${MEGATRON}/megatron/bridge" ]; then
+if [ ! -d "${MEGATRON}/megatron/training/tokenizer" ] || [ ! -d "${MEGATRON}/megatron/bridge" ] || [ ! -f "${MEGATRON}/megatron/core/activations.py" ] || ! grep -q "def unwrap_model" "${MEGATRON}/megatron/core/utils.py"; then
     relax_prepare_megatron_unified "${MEGATRON}" || {
         export MEGATRON=${MEGATRON:-/root/Megatron-LM/}
         if [ ! -d "${MEGATRON}/megatron/training" ] && [ -d "/workspace/Megatron-LM/megatron/training" ]; then
@@ -313,6 +313,8 @@ export RUNTIME_ENV_JSON="{
    \"PYTHONUNBUFFERED\": \"1\",
    \"PYTHONPATH\": \"${PYTHONPATH}\",
    \"CUDA_DEVICE_MAX_CONNECTIONS\": \"1\",
+   \"FLASHINFER_DISABLE_VERSION_CHECK\": \"${FLASHINFER_DISABLE_VERSION_CHECK:-1}\",
+   \"SGLANG_IS_FLASHINFER_AVAILABLE\": \"${SGLANG_IS_FLASHINFER_AVAILABLE:-false}\",
    \"RAY_OVERRIDE_JOB_RUNTIME_ENV\": \"1\",
    \"NCCL_NVLS_ENABLE\": \"${HAS_NVLINK}\",
    \"GLOO_SOCKET_IFNAME\": \"${GLOO_SOCKET_IFNAME:-eno1}\",

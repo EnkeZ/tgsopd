@@ -54,8 +54,10 @@ logger = logging.getLogger(__name__)
 
 
 def _has_tgsopd_teacher_enabled(args) -> bool:
-    """是否启用 TGSOPD 且配置了教师 router URL。"""
-    if not getattr(args, "use_tgsopd", False):
+    """是否启用 legacy TGSOPD 且配置了教师 router URL。"""
+    from relax.algorithms.tgsopd.sglang_integration import is_tgsopd_legacy_mode
+
+    if not is_tgsopd_legacy_mode(args):
         return False
     url = getattr(args, "tgsopd_teacher_router_url", None)
     return bool(url)
