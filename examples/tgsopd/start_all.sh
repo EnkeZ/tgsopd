@@ -15,13 +15,15 @@
 #   export SWANLAB_API_KEY=你的密钥
 #   或写入 examples/tgsopd/secrets.env（已被 .gitignore 忽略）
 #
+# TGSOPD_RUN_PROFILE 一键切换（默认 train，所以正式训练不用额外设置）：
+#   bash examples/tgsopd/start_all.sh                               # 四卡正式训练（3 学生 + 1 教师）
+#   TGSOPD_RUN_PROFILE=smoke bash examples/tgsopd/start_all.sh      # 极速冒烟（1+1 卡、triton、跳过 eval）
+#   TGSOPD_RUN_PROFILE=benchmark NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh  # 四卡 8-step benchmark
+#
 # 覆盖单项配置示例：
-#   SMOKE=1 bash examples/tgsopd/start_all.sh                    # 极速冒烟（1+1 卡、triton、跳过 eval）
-#   SMOKE=1 SGLANG_ATTENTION_BACKEND=fa3 bash examples/tgsopd/start_all.sh  # 冒烟 + fa3 后端
-#   SMOKE=1 MAX_RESP_LENGTH=128 bash examples/tgsopd/start_all.sh             # 冒烟 + 更长回答
-#   SKIP_EVAL_BEFORE_TRAIN=1 bash examples/tgsopd/start_all.sh   # 跳过训练前 AIME eval
-#   SKIP_TGSOPD_CLEANUP=1 bash examples/tgsopd/start_all.sh      # 跳过启动前清理（调试）
-#   RELAX_RAY_REDIS_PORT=6380 bash examples/tgsopd/start_all.sh  # 默认已是 6380（避开宿主机 Redis 6379）
+#   SGLANG_ATTENTION_BACKEND=flashinfer bash examples/tgsopd/start_all.sh
+#   TGSOPD_RUN_PROFILE=smoke MAX_RESP_LENGTH=128 bash examples/tgsopd/start_all.sh
+#   TGSOPD_ZMQ_DRAFT_VERIFY=0 TGSOPD_RUN_PROFILE=benchmark bash examples/tgsopd/start_all.sh  # strict baseline
 #
 # 调试模式（外部启协调器/教师 server）见 README.md "调试模式"。
 
@@ -61,13 +63,16 @@ TGSOPD_COORD_PORT="${TGSOPD_COORD_PORT:-29555}"
 TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT:-tcp://127.0.0.1:${TGSOPD_COORD_PORT}}"
 export TGSOPD_COORD_PORT TGSOPD_COORD_ENDPOINT
 
-# SMOKE=1 须先应用拓扑预设。
+# 统一 profile 须先应用拓扑/fast-path 预设。
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/smoke_preset.sh"
-if [ "${SMOKE:-0}" = "1" ]; then
-    relax_tgsopd_apply_smoke_preset
+if ! relax_tgsopd_apply_run_profile; then
+    exit 1
 fi
 if ! relax_tgsopd_validate_mode; then
+    exit 1
+fi
+if ! relax_tgsopd_warn_partial_smoke_env; then
     exit 1
 fi
 
@@ -101,20 +106,8 @@ fi
 MODEL_DIR="${MODEL_DIR:-/workspace}"
 
 if [ "${SMOKE:-0}" = "1" ]; then
-    echo "[SMOKE] 启用极速冒烟模式（强制 1+1 卡、跳过 eval；backend 默认 triton，可 CLI 覆盖 fa3）"
-else
-    # Ray 集群 GPU 数（local.sh 启动 ray 时使用）
-    NUM_GPUS="${NUM_GPUS:-4}"
-    # 学生 actor+rollout 占用 GPU 数（剩余给教师 SGLang）
-    STUDENT_GPUS="${STUDENT_GPUS:-3}"
-    # rollout-batch-size 默认 64；3 卡时会自动对齐为 63（须能被 STUDENT_GPUS 整除）
-    MINI_BATCH_SIZE="${MINI_BATCH_SIZE:-64}"
-    SKIP_EVAL_BEFORE_TRAIN="${SKIP_EVAL_BEFORE_TRAIN:-0}"  # 1=跳过训练前 AIME eval（加快启动）
-    # SGLang attention 后端：triton | fa3 | flashinfer
-    SGLANG_ATTENTION_BACKEND="${SGLANG_ATTENTION_BACKEND:-triton}"
+    echo "[SMOKE] 启用极速冒烟模式（强制小拓扑、跳过 eval；backend 默认 triton，可 CLI 覆盖）"
 fi
-relax_tgsopd_warn_partial_smoke_env
-
 # 对齐 OPD: ACTOR_MODEL_PATH=model/Qwen3-1.7B-Base
 STUDENT_MODEL="${STUDENT_MODEL:-${MODEL_DIR}/Qwen3-1.7B-Base}"
 # 对齐 OPD: REWARD_MODEL_PATH=model/JustRL-DeepSeek-1.5B
@@ -165,6 +158,7 @@ else
     echo "TGSOPD 一键启动（超参数对齐 OPD verl）"
 fi
 echo "================================================================"
+echo "  run profile:             ${TGSOPD_RUN_PROFILE}"
 echo "  学生模型 (student):      ${STUDENT_MODEL}"
 echo "  教师模型 (teacher):      ${TEACHER_MODEL}"
 echo "  训练数据 (prompt-data):  ${PROMPT_SET}"
@@ -202,8 +196,8 @@ else
     _EVAL_BEFORE_TRAIN_MSG="启用（较慢，可 SKIP_EVAL_BEFORE_TRAIN=1 跳过）"
 fi
 echo "  训练前 eval (AIME):      ${_EVAL_BEFORE_TRAIN_MSG}"
-if [ "${SMOKE:-0}" = "1" ]; then
-    echo "  训练中 eval:           跳过（SMOKE，不传 eval-interval / eval-prompt-data）"
+if [ "${SMOKE:-0}" = "1" ] || [ "${SKIP_ALL_EVAL:-0}" = "1" ]; then
+    echo "  训练中 eval:           跳过（outer-http draft/verify 当前不支持 eval custom generation）"
 fi
 echo "  启动前清理:            $([ "${SKIP_TGSOPD_CLEANUP:-0}" = "1" ] || [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ] && echo '跳过' || echo '启用（默认）')"
 echo "  SGLang attention:        ${SGLANG_ATTENTION_BACKEND}"
@@ -300,7 +294,7 @@ export RELAX_STUDENT_MODEL="${STUDENT_MODEL}" RELAX_TEACHER_MODEL="${TEACHER_MOD
 export TEACHER_HOST TEACHER_PORT TEACHER_TP TEACHER_GPU_ID TEACHER_MEM_FRACTION_STATIC TGSOPD_COORD_ENDPOINT TGSOPD_LOG_DIR
 export MEGATRON SGLANG_ATTENTION_BACKEND NUM_GPUS STUDENT_GPUS SERVE_PORT PROJECT_NAME
 export MINI_BATCH_SIZE GLOBAL_BATCH_SIZE N_SAMPLES_PER_PROMPT MAX_RESP_LENGTH NUM_ROLLOUT
-export SKIP_ALL_EVAL SKIP_EVAL_BEFORE_TRAIN SKIP_TGSOPD_CLEANUP RELAX_FORCE_FRESH_RAY SMOKE
+export SKIP_ALL_EVAL SKIP_EVAL_BEFORE_TRAIN SKIP_TGSOPD_CLEANUP RELAX_FORCE_FRESH_RAY SMOKE TGSOPD_RUN_PROFILE
 export RELAX_RAY_REDIS_PORT RELAX_RAY_DASHBOARD_PORT RELAX_RAY_CLIENT_PORT RELAX_RAY_PORTS
 export RAY_ADDRESS RAY_JOB_ADDRESS TGSOPD_COORD_PORT TGSOPD_COORD_ENDPOINT
 export GLOO_SOCKET_IFNAME TP_SOCKET_IFNAME

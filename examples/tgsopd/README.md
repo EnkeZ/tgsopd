@@ -54,12 +54,40 @@ bash examples/tgsopd/start_all.sh
 - `TGSOPD_ZMQ_DRAFT_LEN=32` 是当前推荐的固定 draft 长度。
 - teacher verifier sidecar 由启动脚本自动拉起；重新启动前会清理 stale verifier，避免旧 verifier 抢 draft pull 导致 step0 timeout。
 
+四卡 benchmark 对比见 [legacy ZMQ strict vs outer-http draft32](benchmark_legacy_vs_outer_http_draft.md)。当前结论是：默认 SGLang + outer-http draft32 + sticky routing + lifecycle opt-ins 相比 legacy strict per-token 约 `5.67×`～`5.88×` 更快。
+
 ## 一键启动
 
 ```bash
 cd /workspace/Relax
 bash examples/tgsopd/start_all.sh
 ```
+
+常用 profile：
+
+```bash
+# 极速冒烟：1+1 卡，小 batch，跳过 eval
+TGSOPD_RUN_PROFILE=smoke bash examples/tgsopd/start_all.sh
+
+# 四卡 benchmark：3 学生 + 1 教师，outer-http draft32，默认 6 step，可覆盖 NUM_ROLLOUT
+TGSOPD_RUN_PROFILE=benchmark NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh
+
+# 四卡正式训练：3 学生 + 1 教师，正式 response/batch/rollout 默认值，默认跳过 eval
+bash examples/tgsopd/start_all.sh
+
+# 如需显式写出 profile，也等价于默认正式训练
+TGSOPD_RUN_PROFILE=train bash examples/tgsopd/start_all.sh
+
+# 正式训练使用 flashinfer（要求用户目录/镜像内 flashinfer 三件套版本对齐）
+SGLANG_ATTENTION_BACKEND=flashinfer bash examples/tgsopd/start_all.sh
+
+# strict per-token baseline（只用于 correctness / 对照，不是性能主线）
+TGSOPD_RUN_PROFILE=benchmark TGSOPD_ZMQ_DRAFT_VERIFY=0 bash examples/tgsopd/start_all.sh
+```
+
+`TGSOPD_RUN_PROFILE=train` 和 `benchmark` 默认会收敛到当前 fast path：`legacy-zmq` + `outer-http draft32` + `consistent_hashing` + lifecycle opt-ins。也就是说通常不需要再手写 `TGSOPD_ZMQ_DRAFT_VERIFY=1`、`TGSOPD_ZMQ_DRAFT_MODE=outer-http`、`TGSOPD_ZMQ_DRAFT_LEN=32` 或三项 lifecycle 变量。
+
+当前 outer-http draft/verify custom generation 只覆盖训练 rollout 路径，依赖训练 sample 的 draft chunk metadata、teacher verifier sidecar 与 ZMQ coordinator 合约；evaluation 侧没有这套 metadata/sidecar contract。因此 fast path profile 默认 `SKIP_ALL_EVAL=1`，不传 `eval-interval` / `eval-prompt-data`，避免误入 eval 后报 `ZMQ draft/verify TGSOPD custom generation does not support evaluation`。如需正式 eval，应先实现 eval fallback 或单独跑非 draft/verify eval。
 
 `start_all.sh` 会完成：
 
@@ -71,9 +99,27 @@ bash examples/tgsopd/start_all.sh
 常用 smoke：
 
 ```bash
-SMOKE=1 bash examples/tgsopd/start_all.sh
-SMOKE=1 SGLANG_ATTENTION_BACKEND=fa3 bash examples/tgsopd/start_all.sh
-SMOKE=1 MAX_RESP_LENGTH=128 bash examples/tgsopd/start_all.sh
+TGSOPD_RUN_PROFILE=smoke bash examples/tgsopd/start_all.sh
+TGSOPD_RUN_PROFILE=smoke SGLANG_ATTENTION_BACKEND=fa3 bash examples/tgsopd/start_all.sh
+TGSOPD_RUN_PROFILE=smoke MAX_RESP_LENGTH=128 bash examples/tgsopd/start_all.sh
+```
+
+四卡 backend benchmark 使用 `TGSOPD_RUN_PROFILE=benchmark`；benchmark preset 已内置 outer-http draft32、sticky routing 和 lifecycle opt-ins，常用时只需覆盖步数和后端：
+
+```bash
+TGSOPD_RUN_PROFILE=benchmark \
+NUM_ROLLOUT=8 \
+SGLANG_ATTENTION_BACKEND=flashinfer \
+bash examples/tgsopd/start_all.sh
+```
+
+`SGLANG_ATTENTION_BACKEND=flashinfer` 会在 smoke preset 中默认设置 `SGLANG_IS_FLASHINFER_AVAILABLE=true` 和 `FLASHINFER_DISABLE_VERSION_CHECK=0`，要求当前 Python 环境的 `flashinfer`、`flashinfer_cubin` 与 `flashinfer_jit_cache` 版本已对齐。若只想跑稳定 baseline，把 backend 改成 `triton` 即可：
+
+```bash
+TGSOPD_RUN_PROFILE=benchmark \
+NUM_ROLLOUT=8 \
+SGLANG_ATTENTION_BACKEND=triton \
+bash examples/tgsopd/start_all.sh
 ```
 
 ## 常用环境变量

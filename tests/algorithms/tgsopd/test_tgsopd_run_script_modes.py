@@ -91,16 +91,6 @@ def test_zmq_draft_verify_fails_fast_outside_legacy_zmq_mode():
     assert 'if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ] && [ "${TGSOPD_MODE}" != "legacy-zmq" ]; then' in guard_window
     assert "exit 1" in guard_window
 
-    text = SMOKE_PRESET.read_text()
-    marker = 'elif [ "${_smoke_profile}" = "benchmark" ]; then'
-    start = text.index(marker)
-    end = text.index("export SWANLAB_RUN_SUFFIX", start)
-    benchmark = text[start:end]
-
-    assert "TGSOPD_ZMQ_DRAFT_VERIFY" not in benchmark
-    assert "TGSOPD_ZMQ_DRAFT_MODE" not in benchmark
-    assert "TGSOPD_ZMQ_DRAFT_LEN" not in benchmark
-
 
 def test_benchmark_profile_uses_four_gpu_topology_for_legacy_and_outer_http_comparison():
     text = SMOKE_PRESET.read_text()
@@ -115,6 +105,50 @@ def test_benchmark_profile_uses_four_gpu_topology_for_legacy_and_outer_http_comp
     assert "export MINI_BATCH_SIZE=6" in benchmark
     assert "export GLOBAL_BATCH_SIZE=6" in benchmark
     assert "export NUM_ROLLOUT=6" in benchmark
+    assert "relax_tgsopd_apply_fast_path_defaults" in benchmark
+    assert 'export TGSOPD_ZMQ_DRAFT_VERIFY="${TGSOPD_ZMQ_DRAFT_VERIFY:-1}"' in text
+    assert 'export TGSOPD_ZMQ_DRAFT_MODE="${TGSOPD_ZMQ_DRAFT_MODE:-outer-http}"' in text
+    assert 'export TGSOPD_ZMQ_DRAFT_LEN="${TGSOPD_ZMQ_DRAFT_LEN:-32}"' in text
+    assert 'export TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY="${TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY:-1}"' in text
+    assert 'export SGLANG_ROUTER_POLICY="${SGLANG_ROUTER_POLICY:-consistent_hashing}"' in text
+    assert (
+        'export TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY="${TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY:-0}"'
+        in text
+    )
+    assert 'export TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY="${TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY:-1}"' in text
+    assert (
+        'export TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY="${TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY:-0}"'
+        in text
+    )
+
+
+def test_benchmark_profile_without_smoke_fails_fast_before_eval_path():
+    start_all = (Path(__file__).parents[3] / "examples" / "tgsopd" / "start_all.sh").read_text()
+    smoke = SMOKE_PRESET.read_text()
+
+    assert "TGSOPD_SMOKE_PROFILE is set" in smoke
+    assert "TGSOPD_RUN_PROFILE=benchmark" in smoke
+    assert "return 1" in smoke[smoke.index("TGSOPD_SMOKE_PROFILE is set") : smoke.index("local looks_like_smoke")]
+    assert "if ! relax_tgsopd_warn_partial_smoke_env; then" in start_all
+    assert "exit 1" in start_all[start_all.index("if ! relax_tgsopd_warn_partial_smoke_env; then") :]
+
+
+def test_run_profile_train_collects_outer_http_fast_path_and_eval_policy():
+    smoke = SMOKE_PRESET.read_text()
+    start_all = (Path(__file__).parents[3] / "examples" / "tgsopd" / "start_all.sh").read_text()
+    run_script = RUN_SCRIPT.read_text()
+
+    assert "relax_tgsopd_apply_run_profile()" in smoke
+    assert 'local _run_profile="${TGSOPD_RUN_PROFILE:-train}"' in smoke
+    assert 'export TGSOPD_ZMQ_DRAFT_VERIFY="${TGSOPD_ZMQ_DRAFT_VERIFY:-1}"' in smoke
+    assert 'export TGSOPD_ZMQ_DRAFT_MODE="${TGSOPD_ZMQ_DRAFT_MODE:-outer-http}"' in smoke
+    assert 'export TGSOPD_ZMQ_DRAFT_LEN="${TGSOPD_ZMQ_DRAFT_LEN:-32}"' in smoke
+    assert 'export SGLANG_ROUTER_POLICY="${SGLANG_ROUTER_POLICY:-consistent_hashing}"' in smoke
+    assert 'export SKIP_ALL_EVAL="${SKIP_ALL_EVAL:-1}"' in smoke
+    assert "outer-http draft/verify custom generation does not support evaluation" in smoke
+    assert "relax_tgsopd_apply_run_profile" in start_all
+    assert "relax_tgsopd_apply_run_profile" in run_script
+    assert "TGSOPD_RUN_PROFILE" in start_all
 
 
 def test_legacy_zmq_draft_verify_outer_http_uses_rollout_router_only():

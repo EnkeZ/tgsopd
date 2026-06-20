@@ -8,6 +8,79 @@
 #   MAX_RESP_LENGTH / NUM_ROLLOUT
 
 # shellcheck disable=SC2034
+relax_tgsopd_apply_fast_path_defaults() {
+    export TGSOPD_MODE="${TGSOPD_MODE:-legacy-zmq}"
+    export TGSOPD_ZMQ_DRAFT_VERIFY="${TGSOPD_ZMQ_DRAFT_VERIFY:-1}"
+    export TGSOPD_ZMQ_DRAFT_MODE="${TGSOPD_ZMQ_DRAFT_MODE:-outer-http}"
+    export TGSOPD_ZMQ_DRAFT_LEN="${TGSOPD_ZMQ_DRAFT_LEN:-32}"
+    export TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY="${TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY:-1}"
+    export SGLANG_ROUTER_POLICY="${SGLANG_ROUTER_POLICY:-consistent_hashing}"
+    export TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY="${TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY:-0}"
+    export TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY="${TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY:-1}"
+    export TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY="${TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY:-0}"
+    # outer-http draft/verify custom generation does not support evaluation yet: eval samples lack the
+    # training rollout metadata / teacher-verifier sidecar contract used by draft chunk verification.
+    export SKIP_ALL_EVAL="${SKIP_ALL_EVAL:-1}"
+    export SKIP_EVAL_BEFORE_TRAIN="${SKIP_EVAL_BEFORE_TRAIN:-1}"
+}
+
+relax_tgsopd_apply_backend_defaults() {
+    export SGLANG_ATTENTION_BACKEND="${SGLANG_ATTENTION_BACKEND:-triton}"
+    if [ "${SGLANG_ATTENTION_BACKEND}" = "flashinfer" ]; then
+        export SGLANG_IS_FLASHINFER_AVAILABLE="${SGLANG_IS_FLASHINFER_AVAILABLE:-true}"
+        export FLASHINFER_DISABLE_VERSION_CHECK="${FLASHINFER_DISABLE_VERSION_CHECK:-0}"
+    else
+        export FLASHINFER_DISABLE_VERSION_CHECK="${FLASHINFER_DISABLE_VERSION_CHECK:-0}"
+    fi
+}
+
+relax_tgsopd_apply_train_profile() {
+    relax_tgsopd_apply_fast_path_defaults
+    relax_tgsopd_apply_backend_defaults
+    export SMOKE=0
+    export NUM_GPUS="${NUM_GPUS:-4}"
+    export STUDENT_GPUS="${STUDENT_GPUS:-3}"
+    export TEACHER_GPU_ID="${TEACHER_GPU_ID:-${STUDENT_GPUS}}"
+    export MAX_RESP_LENGTH="${MAX_RESP_LENGTH:-7168}"
+    export MAX_VAL_RESP_LENGTH="${MAX_VAL_RESP_LENGTH:-31744}"
+    export MINI_BATCH_SIZE="${MINI_BATCH_SIZE:-64}"
+    export N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-4}"
+    export NUM_ROLLOUT="${NUM_ROLLOUT:-200}"
+    export SWANLAB_RUN_SUFFIX="${SWANLAB_RUN_SUFFIX:-train}"
+}
+
+relax_tgsopd_apply_run_profile() {
+    local _run_profile="${TGSOPD_RUN_PROFILE:-train}"
+    if [ -z "${TGSOPD_RUN_PROFILE:-}" ] && [ "${SMOKE:-0}" = "1" ]; then
+        if [ "${TGSOPD_SMOKE_PROFILE:-fast}" = "benchmark" ]; then
+            _run_profile="benchmark"
+        else
+            _run_profile="smoke"
+        fi
+    fi
+
+    export TGSOPD_RUN_PROFILE="${_run_profile}"
+    case "${_run_profile}" in
+        smoke)
+            export SMOKE=1
+            export TGSOPD_SMOKE_PROFILE="${TGSOPD_SMOKE_PROFILE:-fast}"
+            relax_tgsopd_apply_smoke_preset
+            ;;
+        benchmark)
+            export SMOKE=1
+            export TGSOPD_SMOKE_PROFILE="${TGSOPD_SMOKE_PROFILE:-benchmark}"
+            relax_tgsopd_apply_smoke_preset
+            ;;
+        train|formal)
+            relax_tgsopd_apply_train_profile
+            ;;
+        *)
+            echo "ERROR: invalid TGSOPD_RUN_PROFILE=${_run_profile}; expected smoke, benchmark, or train"
+            return 1
+            ;;
+    esac
+}
+
 relax_tgsopd_apply_smoke_preset() {
     # 在强制写入前捕获 CLI 覆盖（必须在 start_all 正式默认值之前调用，或 run 脚本超参默认值之前）
     local _cli_backend="${SGLANG_ATTENTION_BACKEND:-}"
@@ -44,6 +117,7 @@ relax_tgsopd_apply_smoke_preset() {
         export MAX_RESP_LENGTH=256
         export NUM_ROLLOUT=6
         export TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-10000}"
+        relax_tgsopd_apply_fast_path_defaults
     fi
     export SWANLAB_RUN_SUFFIX="${SWANLAB_RUN_SUFFIX:-smoke}"
     export TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-3000}"
@@ -62,8 +136,7 @@ relax_tgsopd_apply_smoke_preset() {
             ;;
     esac
 
-    # 通用环境变量（flashinfer 版本冲突修复）
-    export FLASHINFER_DISABLE_VERSION_CHECK="${FLASHINFER_DISABLE_VERSION_CHECK:-1}"
+    relax_tgsopd_apply_backend_defaults
 
     if [ -n "${_cli_max_resp}" ]; then
         export MAX_RESP_LENGTH="${_cli_max_resp}"
@@ -120,6 +193,13 @@ relax_tgsopd_smoke_validate() {
 # 检测「像冒烟但没开 SMOKE=1」的手动 env，避免误跑 eval / 3 卡正式配置
 relax_tgsopd_warn_partial_smoke_env() {
     [ "${SMOKE:-0}" = "1" ] && return 0
+
+    if [ -n "${TGSOPD_SMOKE_PROFILE:-}" ]; then
+        echo "ERROR: TGSOPD_SMOKE_PROFILE is set (${TGSOPD_SMOKE_PROFILE}) but SMOKE=1 is missing."
+        echo "       TGSOPD_SMOKE_PROFILE only takes effect under SMOKE=1; otherwise eval may run and draft/verify will fail."
+        echo "       Use: TGSOPD_RUN_PROFILE=benchmark NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh"
+        return 1
+    fi
 
     local looks_like_smoke=0
     if [ "${NUM_ROLLOUT:-}" = "1" ] && [ "${MAX_RESP_LENGTH:-7168}" -le 128 ]; then

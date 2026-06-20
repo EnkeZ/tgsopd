@@ -60,14 +60,15 @@ mkdir -p "${TGSOPD_LOG_DIR}"
 export TGSOPD_LOG_DIR
 echo "[TGSOPD] log dir: ${TGSOPD_LOG_DIR}"
 
-# SMOKE=1 须在读取超参默认值之前强制应用（run 脚本也可被直接调用）
+# 统一 profile 须在读取超参默认值之前强制应用（run 脚本也可被直接调用）
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/smoke_preset.sh"
-if [ "${SMOKE:-0}" = "1" ]; then
-    echo "[TGSOPD][SMOKE] apply smoke preset before hyperparameter defaults"
-    relax_tgsopd_apply_smoke_preset
+if ! relax_tgsopd_apply_run_profile; then
+    exit 1
 fi
-relax_tgsopd_warn_partial_smoke_env
+if ! relax_tgsopd_warn_partial_smoke_env; then
+    exit 1
+fi
 TGSOPD_MODE="${TGSOPD_MODE:-legacy-zmq}"
 if ! relax_tgsopd_validate_mode; then
     exit 1
@@ -101,7 +102,7 @@ elif [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ]; then
     export RELAX_ENTRYPOINT_MODE="external"
 fi
 
-: "${RUNTIME_ENV_JSON:={\"env_vars\": {\"FLASHINFER_DISABLE_VERSION_CHECK\": \"1\"}}}"
+: "${RUNTIME_ENV_JSON:={\"env_vars\": {\"FLASHINFER_DISABLE_VERSION_CHECK\": \"${FLASHINFER_DISABLE_VERSION_CHECK:-0}\"}}}"
 
 # 复用 TGSOPD 清理 helper（协调器 / 教师端口释放、启动前校验）
 # shellcheck source=/dev/null
@@ -132,14 +133,7 @@ EVAL_PROMPT_SET="${EVAL_PROMPT_SET:=${MODEL_DIR}/aime-2024/aime-2024.jsonl}"
 # ============================================================================
 if [ "${SMOKE:-0}" = "1" ]; then
     # local.sh / model config 之后再次强制冒烟拓扑（避免中间步骤污染 env）
-    relax_tgsopd_apply_smoke_preset
-else
-    # 对齐 OPD 的 MAX_RESP_LENGTH=7168 / MAX_VAL_RESP_LENGTH=31744 / MINI_BATCH_SIZE=64 等
-    MAX_RESP_LENGTH="${MAX_RESP_LENGTH:-7168}"
-    MAX_VAL_RESP_LENGTH="${MAX_VAL_RESP_LENGTH:-31744}"
-    MINI_BATCH_SIZE="${MINI_BATCH_SIZE:-64}"     # rollout-batch-size
-    N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-4}"  # 对齐 N_RESPONSES=4
-    STUDENT_GPUS="${STUDENT_GPUS:-3}"
+    relax_tgsopd_apply_run_profile
 fi
 MAX_VAL_RESP_LENGTH="${MAX_VAL_RESP_LENGTH:-31744}"
 # Megatron 要求 global_batch_size % (micro_batch_size * dp_size) == 0
@@ -167,6 +161,14 @@ TEACHER_TEMPERATURE="${TEACHER_TEMPERATURE:-1.0}"
 LOG_PROB_TOP_K="${LOG_PROB_TOP_K:-16}"       # 对齐 OPD 默认 16
 LR="${LR:-1e-6}"                              # 对齐 OPD lr=1e-6
 NUM_ROLLOUT="${NUM_ROLLOUT:-200}"
+
+case "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" in
+    0|1) ;;
+    *)
+        echo "ERROR: TGSOPD_ZMQ_DRAFT_VERIFY must be 0 or 1, got ${TGSOPD_ZMQ_DRAFT_VERIFY}" >&2
+        exit 1
+        ;;
+esac
 
 if [ "${SMOKE:-0}" = "1" ]; then
     relax_tgsopd_smoke_validate || exit 1
