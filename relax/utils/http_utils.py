@@ -152,6 +152,15 @@ def terminate_process(process: multiprocessing.Process, timeout: float = 1.0) ->
 _http_client: httpx.AsyncClient | None = None
 _client_concurrency: int = 0
 
+
+def build_http_client_limits_kwargs(concurrency: int) -> dict[str, int]:
+    limit = max(1, int(concurrency))
+    return {
+        "max_connections": limit,
+        "max_keepalive_connections": limit,
+    }
+
+
 # Optional Ray-based distributed POST dispatch
 _distributed_post_enabled: bool = False
 _post_actors: list[object] = []
@@ -221,7 +230,7 @@ def init_http_client(args):
     _client_concurrency = args.sglang_server_concurrency * args.rollout_num_gpus // args.rollout_num_gpus_per_engine
     if _http_client is None:
         _http_client = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=_client_concurrency),
+            limits=httpx.Limits(**build_http_client_limits_kwargs(_client_concurrency)),
             timeout=httpx.Timeout(None),
         )
 
@@ -255,7 +264,7 @@ def _init_ray_distributed_post(args):
         def __init__(self, concurrency: int):
             # Lazy creation to this actor's event loop
             self._client = httpx.AsyncClient(
-                limits=httpx.Limits(max_connections=max(1, concurrency)),
+                limits=httpx.Limits(**build_http_client_limits_kwargs(concurrency)),
                 timeout=httpx.Timeout(None),
             )
 

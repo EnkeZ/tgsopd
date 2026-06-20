@@ -45,7 +45,7 @@ import sys
 import tempfile
 import threading
 import time
-from typing import List, Tuple
+from typing import List
 
 from relax.algorithms.tgsopd.channel import (
     NO_LAST_TOK,
@@ -110,9 +110,7 @@ def teacher_worker(
                 top_k_log_probs = [-0.1 * (i + 1) for i in range(K)]
                 out_topk.append(list(top_k_ids))
 
-                forced_tok, is_abort = ch.exchange(
-                    req_id, top_k_ids, top_k_log_probs, step
-                )
+                forced_tok, is_abort = ch.exchange(req_id, top_k_ids, top_k_log_probs, step)
                 if is_abort:
                     # 学生 EOS，教师该停了
                     break
@@ -137,18 +135,14 @@ def run_smoke_test(
             endpoint = "tcp://127.0.0.1:5556"
         else:
             # ipc socket 文件
-            sock_path = os.path.join(
-                tempfile.gettempdir(), f"tgsopd_smoke_{os.getpid()}.sock"
-            )
+            sock_path = os.path.join(tempfile.gettempdir(), f"tgsopd_smoke_{os.getpid()}.sock")
             endpoint = f"ipc://{sock_path}"
 
     print(f"[smoke] endpoint = {endpoint}")
     print(f"[smoke] n_reqs = {n_reqs}, max_steps = {max_steps}")
 
     # 1. 启动 coordinator
-    coord = TGSOPDCoordinator(
-        endpoint=endpoint, poll_timeout_ms=50, request_timeout_s=30
-    )
+    coord = TGSOPDCoordinator(endpoint=endpoint, poll_timeout_ms=50, request_timeout_s=30)
     coord.start()
     time.sleep(0.1)  # 等 ROUTER bind 完成
 
@@ -219,16 +213,11 @@ def run_smoke_test(
 
     # 7.2 paired_steps
     if coord_stats["paired_steps"] != expected_paired:
-        failures.append(
-            f"paired_steps mismatch: expected={expected_paired}, "
-            f"got={coord_stats['paired_steps']}"
-        )
+        failures.append(f"paired_steps mismatch: expected={expected_paired}, got={coord_stats['paired_steps']}")
 
     # 7.3 aborts
     if coord_stats["aborts"] != expected_aborts:
-        failures.append(
-            f"aborts mismatch: expected={expected_aborts}, got={coord_stats['aborts']}"
-        )
+        failures.append(f"aborts mismatch: expected={expected_aborts}, got={coord_stats['aborts']}")
 
     # 7.4 两侧 KV cache 对齐：教师 forced[k] == 学生 next_tok[k]
     for i in range(n_reqs):

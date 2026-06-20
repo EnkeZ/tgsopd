@@ -57,7 +57,9 @@ relax_resolve_tgsopd_coord_port() {
     while [ "${try}" -lt "${max_tries}" ]; do
         if ! nc -z 127.0.0.1 "${port}" 2>/dev/null; then
             export TGSOPD_COORD_PORT="${port}"
-            export TGSOPD_COORD_ENDPOINT="tcp://127.0.0.1:${port}"
+            if [ -z "${TGSOPD_COORD_ENDPOINT:-}" ] || [ "${TGSOPD_COORD_ENDPOINT}" = "tcp://127.0.0.1:${base_port}" ]; then
+                export TGSOPD_COORD_ENDPOINT="tcp://127.0.0.1:${port}"
+            fi
             if [ "${port}" -ne "${base_port}" ]; then
                 echo "  ✓ 协调器端口 ${base_port} 被其他程序占用，已自动改用 ${port}"
             fi
@@ -68,7 +70,9 @@ relax_resolve_tgsopd_coord_port() {
         for holder_pid in $(_relax_cleanup_pids_on_port "${port}"); do
             if _relax_cleanup_is_tgsopd_coordinator_pid "${holder_pid}"; then
                 export TGSOPD_COORD_PORT="${port}"
-                export TGSOPD_COORD_ENDPOINT="tcp://127.0.0.1:${port}"
+                if [ -z "${TGSOPD_COORD_ENDPOINT:-}" ] || [ "${TGSOPD_COORD_ENDPOINT}" = "tcp://127.0.0.1:${base_port}" ]; then
+                    export TGSOPD_COORD_ENDPOINT="tcp://127.0.0.1:${port}"
+                fi
                 return 0
             fi
         done
@@ -127,9 +131,6 @@ _relax_cleanup_force_free_teacher_port() {
         echo "  教师端口 ${port}: 结束 SGLang PID ${pids}"
         # shellcheck disable=SC2086
         kill -9 ${pids} 2>/dev/null || true
-    fi
-    if command -v fuser >/dev/null 2>&1; then
-        fuser -k "${port}/tcp" 2>/dev/null || true
     fi
     sleep 1
     return 0

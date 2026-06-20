@@ -61,6 +61,16 @@ TGSOPD_COORD_PORT="${TGSOPD_COORD_PORT:-29555}"
 TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT:-tcp://127.0.0.1:${TGSOPD_COORD_PORT}}"
 export TGSOPD_COORD_PORT TGSOPD_COORD_ENDPOINT
 
+# SMOKE=1 须先应用拓扑预设。
+# shellcheck source=/dev/null
+source "${SCRIPT_DIR}/smoke_preset.sh"
+if [ "${SMOKE:-0}" = "1" ]; then
+    relax_tgsopd_apply_smoke_preset
+fi
+if ! relax_tgsopd_validate_mode; then
+    exit 1
+fi
+
 # ============================================================================
 # 启动前清理上一轮残留（Ray job / Serve / 协调器 / SGLang）
 # ============================================================================
@@ -89,12 +99,9 @@ fi
 # 默认路径 / GPU / 日志 / 后端
 # ============================================================================
 MODEL_DIR="${MODEL_DIR:-/workspace}"
-# shellcheck source=/dev/null
-source "${SCRIPT_DIR}/smoke_preset.sh"
 
 if [ "${SMOKE:-0}" = "1" ]; then
     echo "[SMOKE] 启用极速冒烟模式（强制 1+1 卡、跳过 eval；backend 默认 triton，可 CLI 覆盖 fa3）"
-    relax_tgsopd_apply_smoke_preset
 else
     # Ray 集群 GPU 数（local.sh 启动 ray 时使用）
     NUM_GPUS="${NUM_GPUS:-4}"
@@ -300,6 +307,7 @@ export GLOO_SOCKET_IFNAME TP_SOCKET_IFNAME
 export USE_SWANLAB SWANLAB_API_KEY SWANLAB_PROJECT SWANLAB_EXPERIMENT_NAME SWANLAB_RUN_SUFFIX
 export SWANLAB_MODE SWANLAB_WORKSPACE SWANLAB_LOGDIR SWANLAB_DESCRIPTION
 export TGSOPD_STEP_TIMEOUT_MS TGSOPD_TEACHER_DRAIN_TIMEOUT_S
+export TGSOPD_ZMQ_DRAFT_VERIFY TGSOPD_ZMQ_DRAFT_MODE TGSOPD_ZMQ_DRAFT_LEN TGSOPD_ZMQ_DRAFT_TEACHER_CONCURRENCY
 
 echo "================================================================"
 

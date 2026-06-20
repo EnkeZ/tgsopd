@@ -69,7 +69,8 @@ def validate_args(args):
 
 
 def _normalize_megatron_compat_args(args):
-    """Bridge Megatron-LM API differences between legacy and Megatron-Bridge builds."""
+    """Bridge Megatron-LM API differences between legacy and Megatron-Bridge
+    builds."""
     if not hasattr(args, "norm_epsilon") and hasattr(args, "layernorm_epsilon"):
         args.norm_epsilon = args.layernorm_epsilon
     elif not hasattr(args, "layernorm_epsilon") and hasattr(args, "norm_epsilon"):

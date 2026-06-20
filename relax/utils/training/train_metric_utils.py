@@ -39,7 +39,16 @@ def log_perf_data_raw(
             log_dict["perf/actor_train_tok_per_s"] = sum(timer_instance.seq_lens) / log_dict["perf/actor_train_time"]
 
     if "perf/train_wait_time" in log_dict and "perf/train_time" in log_dict:
-        total_time = log_dict["perf/train_wait_time"] + log_dict["perf/train_time"]
+        total_time = sum(
+            log_dict.get(key, 0.0)
+            for key in (
+                "perf/train_wait_time",
+                "perf/train_time",
+                "perf/sleep_time",
+                "perf/wake_up_time",
+                "perf/update_weights_time",
+            )
+        )
         if total_time > 0:
             log_dict["perf/step_time"] = total_time
             log_dict["perf/wait_time_ratio"] = log_dict["perf/train_wait_time"] / total_time

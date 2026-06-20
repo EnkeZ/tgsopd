@@ -24,6 +24,31 @@ export RELAX="${RELAX:-${RELAX_DIR}}"
 WORKING_DIR="${WORKING_DIR:-${RELAX_DIR}}"
 cd "${RELAX_DIR}"
 
+TEACHER_SGLANG_PYTHONPATH="${TEACHER_SGLANG_PYTHONPATH:-}"
+if [ -n "${TEACHER_SGLANG_PYTHONPATH}" ] && [ ! -d "${TEACHER_SGLANG_PYTHONPATH}" ]; then
+    TEACHER_SGLANG_PYTHONPATH=""
+fi
+
+_relax_filter_pythonpath_entry() {
+    local drop="$1"
+    local result=""
+    local part
+    [ -z "${drop}" ] && return 0
+    [ -z "${PYTHONPATH:-}" ] && return 0
+    IFS=':' read -ra _relax_pythonpath_parts <<< "${PYTHONPATH}"
+    for part in "${_relax_pythonpath_parts[@]}"; do
+        [ -z "${part}" ] && continue
+        [ "${part}" = "${drop}" ] && continue
+        result="${result:+${result}:}${part}"
+    done
+    export PYTHONPATH="${result}"
+}
+
+if [ -n "${TEACHER_SGLANG_PYTHONPATH}" ]; then
+    _relax_filter_pythonpath_entry "${TEACHER_SGLANG_PYTHONPATH}"
+fi
+_relax_filter_pythonpath_entry "/workspace/sglang-tgsopd/python"
+
 # shellcheck source=/dev/null
 source "${RELAX_DIR}/scripts/entrypoint/detect_nic.sh"
 _relax_ensure_socket_ifname
@@ -75,6 +100,8 @@ elif [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ]; then
     export MODEL_CONFIG_DIR="${RELAX_DIR}/scripts/models"
     export RELAX_ENTRYPOINT_MODE="external"
 fi
+
+: "${RUNTIME_ENV_JSON:={\"env_vars\": {\"FLASHINFER_DISABLE_VERSION_CHECK\": \"1\"}}}"
 
 # 复用 TGSOPD 清理 helper（协调器 / 教师端口释放、启动前校验）
 # shellcheck source=/dev/null
@@ -150,51 +177,47 @@ TEST_FREQ="${TEST_FREQ:-50}"                  # 对齐 OPD test_freq=50
 EVAL_N_SAMPLES="${EVAL_N_SAMPLES:-16}"        # 对齐 val_kwargs.n=16
 EVAL_TEMPERATURE="${EVAL_TEMPERATURE:-0.7}"   # 对齐 val_kwargs.temperature=0.7
 EVAL_TOP_P="${EVAL_TOP_P:-0.95}"              # 对齐 val_kwargs.top_p=0.95
-SKIP_EVAL_BEFORE_TRAIN="${SKIP_EVAL_BEFORE_TRAIN:-0}"  # 1=跳过训练前 AIME eval
+SKIP_EVAL_BEFORE_TRAIN="${SKIP_EVAL_BEFORE_TRAIN:-1}"  # 1=跳过训练前 AIME eval
 
 # ============================================================================
 # Step 1: 启动 TGSOPD 协调器（默认自动后台启动）
 # ============================================================================
 TGSOPD_COORD_PORT="${TGSOPD_COORD_PORT:-29555}"
-TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT:-tcp://127.0.0.1:${TGSOPD_COORD_PORT}}"
-export TGSOPD_COORD_PORT TGSOPD_COORD_ENDPOINT
+TGSOPD_COORD_BIND_ENDPOINT="${TGSOPD_COORD_BIND_ENDPOINT:-tcp://0.0.0.0:${TGSOPD_COORD_PORT}}"
+TGSOPD_COORD_ADVERTISE_HOST="${TGSOPD_COORD_ADVERTISE_HOST:-${MASTER_ADDR:-127.0.0.1}}"
+TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT:-tcp://${TGSOPD_COORD_ADVERTISE_HOST}:${TGSOPD_COORD_PORT}}"
+export TGSOPD_COORD_PORT TGSOPD_COORD_BIND_ENDPOINT TGSOPD_COORD_ADVERTISE_HOST TGSOPD_COORD_ENDPOINT
 TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-5000}"
 export TGSOPD_STEP_TIMEOUT_MS
 COORD_LOG="${TGSOPD_LOG_DIR}/tgsopd_coord_${now}.log"
 
 if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_COORDINATOR" ]; then
-    if pgrep -f "start_coordinator.py.*${TGSOPD_COORD_ENDPOINT}" > /dev/null; then
-        echo "[auto-launch] TGSOPD coordinator already running at ${TGSOPD_COORD_ENDPOINT}"
-    else
-        if nc -z 127.0.0.1 "${TGSOPD_COORD_PORT}" 2>/dev/null; then
-            echo "[auto-launch] 协调器端口 ${TGSOPD_COORD_PORT} 被占用，尝试释放..."
-            _relax_cleanup_force_free_port "${TGSOPD_COORD_PORT}"
-            if ! _relax_cleanup_wait_port_free 127.0.0.1 "${TGSOPD_COORD_PORT}" 15; then
-                echo "ERROR: 协调器端口 127.0.0.1:${TGSOPD_COORD_PORT} 仍被占用，无法启动"
-                exit 1
-            fi
-        fi
-        echo "[auto-launch] TGSOPD coordinator at ${TGSOPD_COORD_ENDPOINT} (background)"
-        nohup /usr/bin/python3 "${RELAX_DIR}/examples/tgsopd/start_coordinator.py" \
-            --endpoint "${TGSOPD_COORD_ENDPOINT}" \
-            > "${COORD_LOG}" 2>&1 &
-        COORD_PID=$!
-        echo "[auto-launch] coordinator PID=${COORD_PID}, log=${COORD_LOG}"
-        sleep 2
-        if ! nc -z 127.0.0.1 "${TGSOPD_COORD_PORT}" 2>/dev/null; then
-            echo "ERROR: 协调器启动失败，端口 ${TGSOPD_COORD_PORT} 未监听"
-            tail -n 30 "${COORD_LOG}" 2>/dev/null || true
+    if nc -z 127.0.0.1 "${TGSOPD_COORD_PORT}" 2>/dev/null; then
+        echo "[auto-launch] 协调器端口 ${TGSOPD_COORD_PORT} 被占用，尝试释放..."
+        _relax_cleanup_force_free_port "${TGSOPD_COORD_PORT}"
+        if ! _relax_cleanup_wait_port_free 127.0.0.1 "${TGSOPD_COORD_PORT}" 15; then
+            echo "ERROR: 协调器端口 127.0.0.1:${TGSOPD_COORD_PORT} 仍被占用，无法启动"
             exit 1
         fi
-        if ! pgrep -f "start_coordinator.py.*${TGSOPD_COORD_ENDPOINT}" > /dev/null; then
-            echo "ERROR: 协调器进程已退出"
-            tail -n 30 "${COORD_LOG}" 2>/dev/null || true
-            exit 1
-        fi
-        echo "[auto-launch] coordinator is listening on ${TGSOPD_COORD_ENDPOINT}"
     fi
-elif [ "${TGSOPD_MODE}" = "native-sglang" ]; then
-    echo "[TGSOPD] native-sglang mode: skipping ZMQ coordinator startup"
+    echo "[auto-launch] TGSOPD coordinator bind=${TGSOPD_COORD_BIND_ENDPOINT} advertise=${TGSOPD_COORD_ENDPOINT} (background)"
+    nohup /usr/bin/python3 "${RELAX_DIR}/examples/tgsopd/start_coordinator.py" \
+        --endpoint "${TGSOPD_COORD_BIND_ENDPOINT}" \
+        > "${COORD_LOG}" 2>&1 &
+    COORD_PID=$!
+    echo "[auto-launch] coordinator PID=${COORD_PID}, log=${COORD_LOG}"
+    sleep 2
+    if ! nc -z 127.0.0.1 "${TGSOPD_COORD_PORT}" 2>/dev/null; then
+        echo "ERROR: 协调器启动失败，端口 ${TGSOPD_COORD_PORT} 未监听"
+        tail -n 30 "${COORD_LOG}" 2>/dev/null || true
+        exit 1
+    fi
+    if ! pgrep -f "start_coordinator.py.*${TGSOPD_COORD_BIND_ENDPOINT}" > /dev/null; then
+        echo "ERROR: 协调器进程已退出"
+        tail -n 30 "${COORD_LOG}" 2>/dev/null || true
+        exit 1
+    fi
+    echo "[auto-launch] coordinator is listening on ${TGSOPD_COORD_ENDPOINT}"
 fi
 
 # ============================================================================
@@ -207,6 +230,7 @@ TEACHER_TP="${TEACHER_TP:-1}"   # 对齐：1.5B 不需要 TP=2
 TEACHER_GPU_ID="${TEACHER_GPU_ID:-${STUDENT_GPUS}}"
 TEACHER_MEM_FRACTION_STATIC="${TEACHER_MEM_FRACTION_STATIC:-0.75}"
 TEACHER_LOG="${TGSOPD_LOG_DIR}/tgsopd_teacher_${now}.log"
+TEACHER_DRAFT_VERIFIER_LOG="${TGSOPD_LOG_DIR}/tgsopd_zmq_draft_teacher_${now}.log"
 
 # SGLang attention 后端：triton（默认，Ampere 稳）| fa3 | flashinfer（需 flashinfer≥0.6.4）
 SGLANG_ATTENTION_BACKEND="${SGLANG_ATTENTION_BACKEND:-triton}"
@@ -223,13 +247,22 @@ if [ "${SGLANG_ATTENTION_BACKEND}" != "flashinfer" ]; then
     TEACHER_SGLANG_EXTRA_ARGS+=(--sampling-backend pytorch)
 fi
 
-if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_TEACHER" ] && ! nc -z "${TEACHER_HOST}" "${TEACHER_PORT}" 2>/dev/null; then
+if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_TEACHER" ]; then
+    if nc -z "${TEACHER_HOST}" "${TEACHER_PORT}" 2>/dev/null; then
+        echo "[auto-launch] teacher port ${TEACHER_HOST}:${TEACHER_PORT} is occupied, restarting teacher SGLang..."
+        _relax_cleanup_force_free_teacher_port "${TEACHER_PORT}"
+        if ! _relax_cleanup_wait_port_free "${TEACHER_HOST}" "${TEACHER_PORT}" 30; then
+            echo "ERROR: 教师端口 ${TEACHER_HOST}:${TEACHER_PORT} 仍被占用，无法启动"
+            exit 1
+        fi
+    fi
     echo "[auto-launch] teacher SGLang server at ${TEACHER_HOST}:${TEACHER_PORT} (tp=${TEACHER_TP}, gpu=${TEACHER_GPU_ID}, mem=${TEACHER_MEM_FRACTION_STATIC}, attention=${SGLANG_ATTENTION_BACKEND})"
     # 关键 env：让教师 SGLang 子进程内的 LP 知道协调器 endpoint + role；CUDA_VISIBLE_DEVICES 绑定独占 GPU
     TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT}" \
     TGSOPD_ROLE=teacher \
     TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-5000}" \
     CUDA_VISIBLE_DEVICES="${TEACHER_GPU_ID}" \
+    PYTHONPATH="${TEACHER_SGLANG_PYTHONPATH:+${TEACHER_SGLANG_PYTHONPATH}:}${PYTHONPATH:-}" \
     nohup /usr/bin/python3 -m sglang.launch_server \
         --model-path "${TEACHER_MODEL}" \
         --enable-custom-logit-processor \
@@ -261,18 +294,32 @@ if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_TEACHER" ] && ! nc -z
         tail -n 40 "${TEACHER_LOG}" 2>/dev/null || true
         exit 1
     fi
-elif [ "${TGSOPD_MODE}" = "native-sglang" ]; then
-    echo "[TGSOPD] native-sglang mode: skipping legacy teacher SGLang fanout startup"
-    export PYTHONPATH="/workspace/sglang-tgsopd/python:${PYTHONPATH:-}"
-    python - <<'PY'
-import sglang
-path = str(sglang.__file__)
-print(f"[TGSOPD] native-sglang import path: {path}")
-if not path.startswith("/workspace/sglang-tgsopd/python/sglang"):
-    raise SystemExit("native-sglang mode requires PYTHONPATH to import /workspace/sglang-tgsopd/python/sglang")
-PY
 fi
 
+if [ "${TGSOPD_MODE}" = "legacy-zmq" ] \
+    && [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ] \
+    && [ -z "${SKIP_AUTO_TEACHER:-}" ]; then
+    TGSOPD_ZMQ_DRAFT_TEACHER_EXTRA_ARGS=()
+    if [ "${TGSOPD_ZMQ_DRAFT_IDS_ONLY_CONSISTENCY_CHECK:-0}" = "1" ]; then
+        TGSOPD_ZMQ_DRAFT_TEACHER_EXTRA_ARGS+=(--ids-only-consistency-check)
+    fi
+    if [ "${TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY:-0}" = "1" ]; then
+        TGSOPD_ZMQ_DRAFT_TEACHER_EXTRA_ARGS+=(--disable-ids-only)
+    fi
+    pkill -9 -f 'relax.algorithms.tgsopd.zmq_draft_teacher_verify' 2>/dev/null || true
+    echo "[auto-launch] ZMQ draft teacher verifier at ${TGSOPD_COORD_ENDPOINT} using http://${TEACHER_HOST}:${TEACHER_PORT}"
+    PYTHONPATH="${RELAX_DIR}:${PYTHONPATH:-}" \
+    nohup /usr/bin/python3 -m relax.algorithms.tgsopd.zmq_draft_teacher_verify \
+        --coord-endpoint "${TGSOPD_COORD_ENDPOINT}" \
+        --teacher-url "http://${TEACHER_HOST}:${TEACHER_PORT}" \
+        --top-k "${LOG_PROB_TOP_K}" \
+        --timeout-ms "${TGSOPD_STEP_TIMEOUT_MS:-5000}" \
+        --concurrency "${TGSOPD_ZMQ_DRAFT_TEACHER_CONCURRENCY:-2}" \
+        "${TGSOPD_ZMQ_DRAFT_TEACHER_EXTRA_ARGS[@]}" \
+        > "${TEACHER_DRAFT_VERIFIER_LOG}" 2>&1 &
+    TEACHER_DRAFT_VERIFIER_PID=$!
+    echo "[auto-launch] ZMQ draft teacher verifier PID=${TEACHER_DRAFT_VERIFIER_PID}, log=${TEACHER_DRAFT_VERIFIER_LOG}"
+fi
 # ============================================================================
 # Step 3: 学生 Rollout / 训练参数（对齐 OPD verl 脚本）
 # ============================================================================
@@ -316,19 +363,31 @@ TGSOPD_ARGS=(
     --tgsopd-teacher-drain-timeout-s "${TGSOPD_TEACHER_DRAIN_TIMEOUT_S:-60}"
 )
 
-# native-sglang mode: point actor at GPU 1 (the GPU reserved for teacher server
-# in legacy mode; no teacher server runs in native mode so the GPU is free).
-if [ "${TGSOPD_MODE}" = "native-sglang" ]; then
-    TGSOPD_ARGS+=(--tgsopd-native-teacher-gpu-id "${TGSOPD_NATIVE_TEACHER_GPU_ID:-1}")
-    TGSOPD_ARGS+=(--tgsopd-native-student-gpu-id "${TGSOPD_NATIVE_STUDENT_GPU_ID:-1}")
-    TGSOPD_ARGS+=(--tgsopd-native-decode-mode "${TGSOPD_NATIVE_DECODE_MODE:-strict}")
-    TGSOPD_ARGS+=(--tgsopd-native-student-draft-len "${TGSOPD_NATIVE_STUDENT_DRAFT_LEN:-4}")
+if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ] && [ "${TGSOPD_MODE}" != "legacy-zmq" ]; then
+    echo "[TGSOPD][ERROR] TGSOPD_ZMQ_DRAFT_VERIFY=1 requires TGSOPD_MODE=legacy-zmq; got TGSOPD_MODE=${TGSOPD_MODE}" >&2
+    exit 1
+fi
+
+if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ]; then
+    TGSOPD_ZMQ_DRAFT_MODE="${TGSOPD_ZMQ_DRAFT_MODE:-outer-http}"
+    if [ "${TGSOPD_ZMQ_DRAFT_MODE}" != "outer-http" ]; then
+        echo "[TGSOPD][ERROR] TGSOPD_ZMQ_DRAFT_MODE=${TGSOPD_ZMQ_DRAFT_MODE} is no longer supported; expected outer-http" >&2
+        exit 1
+    fi
+    TGSOPD_ARGS+=(--tgsopd-zmq-draft-verify)
+    TGSOPD_ARGS+=(--tgsopd-zmq-draft-mode "${TGSOPD_ZMQ_DRAFT_MODE}")
+    TGSOPD_ARGS+=(--tgsopd-zmq-draft-len "${TGSOPD_ZMQ_DRAFT_LEN:-32}")
+    [ -n "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-adaptive-min-len "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN}")
+    [ -n "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-adaptive-max-len "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN}")
+    [ -n "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-adaptive-step "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP}")
+    TGSOPD_ARGS+=(--tgsopd-zmq-draft-teacher-url "http://${TEACHER_HOST}:${TEACHER_PORT}")
+    CUSTOM_GENERATE_FUNCTION_PATH="relax.algorithms.tgsopd.zmq_draft_verify_generate.generate_zmq_draft_verify_tgsopd"
+    echo "[TGSOPD] legacy-zmq draft-verify topology: outer-http uses rollout SGLang router /generate + teacher verifier"
 fi
 
 # === 复用现有 OPD KL loss 路径 ===
 # fanout 后的教师 logprob 被写到 sample.teacher_log_probs，
 # 由 apply_opd_kl_to_advantages 直接计算 OPD KL，作为 reward 注入 advantage。
-# native-sglang: TGSOPD 本身已提供教师约束，OPD KL 冗余且教师 server 不存在。
 OPD_KL_COEF="${OPD_KL_COEF:-1.0}"
 OPD_REUSE_ARGS=(
     --use-opd
@@ -337,9 +396,6 @@ OPD_REUSE_ARGS=(
     --opd-log-prob-top-k "${LOG_PROB_TOP_K}"              # 对齐 LOG_PROB_TOP_K=16
     --rm-url "http://${TEACHER_HOST}:${TEACHER_PORT}/generate"
 )
-if [ "${TGSOPD_MODE}" = "native-sglang" ]; then
-    OPD_REUSE_ARGS=()
-fi
 
 EVAL_ARGS=()
 if [ "${SMOKE:-0}" = "1" ] || [ "${SKIP_ALL_EVAL:-0}" = "1" ]; then
@@ -398,10 +454,13 @@ OPTIMIZER_ARGS=(
     --adam-beta2 0.98
 )
 
+SGLANG_MEM_FRACTION_STATIC="${SGLANG_MEM_FRACTION_STATIC:-0.8}"
+SGLANG_ROUTER_POLICY="${SGLANG_ROUTER_POLICY:-consistent_hashing}"
 SGLANG_ARGS=(
     --rollout-num-gpus-per-engine 1
-    --sglang-mem-fraction-static 0.8
+    --sglang-mem-fraction-static "${SGLANG_MEM_FRACTION_STATIC}"
     --sglang-attention-backend "${SGLANG_ATTENTION_BACKEND}"
+    --sglang-router-policy "${SGLANG_ROUTER_POLICY}"
 )
 if [ "${SGLANG_ATTENTION_BACKEND}" != "flashinfer" ]; then
     SGLANG_ARGS+=(--sglang-sampling-backend pytorch)

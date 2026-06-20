@@ -28,11 +28,13 @@ from typing import Any, Optional
 
 from relax.utils.metrics.adapters.swanlab_config import build_swanlab_config, build_swanlab_description
 
+
 logger = logging.getLogger(__name__)
 
 
 def _compute_config_for_logging(args) -> dict:
-    """Structured config for SwanLab (replaces dumping raw ``args.__dict__``)."""
+    """Structured config for SwanLab (replaces dumping raw
+    ``args.__dict__``)."""
     return build_swanlab_config(args)
 
 
@@ -53,8 +55,7 @@ def init_swanlab_primary(args, **_kwargs: Any) -> bool:
         import swanlab  # 延迟 import，没装时不影响其他 logger
     except ImportError as exc:
         logger.error(
-            "SwanLab is not installed. Please `pip install swanlab` or "
-            "disable --use-swanlab. ImportError: %s",
+            "SwanLab is not installed. Please `pip install swanlab` or disable --use-swanlab. ImportError: %s",
             exc,
         )
         args.swanlab_run_id = None
@@ -78,9 +79,7 @@ def init_swanlab_primary(args, **_kwargs: Any) -> bool:
     project = getattr(args, "swanlab_project", None) or getattr(args, "tb_project_name", None) or "Relax"
     project = project.replace("/", "-")
     experiment_name = (
-        getattr(args, "swanlab_experiment_name", None)
-        or getattr(args, "tb_experiment_name", None)
-        or "default"
+        getattr(args, "swanlab_experiment_name", None) or getattr(args, "tb_experiment_name", None) or "default"
     )
     workspace = getattr(args, "swanlab_workspace", None)
     description = getattr(args, "swanlab_description", None) or build_swanlab_description(args)
@@ -120,9 +119,7 @@ def init_swanlab_primary(args, **_kwargs: Any) -> bool:
         if run_logdir is None:
             run_logdir = getattr(run, "logdir", None)
     args.swanlab_run_logdir = run_logdir or log_dir
-    logger.warning(
-        f"[swanlab] initialized project={project!r} experiment={experiment_name!r} mode={mode!r}"
-    )
+    logger.warning(f"[swanlab] initialized project={project!r} experiment={experiment_name!r} mode={mode!r}")
     return True
 
 

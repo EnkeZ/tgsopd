@@ -270,8 +270,12 @@ async def generate(
         from relax.algorithms.tgsopd.sglang_integration import inject_tgsopd_payload
 
         inject_tgsopd_payload(
-            payload, sampling_params, args, sample,
-            role="student", evaluation=evaluation,
+            payload,
+            sampling_params,
+            args,
+            sample,
+            role="student",
+            evaluation=evaluation,
         )
 
     _t_mm_encode: float | None = None
@@ -319,7 +323,11 @@ async def generate(
 
         student_coro = post(url, payload, headers=headers)
         output, _tgsopd_teacher_output = await generate_with_teacher_fanout(
-            student_coro, args, sample, payload, headers=headers,
+            student_coro,
+            args,
+            sample,
+            payload,
+            headers=headers,
         )
     else:
         output = await post(url, payload, headers=headers)

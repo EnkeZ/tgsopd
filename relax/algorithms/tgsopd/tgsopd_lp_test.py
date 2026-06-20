@@ -46,13 +46,14 @@ def test_dill_roundtrip():
     print("\n[test 1] dill 序列化 / 反序列化往返")
     # 注意：from_str 会尝试 import sglang.srt.sampling.custom_logit_processor，
     # 在 SGLang 安装的环境下才能跑（用户的 relax 镜像里有）。
+    from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
+
     from relax.algorithms.tgsopd.student_logit_processor import (
         TGSOPDStudentLogitProcessor,
     )
     from relax.algorithms.tgsopd.teacher_logit_processor import (
         TGSOPDTeacherLogitProcessor,
     )
-    from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
 
     # 学生
     s_str = TGSOPDStudentLogitProcessor.to_str()
@@ -144,10 +145,7 @@ def test_lp_with_real_coord():
                 sampled = logits_out.argmax(dim=-1).tolist()
 
                 # 记录每步的 top-K（在 LP 调用前就能算出来，用于验证学生采的 token 在 top-K 内）
-                step_topks = [
-                    sorted([(step * 100 + i * 10 + k) % VOCAB for k in range(K)])
-                    for i in range(N_REQS)
-                ]
+                step_topks = [sorted([(step * 100 + i * 10 + k) % VOCAB for k in range(K)]) for i in range(N_REQS)]
 
                 # 区分两种情况：
                 # - forced (logits 只有一个 0 + 其他 -inf 但是 0 != EOS=0 的情况) → 真对齐
@@ -239,9 +237,7 @@ def test_lp_with_real_coord():
 
     expected_paired = N_REQS * MAX_STEPS
     if coord_stats["paired_steps"] != expected_paired:
-        failures.append(
-            f"paired_steps: expected={expected_paired}, got={coord_stats['paired_steps']}"
-        )
+        failures.append(f"paired_steps: expected={expected_paired}, got={coord_stats['paired_steps']}")
 
     # 两侧 KV cache 对齐：教师 step=k 的 forced == 学生 step=k 采到的 token
     # 注意：教师的最后一步会因为学生 EOS 被 abort，所以只能对齐 MAX_STEPS-1 步
@@ -249,14 +245,11 @@ def test_lp_with_real_coord():
     for i in range(N_REQS):
         n = min(len(student_tokens[i]), len(teacher_forced[i]))
         if n < expected_aligned:
-            failures.append(
-                f"req_{i}: only {n} steps aligned (expected at least {expected_aligned})"
-            )
+            failures.append(f"req_{i}: only {n} steps aligned (expected at least {expected_aligned})")
         for k in range(n):
             if student_tokens[i][k] != teacher_forced[i][k]:
                 failures.append(
-                    f"req_{i} step {k}: student_tok={student_tokens[i][k]} != "
-                    f"teacher_forced={teacher_forced[i][k]}"
+                    f"req_{i} step {k}: student_tok={student_tokens[i][k]} != teacher_forced={teacher_forced[i][k]}"
                 )
                 break
 
@@ -266,8 +259,7 @@ def test_lp_with_real_coord():
         for k in range(n):
             if student_tokens[i][k] not in teacher_topks[i][k]:
                 failures.append(
-                    f"req_{i} step {k}: student_tok={student_tokens[i][k]} "
-                    f"not in teacher_topk={teacher_topks[i][k]}"
+                    f"req_{i} step {k}: student_tok={student_tokens[i][k]} not in teacher_topk={teacher_topks[i][k]}"
                 )
                 break
 
@@ -301,6 +293,7 @@ def main():
     except Exception as e:  # noqa: BLE001
         print(f"  FAILED: {e}")
         import traceback
+
         traceback.print_exc()
         all_ok = False
 
@@ -312,6 +305,7 @@ def main():
     except Exception as e:  # noqa: BLE001
         print(f"  FAILED: {e}")
         import traceback
+
         traceback.print_exc()
         all_ok = False
 

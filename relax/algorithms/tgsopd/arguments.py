@@ -1,8 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """TGSOPD CLI arguments。
 
-由 :func:`relax.utils.arguments.add_slime_arguments` 调用，把 TGSOPD 相关
-参数注册到主 argparse parser。
+由 :func:`relax.utils.arguments.add_slime_arguments` 调用，把 TGSOPD 相关 参数注册到主
+argparse parser。
 """
 
 from __future__ import annotations
@@ -16,27 +16,21 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
     用法::
 
         from relax.algorithms.tgsopd.arguments import add_tgsopd_arguments
+
         parser = add_tgsopd_arguments(parser)
     """
     group = parser.add_argument_group("TGSOPD: Teacher Guided Sample OPD")
     group.add_argument(
         "--use-tgsopd",
         action="store_true",
-        help=(
-            "启用 TGSOPD：学生 rollout 时被教师 top-K mask（互斥于普通 OPD 的"
-            "事后 HTTP 教师打分模式）。"
-        ),
+        help=("启用 TGSOPD：学生 rollout 时被教师 top-K mask（互斥于普通 OPD 的事后 HTTP 教师打分模式）。"),
     )
     group.add_argument(
         "--tgsopd-mode",
         type=str,
-        choices=("legacy-zmq", "native-sglang"),
+        choices=("legacy-zmq",),
         default="legacy-zmq",
-        help=(
-            "TGSOPD implementation mode. 'legacy-zmq' keeps the current coordinator + "
-            "custom logit processor path. 'native-sglang' sends a native TGSOPD payload "
-            "to an SGLang checkout that implements the fast path."
-        ),
+        help="TGSOPD implementation mode. Only legacy-zmq is kept in this tree.",
     )
     group.add_argument(
         "--tgsopd-top-k",
@@ -105,68 +99,45 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         ),
     )
     group.add_argument(
-        "--tgsopd-native-mem-fraction-static",
-        type=float,
-        default=0.20,
-        help="native-sglang Engine smoke path static memory fraction for both teacher and student engines.",
+        "--tgsopd-zmq-draft-verify",
+        action="store_true",
+        help="Enable legacy-ZMQ outer-http multi-token draft/verify custom generation.",
     )
     group.add_argument(
-        "--tgsopd-native-attention-backend",
+        "--tgsopd-zmq-draft-mode",
         type=str,
-        default="triton",
-        help="native-sglang Engine smoke path attention backend; use triton first to avoid FlashInfer issues.",
+        choices=("outer-http",),
+        default="outer-http",
+        help="ZMQ draft/verify implementation mode. Only outer-http is kept.",
     )
     group.add_argument(
-        "--tgsopd-native-sampling-backend",
-        type=str,
-        default="pytorch",
-        help="native-sglang Engine smoke path sampling backend.",
-    )
-    group.add_argument(
-        "--tgsopd-native-moe-runner-backend",
-        type=str,
-        default="triton",
-        help="native-sglang Engine smoke path MoE runner backend.",
-    )
-    group.add_argument(
-        "--tgsopd-native-fp8-gemm-runner-backend",
-        type=str,
-        default="triton",
-        help="native-sglang Engine smoke path FP8 GEMM runner backend.",
-    )
-    group.add_argument(
-        "--tgsopd-native-max-total-tokens",
+        "--tgsopd-zmq-draft-len",
         type=int,
-        default=2048,
-        help="native-sglang Engine smoke path max_total_tokens for both teacher and student engines.",
+        default=32,
+        help="Draft length for legacy-ZMQ outer-http draft/verify mode.",
     )
     group.add_argument(
-        "--tgsopd-native-teacher-gpu-id",
+        "--tgsopd-zmq-draft-adaptive-min-len",
         type=int,
-        default=0,
-        help="GPU device id for the native-sglang teacher engine.  Same as student by default (shared GPU).",
+        default=24,
+        help="Minimum adaptive draft length for outer-http ZMQ draft/verify.",
     )
     group.add_argument(
-        "--tgsopd-native-student-gpu-id",
+        "--tgsopd-zmq-draft-adaptive-max-len",
         type=int,
-        default=0,
-        help="GPU device id for the native-sglang student engine.  Same as teacher by default (shared GPU).",
+        default=48,
+        help="Maximum adaptive draft length for outer-http ZMQ draft/verify.",
     )
     group.add_argument(
-        "--tgsopd-native-decode-mode",
-        type=str,
-        choices=("strict", "student-draft-replay"),
-        default="strict",
-        help=(
-            "native-sglang decode mode. 'strict' keeps per-token paired decode. "
-            "'student-draft-replay' lets the student draft multiple tokens and verifies "
-            "them with one teacher forced-replay prefill/scoring request."
-        ),
-    )
-    group.add_argument(
-        "--tgsopd-native-student-draft-len",
+        "--tgsopd-zmq-draft-adaptive-step",
         type=int,
         default=4,
-        help="Number of candidate tokens drafted by the student per teacher forced-replay verification chunk.",
+        help="Adaptive draft length adjustment step for outer-http ZMQ draft/verify.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-teacher-url",
+        type=str,
+        default="http://127.0.0.1:30010",
+        help="Teacher SGLang base URL for legacy-ZMQ outer-http draft/verify mode.",
     )
     return parser

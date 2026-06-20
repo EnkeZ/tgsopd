@@ -1,8 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """TGSOPD 协调器（ZMQ ROUTER）。
 
-工作模式
-========
+工作模式:
 
 - ROUTER socket 监听 ``tgsopd_coord_endpoint``。
 - 学生 worker（DEALER）每步发 ``STUDENT_STEP``，coord 把它和教师在相同 step 上
@@ -17,8 +16,7 @@
 - 反之若教师率先结束（例如 max_tokens 截断），coord 把该 request 标记为
   ``teacher_closed``，学生下次 ``exchange`` 时也会收到 ABORT。
 
-设计要点
-========
+设计要点:
 
 - 单线程事件循环，简单 + 不需要锁，单 step ~32 字节 msgpack 消息，足够低延迟。
 - 学生第 0 步没有"上一步 token"，约定用 ``NO_LAST_TOK = -1``。教师第 0 步则
@@ -47,8 +45,7 @@ coord 的对齐规则：
 实际收消息时，按 step 匹配即可——见 :meth:`TGSOPDCoordinator._handle_student` /
 :meth:`TGSOPDCoordinator._handle_teacher`。
 
-启动方式
-========
+启动方式:
 
 - 推荐作为 Ray actor 启动（见 :func:`spawn_coordinator_ray`）。
 - 也可独立进程 / 线程启动用于 PoC（见 :class:`TGSOPDCoordinator`）。
@@ -62,7 +59,7 @@ import threading
 import time
 from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 import zmq
 
@@ -70,13 +67,19 @@ from relax.algorithms.tgsopd.channel import (
     MSG_BYE,
     MSG_EOS,
     MSG_HELLO,
+    MSG_STUDENT_DRAFT,
     MSG_STUDENT_STEP,
+    MSG_TEACHER_DRAFT,
+    MSG_TEACHER_DRAFT_PULL,
     MSG_TEACHER_STEP,
     decode_msg,
     encode_abort,
+    encode_draft_topk_reply,
     encode_forced_reply,
+    encode_student_draft,
     encode_topk_reply,
 )
+
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("TGSOPD_LOG_LEVEL", "WARN"))
@@ -92,6 +95,7 @@ class _StudentPending:
     identity: bytes  # DEALER identity（用于 ROUTER 路由）
     step: int
     last_tok: int
+    created_at: float = field(default_factory=time.time)
 
 
 @dataclass
@@ -100,6 +104,7 @@ class _TeacherWaitingForced:
 
     identity: bytes
     step: int  # 教师所在的 step
+    created_at: float = field(default_factory=time.time)
 
 
 @dataclass
@@ -109,6 +114,24 @@ class _TeacherPublishedTopK:
     step: int
     top_k_ids: List[int]
     top_k_log_probs: List[float]
+    created_at: float = field(default_factory=time.time)
+
+
+@dataclass
+class _StudentDraftPending:
+    identity: bytes
+    start_step: int
+    draft_token_ids: List[int]
+    prefix_ids: List[int] = field(default_factory=list)
+
+
+@dataclass
+class _TeacherDraftPending:
+    identity: bytes
+    start_step: int
+    topk_rows: List[List[int]]
+    logprob_rows: List[List[float]]
+    metrics: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -118,6 +141,11 @@ class _ReqState:
     pending_student: Optional[_StudentPending] = None
     teacher_waiting: Optional[_TeacherWaitingForced] = None
     teacher_topk: Optional[_TeacherPublishedTopK] = None
+    student_topk_replies: Dict[int, _TeacherPublishedTopK] = field(default_factory=dict)
+    pending_student_drafts: Dict[int, _StudentDraftPending] = field(default_factory=dict)
+    inflight_student_drafts: Dict[int, _StudentDraftPending] = field(default_factory=dict)
+    pending_teacher_drafts: Dict[int, _TeacherDraftPending] = field(default_factory=dict)
+    pending_teacher_draft_pull: Optional[bytes] = None
     student_eos: bool = False
     teacher_closed: bool = False
     last_activity: float = field(default_factory=time.time)
@@ -159,12 +187,17 @@ class TGSOPDCoordinator:
 
         # request_id -> state
         self._reqs: Dict[str, _ReqState] = defaultdict(_ReqState)
+        self._terminal_reqs: set[str] = set()
+        self._pending_draft_order: List[str] = []
         # 已注册的 worker identity → role
         self._workers: Dict[bytes, str] = {}
 
         # 性能监控
         self._n_pairs = 0
         self._n_aborts = 0
+        self._wait_profile_interval = int(os.environ.get("TGSOPD_COORD_WAIT_PROFILE_INTERVAL", "0") or 0)
+        self._wait_profile_events = 0
+        self._wait_profile: Dict[Tuple[str, str, int], Dict[str, float]] = {}
 
     # ------------------------------------------------------------------
     # 生命周期
@@ -195,9 +228,7 @@ class TGSOPDCoordinator:
                 pass
             self._sock = None
         self._thread = None
-        logger.warning(
-            f"[TGSOPD][coord] stopped. paired_steps={self._n_pairs}, aborts={self._n_aborts}"
-        )
+        logger.warning(f"[TGSOPD][coord] stopped. paired_steps={self._n_pairs}, aborts={self._n_aborts}")
 
     # 让 `with TGSOPDCoordinator(...) as coord:` 可用
     def __enter__(self):
@@ -260,12 +291,22 @@ class TGSOPDCoordinator:
             return
         if t == MSG_BYE:
             self._workers.pop(identity, None)
+            self._clear_pending_teacher_draft_pull(identity)
             return
         if t == MSG_STUDENT_STEP:
             self._handle_student(identity, msg)
             return
         if t == MSG_TEACHER_STEP:
             self._handle_teacher(identity, msg)
+            return
+        if t == MSG_STUDENT_DRAFT:
+            self._handle_student_draft(identity, msg)
+            return
+        if t == MSG_TEACHER_DRAFT_PULL:
+            self._handle_teacher_draft_pull(identity, msg)
+            return
+        if t == MSG_TEACHER_DRAFT:
+            self._handle_teacher_draft(identity, msg)
             return
         if t == MSG_EOS:
             self._handle_eos(identity, msg)
@@ -294,15 +335,17 @@ class TGSOPDCoordinator:
         state = self._reqs[req_id]
         state.last_activity = time.time()
 
-        # 教师已经被 abort？
-        if state.teacher_closed:
+        # 教师已经被 abort，或学生侧 request 已经结束？
+        if state.student_eos or state.teacher_closed:
             # 学生再请求时返回 ABORT
+            self._record_wait("student_wait_teacher_topk", step, state.last_activity, "teacher_closed_abort")
             self._send(identity, encode_abort(req_id))
             return
 
         # 1) 教师 step=k-1 在等 forced → 立即回 forced
         tw = state.teacher_waiting
         if tw is not None and tw.step == step - 1:
+            self._record_wait("teacher_wait_student_next", tw.step, tw.created_at, "normal")
             self._send(tw.identity, encode_forced_reply(req_id, last_tok, tw.step))
             state.teacher_waiting = None
 
@@ -310,11 +353,19 @@ class TGSOPDCoordinator:
         tp = state.teacher_topk
         if tp is not None and tp.step == step:
             self._send(identity, encode_topk_reply(req_id, tp.top_k_ids, tp.top_k_log_probs, step))
+            state.student_topk_replies[step] = tp
             state.teacher_topk = None
             self._n_pairs += 1
-        else:
-            # 教师还没到达 step=k，挂起学生
-            state.pending_student = _StudentPending(identity=identity, step=step, last_tok=last_tok)
+            return
+
+        cached = state.student_topk_replies.get(step)
+        if cached is not None:
+            self._send(identity, encode_topk_reply(req_id, cached.top_k_ids, cached.top_k_log_probs, step))
+            return
+
+        # 教师还没到达 step=k，挂起学生。若同 step 学生请求重复到达，仅刷新 identity/last_tok，
+        # 避免多个相同 step 的等待状态互相覆盖出不可解释的超时。
+        state.pending_student = _StudentPending(identity=identity, step=step, last_tok=last_tok)
 
     def _handle_teacher(self, identity: bytes, msg: dict):
         """教师发来了 step=k 的请求：
@@ -330,12 +381,13 @@ class TGSOPDCoordinator:
         3. 都没有 → 把教师的 top-k 缓存，并标记教师在等 forced。
         """
         req_id = msg["r"]
-        top_k_ids = list(int(x) for x in msg["i"])
-        top_k_log_probs = list(float(x) for x in msg["p"])
+        top_k_ids = [int(x) for x in msg["i"]]
+        top_k_log_probs = [float(x) for x in msg["p"]]
         step = int(msg["s"])
 
         state = self._reqs[req_id]
         state.last_activity = time.time()
+        self._terminal_reqs.discard(req_id)
 
         # 学生已 EOS → 教师该停了
         if state.student_eos:
@@ -347,7 +399,11 @@ class TGSOPDCoordinator:
         # 1) 学生 step=k 在等 top-k？→ 回 top-k，并把教师挂起等 forced
         ps = state.pending_student
         if ps is not None and ps.step == step:
+            self._record_wait("student_wait_teacher_topk", step, ps.created_at, "normal")
             self._send(ps.identity, encode_topk_reply(req_id, top_k_ids, top_k_log_probs, step))
+            state.student_topk_replies[step] = _TeacherPublishedTopK(
+                step=step, top_k_ids=top_k_ids, top_k_log_probs=top_k_log_probs
+            )
             state.pending_student = None
             state.teacher_waiting = _TeacherWaitingForced(identity=identity, step=step)
             self._n_pairs += 1
@@ -362,10 +418,130 @@ class TGSOPDCoordinator:
             return
 
         # 3) 学生还没到 → 缓存 top-k + 标记教师等 forced
-        state.teacher_topk = _TeacherPublishedTopK(
-            step=step, top_k_ids=top_k_ids, top_k_log_probs=top_k_log_probs
-        )
+        state.teacher_topk = _TeacherPublishedTopK(step=step, top_k_ids=top_k_ids, top_k_log_probs=top_k_log_probs)
         state.teacher_waiting = _TeacherWaitingForced(identity=identity, step=step)
+
+    def _handle_student_draft(self, identity: bytes, msg: dict):
+        req_id = msg["r"]
+        start_step = int(msg["s"])
+        draft_token_ids = [int(x) for x in msg["d"]]
+        prefix_ids = [int(x) for x in msg.get("x", [])]
+
+        if req_id in self._terminal_reqs:
+            self._send(identity, encode_abort(req_id))
+            return
+        state = self._reqs[req_id]
+        state.last_activity = time.time()
+
+        if state.student_eos or state.teacher_closed:
+            self._send(identity, encode_abort(req_id))
+            return
+
+        teacher_pending = state.pending_teacher_drafts.pop(start_step, None)
+        if teacher_pending is not None:
+            self._send(
+                identity,
+                encode_draft_topk_reply(
+                    req_id,
+                    start_step,
+                    teacher_pending.topk_rows,
+                    teacher_pending.logprob_rows,
+                    metrics=teacher_pending.metrics,
+                ),
+            )
+            self._n_pairs += len(draft_token_ids)
+            return
+
+        state.pending_student_drafts[start_step] = _StudentDraftPending(
+            identity=identity,
+            start_step=start_step,
+            draft_token_ids=draft_token_ids,
+            prefix_ids=prefix_ids,
+        )
+        self._pending_draft_order.append(req_id)
+        for pull_req_id, pull_state in list(self._reqs.items()):
+            if pull_state.pending_teacher_draft_pull is not None:
+                pull_identity = pull_state.pending_teacher_draft_pull
+                pull_state.pending_teacher_draft_pull = None
+                pending = state.pending_student_drafts.pop(start_step)
+                state.inflight_student_drafts[start_step] = pending
+                try:
+                    self._pending_draft_order.remove(req_id)
+                except ValueError:
+                    pass
+                self._send(
+                    pull_identity,
+                    encode_student_draft(req_id, start_step, draft_token_ids, prefix_ids, route_id=pull_req_id),
+                )
+                return
+
+    def _handle_teacher_draft_pull(self, identity: bytes, msg: dict):
+        worker_id = str(msg.get("r") or identity.decode("utf-8", errors="ignore"))
+        for req_id in list(self._pending_draft_order):
+            state = self._reqs.get(req_id)
+            if state is None or not state.pending_student_drafts:
+                try:
+                    self._pending_draft_order.remove(req_id)
+                except ValueError:
+                    pass
+                continue
+            start_step = sorted(state.pending_student_drafts)[0]
+            pending = state.pending_student_drafts.pop(start_step)
+            state.inflight_student_drafts[start_step] = pending
+            if not state.pending_student_drafts:
+                try:
+                    self._pending_draft_order.remove(req_id)
+                except ValueError:
+                    pass
+            self._send(
+                identity,
+                encode_student_draft(
+                    req_id, start_step, pending.draft_token_ids, pending.prefix_ids, route_id=worker_id
+                ),
+            )
+            return
+        state = self._reqs[worker_id]
+        state.pending_teacher_draft_pull = identity
+
+    def _handle_teacher_draft(self, identity: bytes, msg: dict):
+        req_id = msg["r"]
+        start_step = int(msg["s"])
+        topk_rows = [[int(x) for x in row] for row in msg["i"]]
+        logprob_rows = [[float(x) for x in row] for row in msg["p"]]
+        metrics = dict(msg.get("m", {}) or {})
+
+        state = self._reqs.get(req_id)
+        if state is None:
+            if req_id in self._terminal_reqs:
+                self._send(identity, encode_abort(req_id))
+                return
+            state = self._reqs[req_id]
+        state.last_activity = time.time()
+
+        if state.student_eos:
+            self._send(identity, encode_abort(req_id))
+            state.teacher_closed = True
+            self._n_aborts += 1
+            self._discard_request_if_terminal(req_id, state)
+            return
+        student_pending = state.inflight_student_drafts.pop(start_step, None)
+        if student_pending is None:
+            student_pending = state.pending_student_drafts.pop(start_step, None)
+        if student_pending is not None:
+            self._send(
+                student_pending.identity,
+                encode_draft_topk_reply(req_id, start_step, topk_rows, logprob_rows, metrics=metrics),
+            )
+            self._n_pairs += len(student_pending.draft_token_ids)
+            return
+
+        state.pending_teacher_drafts[start_step] = _TeacherDraftPending(
+            identity=identity,
+            start_step=start_step,
+            topk_rows=topk_rows,
+            logprob_rows=logprob_rows,
+            metrics=metrics,
+        )
 
     def _handle_eos(self, identity: bytes, msg: dict):
         req_id = msg["r"]
@@ -375,31 +551,94 @@ class TGSOPDCoordinator:
         state.student_eos = True
         state.last_activity = time.time()
         if state.pending_student is not None:
+            self._record_wait(
+                "student_wait_teacher_topk", state.pending_student.step, state.pending_student.created_at, "eos_abort"
+            )
             self._send(state.pending_student.identity, encode_abort(req_id))
             state.pending_student = None
         state.teacher_topk = None
+        state.student_topk_replies.clear()
+        for pending in state.pending_student_drafts.values():
+            self._send(pending.identity, encode_abort(req_id))
+        state.pending_student_drafts.clear()
+        while req_id in self._pending_draft_order:
+            self._pending_draft_order.remove(req_id)
+        for pending in state.inflight_student_drafts.values():
+            self._send(pending.identity, encode_abort(req_id))
+        state.inflight_student_drafts.clear()
+        for pending in state.pending_teacher_drafts.values():
+            self._send(pending.identity, encode_abort(req_id))
+        state.pending_teacher_drafts.clear()
         # 如果教师当前在等 forced，告诉它 abort
         if state.teacher_waiting is not None:
             tw = state.teacher_waiting
+            self._record_wait("teacher_wait_student_next", tw.step, tw.created_at, "eos_abort")
             self._send(tw.identity, encode_abort(req_id))
             state.teacher_waiting = None
             state.teacher_topk = None
             state.teacher_closed = True
             self._n_aborts += 1
+        self._discard_request_if_terminal(req_id, state)
+
+    def _clear_pending_teacher_draft_pull(self, identity: bytes) -> None:
+        for req_id, state in list(self._reqs.items()):
+            if state.pending_teacher_draft_pull == identity:
+                state.pending_teacher_draft_pull = None
+                self._discard_request_if_terminal(req_id, state)
+
+    def _discard_request_if_terminal(self, req_id: str, state: _ReqState) -> None:
+        if state.pending_teacher_draft_pull is not None:
+            return
+        if state.pending_student is not None or state.teacher_waiting is not None or state.teacher_topk is not None:
+            return
+        if state.pending_student_drafts or state.inflight_student_drafts or state.pending_teacher_drafts:
+            return
+        if state.student_eos or state.teacher_closed:
+            self._terminal_reqs.add(req_id)
+            self._reqs.pop(req_id, None)
+            while req_id in self._pending_draft_order:
+                self._pending_draft_order.remove(req_id)
+            return
+        if req_id not in self._pending_draft_order:
+            self._reqs.pop(req_id, None)
+
+    def _is_active_sample_state(self, req_id: str, state: _ReqState) -> bool:
+        if state.pending_teacher_draft_pull is not None:
+            return False
+        if state.student_eos and not (
+            state.pending_student
+            or state.teacher_waiting
+            or state.teacher_topk
+            or state.pending_student_drafts
+            or state.inflight_student_drafts
+            or state.pending_teacher_drafts
+        ):
+            return False
+        return True
 
     def _gc_stale_requests(self, now: float):
-        stale = [
-            rid for rid, s in self._reqs.items() if (now - s.last_activity) > self.request_timeout_s
-        ]
+        stale = [rid for rid, s in self._reqs.items() if (now - s.last_activity) > self.request_timeout_s]
         for rid in stale:
             s = self._reqs.pop(rid, None)
             if s is None:
                 continue
             # 释放挂起的对端
             if s.pending_student is not None:
+                self._record_wait(
+                    "student_wait_teacher_topk", s.pending_student.step, s.pending_student.created_at, "gc_abort"
+                )
                 self._send(s.pending_student.identity, encode_abort(rid))
             if s.teacher_waiting is not None:
+                self._record_wait(
+                    "teacher_wait_student_next", s.teacher_waiting.step, s.teacher_waiting.created_at, "gc_abort"
+                )
                 self._send(s.teacher_waiting.identity, encode_abort(rid))
+            for pending in s.pending_student_drafts.values():
+                self._send(pending.identity, encode_abort(rid))
+            for pending in s.inflight_student_drafts.values():
+                self._send(pending.identity, encode_abort(rid))
+            for pending in s.pending_teacher_drafts.values():
+                self._send(pending.identity, encode_abort(rid))
             self._n_aborts += 1
 
     # ------------------------------------------------------------------
@@ -411,14 +650,53 @@ class TGSOPDCoordinator:
         except Exception as e:
             logger.warning(f"[TGSOPD][coord] send to {identity!r} failed: {e}")
 
+    def _record_wait(self, wait_type: str, step: int, start_ts: float, outcome: str) -> None:
+        if self._wait_profile_interval <= 0:
+            return
+        elapsed_ms = max(0.0, (time.time() - start_ts) * 1000.0)
+        key = (wait_type, outcome, int(step))
+        bucket = self._wait_profile.get(key)
+        if bucket is None:
+            bucket = {"count": 0.0, "total_ms": 0.0, "max_ms": 0.0}
+            self._wait_profile[key] = bucket
+        bucket["count"] += 1.0
+        bucket["total_ms"] += elapsed_ms
+        bucket["max_ms"] = max(bucket["max_ms"], elapsed_ms)
+        self._wait_profile_events += 1
+        self._maybe_log_wait_profile()
+
+    def _maybe_log_wait_profile(self) -> None:
+        if self._wait_profile_interval <= 0 or self._wait_profile_events % self._wait_profile_interval != 0:
+            return
+        rows = []
+        for (wait_type, outcome, step), bucket in self._wait_profile.items():
+            count = max(bucket["count"], 1.0)
+            rows.append(
+                (
+                    bucket["total_ms"],
+                    f"type={wait_type} outcome={outcome} step={step} count={int(bucket['count'])} "
+                    f"avg_ms={bucket['total_ms'] / count:.3f} max_ms={bucket['max_ms']:.3f}",
+                )
+            )
+        top = ", ".join(text for _, text in sorted(rows, reverse=True)[:8])
+        logger.warning("[TGSOPD][coord][wait-profile] events=%s top=[%s]", self._wait_profile_events, top)
+
     def stats(self) -> dict:
+        pending_teacher_draft_pulls = sum(1 for s in self._reqs.values() if s.pending_teacher_draft_pull is not None)
+        pending_student_drafts = sum(len(s.pending_student_drafts) for s in self._reqs.values())
+        inflight_student_drafts = sum(len(s.inflight_student_drafts) for s in self._reqs.values())
+        pending_teacher_drafts = sum(len(s.pending_teacher_drafts) for s in self._reqs.values())
+        active_requests = sum(1 for req_id, s in self._reqs.items() if self._is_active_sample_state(req_id, s))
         return {
             "paired_steps": self._n_pairs,
             "aborts": self._n_aborts,
-            "active_requests": len(self._reqs),
-            "workers": dict(
-                (k.decode("utf-8", errors="ignore"), v) for k, v in self._workers.items()
-            ),
+            "active_requests": active_requests,
+            "workers": {k.decode("utf-8", errors="ignore"): v for k, v in self._workers.items()},
+            "pending_teacher_draft_pulls": pending_teacher_draft_pulls,
+            "pending_student_drafts": pending_student_drafts,
+            "inflight_student_drafts": inflight_student_drafts,
+            "pending_teacher_drafts": pending_teacher_drafts,
+            "pending_draft_order": list(self._pending_draft_order),
         }
 
 

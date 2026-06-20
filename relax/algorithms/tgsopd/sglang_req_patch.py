@@ -1,8 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
-"""Monkey-patch SGLang ``Req`` so TGSOPD custom_params survive router forwarding.
+"""Monkey-patch SGLang ``Req`` so TGSOPD custom_params survive router
+forwarding.
 
-Problem
-=======
+Problem:
 
 Student rollout posts to the SGLang **router**, while the teacher fanout posts
 directly to the teacher engine. In practice the router may drop nested
@@ -10,8 +10,7 @@ directly to the teacher engine. In practice the router may drop nested
 ``custom_logit_processor``. The student LP then connects to the coordinator but
 never sends ``STU`` (``items`` is empty), leaving ``paired_steps=0``.
 
-Mitigation
-==========
+Mitigation:
 
 When a request carries ``custom_logit_processor``, ensure
 ``sampling_params.custom_params`` is a dict and seed ``tgsopd_req_id`` from
@@ -25,6 +24,7 @@ from __future__ import annotations
 
 import copy
 import logging
+
 
 logger = logging.getLogger(__name__)
 

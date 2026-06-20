@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 import types
 from dataclasses import dataclass, field
@@ -79,9 +78,7 @@ def test_build_teacher_payload():
     teacher_payload = build_teacher_payload(student_payload, args, sample)
 
     # 1. input_ids 一致
-    assert teacher_payload["input_ids"] == student_payload["input_ids"], (
-        "教师必须用相同 input_ids（prompt token）"
-    )
+    assert teacher_payload["input_ids"] == student_payload["input_ids"], "教师必须用相同 input_ids（prompt token）"
 
     # 2. sampling_params 强制 greedy
     sp = teacher_payload["sampling_params"]
@@ -91,9 +88,7 @@ def test_build_teacher_payload():
     assert sp["max_new_tokens"] == 100, "教师 max_new_tokens 必须与学生一致"
 
     # 3. custom_params 配对 id 与学生一致
-    assert sp["custom_params"]["tgsopd_req_id"] == "req_pair_123", (
-        "教师必须用同样的 tgsopd_req_id 才能在 coord 配对"
-    )
+    assert sp["custom_params"]["tgsopd_req_id"] == "req_pair_123", "教师必须用同样的 tgsopd_req_id 才能在 coord 配对"
     assert sp["custom_params"]["tgsopd_top_k"] == 16
     assert sp["custom_params"]["tgsopd_teacher_temperature"] == 0.8
 
@@ -170,13 +165,12 @@ def test_fanout_actual_http():
         )
 
     port = 30099
-    server_task, runner = asyncio.get_event_loop().run_until_complete(
-        _start_mock_server(teacher_handler, port=port)
-    )
+    server_task, runner = asyncio.get_event_loop().run_until_complete(_start_mock_server(teacher_handler, port=port))
 
     try:
         # 初始化 Relax 的全局 httpx client（post() 依赖它）
         import httpx
+
         from relax.utils import http_utils
 
         http_utils._http_client = httpx.AsyncClient(
@@ -245,14 +239,14 @@ def test_extract_teacher_data():
         "text": "fake",
         "meta_info": {
             "input_token_logprobs": [
-                [0.0, 100, ""],       # prompt[0]（会被 [1:] 跳过）
+                [0.0, 100, ""],  # prompt[0]（会被 [1:] 跳过）
                 [-1.0, 101, ""],
                 [-2.0, 102, ""],
                 [-3.0, 103, ""],
-                [-4.0, 200, ""],      # response[0]
-                [-5.0, 201, ""],      # response[1]
-                [-6.0, 202, ""],      # response[2]
-                [-7.0, 203, ""],      # response[3]
+                [-4.0, 200, ""],  # response[0]
+                [-5.0, 201, ""],  # response[1]
+                [-6.0, 202, ""],  # response[2]
+                [-7.0, 203, ""],  # response[3]
             ],
             "input_top_logprobs": [
                 None,
@@ -271,14 +265,10 @@ def test_extract_teacher_data():
     extract_teacher_data_to_sample(sample, mock_resp, response_length=4, top_k=2)
 
     # 验证 teacher_log_probs 取最后 4 个 = [-4, -5, -6, -7]
-    assert sample.teacher_log_probs == [-4.0, -5.0, -6.0, -7.0], (
-        f"teacher_log_probs={sample.teacher_log_probs}"
-    )
+    assert sample.teacher_log_probs == [-4.0, -5.0, -6.0, -7.0], f"teacher_log_probs={sample.teacher_log_probs}"
     # 验证 teacher_topk_token_ids 取最后 4 步、每步 top-2
     expected_topk = [[200, 888], [201, 887], [202, 886], [203, 885]]
-    assert sample.teacher_topk_token_ids == expected_topk, (
-        f"teacher_topk_token_ids={sample.teacher_topk_token_ids}"
-    )
+    assert sample.teacher_topk_token_ids == expected_topk, f"teacher_topk_token_ids={sample.teacher_topk_token_ids}"
     print("  OK: teacher_log_probs + teacher_topk_token_ids 抽取正确")
 
     # 兜底测试：教师响应缺失 input_token_logprobs → fallback
@@ -330,6 +320,7 @@ def main():
         except Exception as e:  # noqa: BLE001
             print(f"[{name}] FAILED: {e}")
             import traceback
+
             traceback.print_exc()
             all_ok = False
 

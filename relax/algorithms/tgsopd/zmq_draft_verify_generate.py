@@ -1,0 +1,529 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+"""ZMQ outer-http draft/verify custom generation for TGSOPD."""
+
+from __future__ import annotations
+
+import hashlib
+import time
+import uuid
+from argparse import Namespace
+from typing import Any
+
+from relax.utils.logging_utils import get_logger
+from relax.utils.types import Sample
+
+
+logger = get_logger(__name__)
+
+ZMQ_DRAFT_VERIFY_GENERATE_FUNCTION_PATH = (
+    "relax.algorithms.tgsopd.zmq_draft_verify_generate.generate_zmq_draft_verify_tgsopd"
+)
+
+
+def compute_accept_prefix_len(candidate_token_ids: list[int], topk_rows: list[list[int]]) -> int:
+    accept_len = 0
+    for token_id, topk in zip(candidate_token_ids, topk_rows):
+        if int(token_id) not in {int(x) for x in topk}:
+            break
+        accept_len += 1
+    return accept_len
+
+
+def select_recovery_token(recovery_topk: list[int], eos_token_id: int | None) -> int:
+    if recovery_topk:
+        return int(recovery_topk[0])
+    return int(eos_token_id or 0)
+
+
+def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max: int = 48) -> dict[str, Any]:
+    return {
+        "draft_len": int(draft_len),
+        "draft_len_min": int(draft_len_min),
+        "draft_len_max": int(draft_len_max),
+        "draft_len_sum": 0,
+        "draft_len_min_observed": 0,
+        "draft_len_max_observed": 0,
+        "draft_len_increase_chunks": 0,
+        "draft_len_decrease_chunks": 0,
+        "chunks": 0,
+        "outer_student_http_calls": 0,
+        "drafted_tokens": 0,
+        "accepted_tokens": 0,
+        "recovery_tokens": 0,
+        "full_accept_chunks": 0,
+        "acceptance_ratio": 0.0,
+        "avg_accept_len": 0.0,
+        "avg_draft_len": 0.0,
+        "student_draft_ms_sum": 0.0,
+        "student_draft_ms_max": 0.0,
+        "student_http_ms_sum": 0.0,
+        "student_http_ms_max": 0.0,
+        "student_parse_ms_sum": 0.0,
+        "student_parse_ms_max": 0.0,
+        "student_logprob_parse_ms_sum": 0.0,
+        "student_logprob_parse_ms_max": 0.0,
+        "teacher_replay_ms_sum": 0.0,
+        "teacher_replay_ms_max": 0.0,
+        "recovery_ms_sum": 0.0,
+        "recovery_ms_max": 0.0,
+        "teacher_replay_chunks": 0,
+        "teacher_http_ms_sum": 0.0,
+        "teacher_http_ms_max": 0.0,
+        "verifier_queue_ms_sum": 0.0,
+        "verifier_queue_ms_max": 0.0,
+        "verifier_total_ms_sum": 0.0,
+        "verifier_total_ms_max": 0.0,
+        "coord_overhead_ms_sum": 0.0,
+        "coord_overhead_ms_max": 0.0,
+        "teacher_cached_tokens": 0,
+        "teacher_prompt_tokens": 0,
+        "teacher_completion_tokens": 0,
+        "teacher_metrics_chunks": 0,
+        "teacher_ids_only_requested_chunks": 0,
+        "teacher_ids_only_field_present_chunks": 0,
+        "teacher_fallback_input_top_logprobs_present_chunks": 0,
+        "teacher_input_top_rows_sum": 0,
+        "teacher_input_top_last_row_len_max": 0,
+        "teacher_output_top_logprobs_present_chunks": 0,
+        "student_rid_chunks": 0,
+        "student_sticky_header_chunks": 0,
+    }
+
+
+def record_zmq_draft_latency(
+    stats: dict[str, Any],
+    *,
+    student_draft_ms: float = 0.0,
+    student_http_ms: float = 0.0,
+    student_parse_ms: float = 0.0,
+    student_logprob_parse_ms: float = 0.0,
+    teacher_replay_ms: float = 0.0,
+    recovery_ms: float = 0.0,
+    cache_metrics: dict[str, int] | None = None,
+) -> None:
+    stats["student_draft_ms_sum"] += float(student_draft_ms)
+    stats["student_http_ms_sum"] += float(student_http_ms)
+    stats["student_parse_ms_sum"] += float(student_parse_ms)
+    stats["student_logprob_parse_ms_sum"] += float(student_logprob_parse_ms)
+    stats["teacher_replay_ms_sum"] += float(teacher_replay_ms)
+    stats["recovery_ms_sum"] += float(recovery_ms)
+    stats["student_draft_ms_max"] = max(float(stats.get("student_draft_ms_max", 0.0)), float(student_draft_ms))
+    stats["student_http_ms_max"] = max(float(stats.get("student_http_ms_max", 0.0)), float(student_http_ms))
+    stats["student_parse_ms_max"] = max(float(stats.get("student_parse_ms_max", 0.0)), float(student_parse_ms))
+    stats["student_logprob_parse_ms_max"] = max(
+        float(stats.get("student_logprob_parse_ms_max", 0.0)), float(student_logprob_parse_ms)
+    )
+    stats["teacher_replay_ms_max"] = max(float(stats.get("teacher_replay_ms_max", 0.0)), float(teacher_replay_ms))
+    stats["recovery_ms_max"] = max(float(stats.get("recovery_ms_max", 0.0)), float(recovery_ms))
+    if teacher_replay_ms > 0:
+        stats["teacher_replay_chunks"] += 1
+    if cache_metrics:
+        teacher_http_ms = float(cache_metrics.get("teacher_http_ms", 0.0) or 0.0)
+        verifier_queue_ms = float(cache_metrics.get("verifier_queue_ms", 0.0) or 0.0)
+        verifier_total_ms = float(cache_metrics.get("verifier_total_ms", 0.0) or 0.0)
+        coord_overhead_ms = max(0.0, float(teacher_replay_ms) - verifier_total_ms)
+        stats["teacher_http_ms_sum"] += teacher_http_ms
+        stats["verifier_queue_ms_sum"] += verifier_queue_ms
+        stats["verifier_total_ms_sum"] += verifier_total_ms
+        stats["coord_overhead_ms_sum"] += coord_overhead_ms
+        stats["teacher_http_ms_max"] = max(float(stats.get("teacher_http_ms_max", 0.0)), teacher_http_ms)
+        stats["verifier_queue_ms_max"] = max(float(stats.get("verifier_queue_ms_max", 0.0)), verifier_queue_ms)
+        stats["verifier_total_ms_max"] = max(float(stats.get("verifier_total_ms_max", 0.0)), verifier_total_ms)
+        stats["coord_overhead_ms_max"] = max(float(stats.get("coord_overhead_ms_max", 0.0)), coord_overhead_ms)
+        stats["teacher_cached_tokens"] += int(cache_metrics.get("cached_tokens", 0))
+        stats["teacher_prompt_tokens"] += int(cache_metrics.get("prompt_tokens", 0))
+        stats["teacher_completion_tokens"] += int(cache_metrics.get("completion_tokens", 0))
+        stats["teacher_metrics_chunks"] += 1
+        stats["teacher_ids_only_requested_chunks"] += int(bool(cache_metrics.get("teacher_ids_only_requested", False)))
+        stats["teacher_ids_only_field_present_chunks"] += int(
+            bool(cache_metrics.get("teacher_ids_only_field_present", False))
+        )
+        stats["teacher_fallback_input_top_logprobs_present_chunks"] += int(
+            bool(cache_metrics.get("teacher_fallback_input_top_logprobs_present", False))
+        )
+        stats["teacher_input_top_rows_sum"] += int(cache_metrics.get("teacher_input_top_rows", 0) or 0)
+        stats["teacher_input_top_last_row_len_max"] = max(
+            int(stats.get("teacher_input_top_last_row_len_max", 0) or 0),
+            int(cache_metrics.get("teacher_input_top_last_row_len", 0) or 0),
+        )
+        stats["teacher_output_top_logprobs_present_chunks"] += int(
+            bool(cache_metrics.get("teacher_output_top_logprobs_present", False))
+        )
+
+
+def extract_sglang_cache_metrics(meta_info: dict[str, Any]) -> dict[str, int]:
+    return {
+        "cached_tokens": int(meta_info.get("cached_tokens", meta_info.get("cached_token_num", 0)) or 0),
+        "prompt_tokens": int(meta_info.get("prompt_tokens", meta_info.get("prompt_token_num", 0)) or 0),
+        "completion_tokens": int(meta_info.get("completion_tokens", meta_info.get("completion_token_num", 0)) or 0),
+    }
+
+
+def select_sticky_worker_url(worker_urls: list[str], req_id: str) -> str:
+    if not worker_urls:
+        raise ValueError("worker_urls must not be empty")
+    digest = hashlib.sha256(str(req_id).encode("utf-8")).digest()
+    idx = int.from_bytes(digest[:8], "big") % len(worker_urls)
+    return worker_urls[idx].rstrip("/")
+
+
+def resolve_student_draft_generate_url(args: Namespace) -> str:
+    return f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
+
+
+def build_student_draft_headers(args: Namespace, sample: Sample, req_id: str) -> dict[str, str] | None:
+    if getattr(args, "sglang_router_policy", None) != "consistent_hashing":
+        return None
+    routing_key = getattr(sample, "session_id", None) or req_id
+    if not routing_key:
+        return None
+    return {"X-SMG-Routing-Key": str(routing_key)}
+
+
+def build_student_draft_rid(req_id: str, start_step: int) -> str:
+    return f"{req_id}:draft:{int(start_step)}"
+
+
+def build_student_draft_payload(
+    prefix_ids: list[int],
+    current_draft_len: int,
+    sampling_params: dict[str, Any],
+    return_logprob: bool = True,
+    rid: str | None = None,
+) -> dict[str, Any]:
+    payload = {
+        "input_ids": list(prefix_ids),
+        "sampling_params": {
+            "max_new_tokens": int(current_draft_len),
+            "temperature": float(sampling_params.get("temperature", 1.0)),
+            "top_p": float(sampling_params.get("top_p", 1.0)),
+            "top_k": int(sampling_params.get("top_k", -1)),
+        },
+        "return_logprob": bool(return_logprob),
+    }
+    if rid is not None:
+        payload["rid"] = str(rid)
+    return payload
+
+
+def record_student_request_metadata(stats: dict[str, Any], headers: dict[str, str] | None, rid: str | None) -> None:
+    if rid:
+        stats["student_rid_chunks"] += 1
+    if headers and "X-SMG-Routing-Key" in headers:
+        stats["student_sticky_header_chunks"] += 1
+
+
+def extract_candidate_logprobs(meta_info: dict[str, Any], candidate_count: int) -> list[float]:
+    output_logprobs = (meta_info or {}).get("output_token_logprobs", [])
+    candidate_logprobs: list[float] = []
+    for i in range(int(candidate_count)):
+        if isinstance(output_logprobs, list) and i < len(output_logprobs):
+            entry = output_logprobs[i]
+            if isinstance(entry, (list, tuple)) and entry:
+                candidate_logprobs.append(float(entry[0]))
+            elif isinstance(entry, dict):
+                candidate_logprobs.append(float(entry.get("logprob", 0.0)))
+            else:
+                candidate_logprobs.append(0.0)
+        else:
+            candidate_logprobs.append(0.0)
+    return candidate_logprobs
+
+
+def record_zmq_draft_chunk(stats: dict[str, Any], drafted: int, accepted: int, recovered: bool) -> None:
+    drafted = int(drafted)
+    accepted = int(accepted)
+    stats["chunks"] += 1
+    stats["outer_student_http_calls"] += 1
+    stats["drafted_tokens"] += drafted
+    stats["accepted_tokens"] += accepted
+    stats["draft_len_sum"] += drafted
+    if drafted > 0:
+        observed_min = int(stats.get("draft_len_min_observed", 0) or 0)
+        stats["draft_len_min_observed"] = drafted if observed_min == 0 else min(observed_min, drafted)
+        stats["draft_len_max_observed"] = max(int(stats.get("draft_len_max_observed", 0) or 0), drafted)
+    if recovered:
+        stats["recovery_tokens"] += 1
+    if drafted > 0 and accepted == drafted:
+        stats["full_accept_chunks"] += 1
+    stats["acceptance_ratio"] = (
+        float(stats["accepted_tokens"]) / float(stats["drafted_tokens"]) if stats["drafted_tokens"] else 0.0
+    )
+    stats["avg_accept_len"] = float(stats["accepted_tokens"]) / float(stats["chunks"]) if stats["chunks"] else 0.0
+    stats["avg_draft_len"] = float(stats["draft_len_sum"]) / float(stats["chunks"]) if stats["chunks"] else 0.0
+
+
+def update_adaptive_draft_len(
+    current_draft_len: int,
+    *,
+    drafted: int,
+    accepted: int,
+    recovered: bool,
+    min_len: int = 24,
+    max_len: int = 48,
+    step: int = 4,
+) -> int:
+    if drafted <= 0:
+        return max(min_len, min(max_len, int(current_draft_len)))
+    accept_ratio = float(accepted) / float(drafted)
+    next_len = int(current_draft_len)
+    if accept_ratio <= 0.5:
+        next_len -= int(step)
+    elif recovered and accept_ratio < 0.75:
+        next_len -= int(step)
+    elif accept_ratio >= 0.85:
+        next_len += int(step)
+    return max(int(min_len), min(int(max_len), next_len))
+
+
+def resolve_zmq_adaptive_draft_policy(args: Namespace, draft_len: int) -> tuple[int, int, int, int]:
+    min_len = int(getattr(args, "tgsopd_zmq_draft_adaptive_min_len", 24))
+    max_len = int(getattr(args, "tgsopd_zmq_draft_adaptive_max_len", 48))
+    if min_len > max_len:
+        min_len, max_len = max_len, min_len
+    step = max(1, int(getattr(args, "tgsopd_zmq_draft_adaptive_step", 4)))
+    initial_len = max(min_len, min(max_len, int(draft_len)))
+    return initial_len, min_len, max_len, step
+
+
+async def generate_zmq_draft_verify_tgsopd(
+    args: Namespace,
+    sample: Sample,
+    sampling_params: dict[str, Any],
+    evaluation: bool = False,
+) -> Sample:
+    if evaluation:
+        raise ValueError("ZMQ draft/verify TGSOPD custom generation does not support evaluation")
+
+    from sglang.srt.utils.hf_transformers_utils import get_tokenizer
+
+    from relax.algorithms.tgsopd.channel import StudentChannel
+    from relax.utils.http_utils import post
+
+    student_model_path = getattr(args, "load", None) or getattr(args, "model_path", None)
+    if not student_model_path:
+        raise ValueError("ZMQ draft/verify requires args.load or args.model_path to resolve the tokenizer")
+    tokenizer = get_tokenizer(str(student_model_path))
+
+    prompt_ids = list(sample.rollout_tokens or sample.tokens or [])
+    if not prompt_ids:
+        prompt_ids = tokenizer.encode(str(sample.prompt), add_special_tokens=False)
+
+    prefix_ids = list(prompt_ids)
+    generated_ids: list[int] = []
+    student_logprobs: list[float] = []
+    teacher_topk_token_ids: list[list[int]] = []
+
+    student_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
+    coord_endpoint = str(getattr(args, "tgsopd_coord_endpoint", ""))
+    if not coord_endpoint:
+        raise ValueError("ZMQ draft/verify requires --tgsopd-coord-endpoint")
+
+    draft_len = int(getattr(args, "tgsopd_zmq_draft_len", 32))
+    adaptive_draft_len, adaptive_min_len, adaptive_max_len, adaptive_step = resolve_zmq_adaptive_draft_policy(
+        args, draft_len
+    )
+    max_new_tokens = int(sampling_params.get("max_new_tokens", 1))
+    eos_token_id = getattr(args, "eos_token_id", None)
+    eos_token_id = int(eos_token_id) if eos_token_id is not None else None
+    req_id = str((getattr(sample, "metadata", {}) or {}).get("tgsopd_req_id") or uuid.uuid4())
+    student_url = resolve_student_draft_generate_url(args)
+    student_headers = build_student_draft_headers(args, sample, req_id)
+    stats = init_zmq_draft_stats(draft_len, draft_len_min=adaptive_min_len, draft_len_max=adaptive_max_len)
+
+    ch = StudentChannel(
+        coord_endpoint,
+        worker_id=f"zmq_draft_stu_{uuid.uuid4().hex[:8]}",
+        timeout_ms=int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
+    )
+    ch.connect()
+    start = time.perf_counter()
+    try:
+        while len(generated_ids) < max_new_tokens:
+            remaining = max_new_tokens - len(generated_ids)
+            current_draft_len = min(adaptive_draft_len, remaining)
+            start_step = len(generated_ids)
+            chunk_prefix = list(prefix_ids)
+            draft_rid = build_student_draft_rid(req_id, start_step)
+            draft_payload = build_student_draft_payload(
+                prefix_ids=chunk_prefix,
+                current_draft_len=current_draft_len,
+                sampling_params=sampling_params,
+                return_logprob=True,
+                rid=draft_rid,
+            )
+            record_student_request_metadata(stats, student_headers, draft_rid)
+            student_start = time.perf_counter()
+            student_response = await post(student_url, draft_payload, headers=student_headers)
+            student_http_ms = (time.perf_counter() - student_start) * 1000.0
+            parse_start = time.perf_counter()
+            candidate_token_ids = [int(x) for x in student_response.get("output_ids", [])[:current_draft_len]]
+            student_parse_ms = (time.perf_counter() - parse_start) * 1000.0
+            if not candidate_token_ids:
+                break
+            logprob_parse_start = time.perf_counter()
+            candidate_logprobs = extract_candidate_logprobs(
+                student_response.get("meta_info", {}) or {},
+                candidate_count=len(candidate_token_ids),
+            )
+            student_logprob_parse_ms = (time.perf_counter() - logprob_parse_start) * 1000.0
+            student_draft_ms = student_http_ms + student_parse_ms + student_logprob_parse_ms
+
+            teacher_start = time.perf_counter()
+            try:
+                draft_topk = ch.exchange_draft(
+                    req_id,
+                    start_step=start_step,
+                    draft_token_ids=candidate_token_ids,
+                    prefix_ids=chunk_prefix,
+                )
+            except TimeoutError as exc:
+                record_zmq_draft_latency(
+                    stats,
+                    student_draft_ms=student_draft_ms,
+                    student_http_ms=student_http_ms,
+                    student_parse_ms=student_parse_ms,
+                    student_logprob_parse_ms=student_logprob_parse_ms,
+                )
+                stats["outer_student_http_calls"] += 1
+                stats["drafted_tokens"] += len(candidate_token_ids)
+                stats["aborted"] = True
+                stats["abort_phase"] = "teacher_draft_exchange"
+                stats["error_type"] = type(exc).__name__
+                stats["error_message"] = str(exc)[:500]
+                sample.status = Sample.Status.TRUNCATED
+                break
+            teacher_replay_ms = (time.perf_counter() - teacher_start) * 1000.0
+            topk_rows = draft_topk.top_k_ids_rows
+            while len(topk_rows) < len(candidate_token_ids):
+                topk_rows.append([])
+            topk_rows = topk_rows[: len(candidate_token_ids)]
+
+            accept_len = compute_accept_prefix_len(candidate_token_ids, topk_rows)
+            accepted = candidate_token_ids[:accept_len]
+            recovered = accept_len < len(candidate_token_ids) and len(generated_ids) + accept_len < max_new_tokens
+            record_zmq_draft_chunk(stats, drafted=len(candidate_token_ids), accepted=accept_len, recovered=recovered)
+            record_zmq_draft_latency(
+                stats,
+                student_draft_ms=student_draft_ms,
+                student_http_ms=student_http_ms,
+                student_parse_ms=student_parse_ms,
+                student_logprob_parse_ms=student_logprob_parse_ms,
+                teacher_replay_ms=teacher_replay_ms,
+                cache_metrics=draft_topk.metrics,
+            )
+            generated_ids.extend(accepted)
+            student_logprobs.extend(candidate_logprobs[:accept_len])
+            teacher_topk_token_ids.extend(topk_rows[:accept_len])
+            prefix_ids.extend(accepted)
+
+            if eos_token_id is not None and eos_token_id in accepted:
+                eos_pos = accepted.index(eos_token_id) + 1
+                generated_ids = generated_ids[: len(generated_ids) - len(accepted) + eos_pos]
+                student_logprobs = student_logprobs[: len(student_logprobs) - len(accepted) + eos_pos]
+                teacher_topk_token_ids = teacher_topk_token_ids[
+                    : len(teacher_topk_token_ids) - len(accepted) + eos_pos
+                ]
+                break
+
+            if accept_len < len(candidate_token_ids) and len(generated_ids) < max_new_tokens:
+                recovery_topk = topk_rows[accept_len]
+                recovery_start = time.perf_counter()
+                rec_token = select_recovery_token(recovery_topk, eos_token_id)
+                record_zmq_draft_latency(
+                    stats,
+                    recovery_ms=(time.perf_counter() - recovery_start) * 1000.0,
+                )
+                generated_ids.append(rec_token)
+                prefix_ids.append(rec_token)
+                teacher_topk_token_ids.append(recovery_topk)
+                student_logprobs.append(0.0)
+                if eos_token_id is not None and rec_token == eos_token_id:
+                    break
+
+            next_adaptive_draft_len = update_adaptive_draft_len(
+                adaptive_draft_len,
+                drafted=len(candidate_token_ids),
+                accepted=accept_len,
+                recovered=recovered,
+                min_len=adaptive_min_len,
+                max_len=adaptive_max_len,
+                step=adaptive_step,
+            )
+            if next_adaptive_draft_len > adaptive_draft_len:
+                stats["draft_len_increase_chunks"] += 1
+            elif next_adaptive_draft_len < adaptive_draft_len:
+                stats["draft_len_decrease_chunks"] += 1
+            adaptive_draft_len = next_adaptive_draft_len
+    finally:
+        try:
+            ch.notify_eos(req_id)
+        finally:
+            ch.close()
+
+    sample.tokens = list(sample.tokens or prompt_ids) + generated_ids
+    sample.rollout_tokens = list(sample.rollout_tokens or prompt_ids) + generated_ids
+    sample.response_length += len(generated_ids)
+    sample.response += tokenizer.decode(generated_ids, skip_special_tokens=True)
+    sample.rollout_log_probs = student_logprobs
+    sample.teacher_topk_token_ids = teacher_topk_token_ids
+    elapsed = time.perf_counter() - start
+    stats["generated_tokens"] = len(generated_ids)
+    stats["tok_per_s"] = len(generated_ids) / elapsed if elapsed > 0 else 0.0
+    stats["draft_len_final"] = adaptive_draft_len
+    sample.metadata["tgsopd_zmq_draft_verify"] = dict(stats)
+    logger.info(
+        "[TGSOPD][zmq-draft] generated=%s draft_len=%s adaptive=%s-%s final=%s avg_draft=%.2f "
+        "chunks=%s outer_student_http_calls=%s student_rid_chunks=%s sticky_header_chunks=%s "
+        "accept_ratio=%.3f avg_accept=%.2f recovery=%s full_accept=%s "
+        "student_ms=%.2f student_http_ms=%.2f student_parse_ms=%.2f student_logprob_parse_ms=%.2f "
+        "teacher_ms=%.2f teacher_http_ms=%.2f verifier_queue_ms=%.2f "
+        "verifier_total_ms=%.2f coord_overhead_ms=%.2f recovery_ms=%.2f "
+        "student_ms_max=%.2f student_http_ms_max=%.2f student_parse_ms_max=%.2f "
+        "student_logprob_parse_ms_max=%.2f teacher_ms_max=%.2f teacher_http_ms_max=%.2f "
+        "verifier_queue_ms_max=%.2f verifier_total_ms_max=%.2f coord_overhead_ms_max=%.2f "
+        "teacher_ids_only_requested=%s teacher_ids_only_field_present=%s "
+        "teacher_fallback_input_top_logprobs_present=%s teacher_input_top_rows=%s "
+        "teacher_input_top_last_row_len_max=%s teacher_output_top_logprobs_present=%s tok_per_s=%.2f",
+        len(generated_ids),
+        draft_len,
+        stats["draft_len_min"],
+        stats["draft_len_max"],
+        stats["draft_len_final"],
+        stats["avg_draft_len"],
+        stats["chunks"],
+        stats["outer_student_http_calls"],
+        stats["student_rid_chunks"],
+        stats["student_sticky_header_chunks"],
+        stats["acceptance_ratio"],
+        stats["avg_accept_len"],
+        stats["recovery_tokens"],
+        stats["full_accept_chunks"],
+        stats["student_draft_ms_sum"],
+        stats["student_http_ms_sum"],
+        stats["student_parse_ms_sum"],
+        stats["student_logprob_parse_ms_sum"],
+        stats["teacher_replay_ms_sum"],
+        stats["teacher_http_ms_sum"],
+        stats["verifier_queue_ms_sum"],
+        stats["verifier_total_ms_sum"],
+        stats["coord_overhead_ms_sum"],
+        stats["recovery_ms_sum"],
+        stats["student_draft_ms_max"],
+        stats["student_http_ms_max"],
+        stats["student_parse_ms_max"],
+        stats["student_logprob_parse_ms_max"],
+        stats["teacher_replay_ms_max"],
+        stats["teacher_http_ms_max"],
+        stats["verifier_queue_ms_max"],
+        stats["verifier_total_ms_max"],
+        stats["coord_overhead_ms_max"],
+        stats["teacher_ids_only_requested_chunks"],
+        stats["teacher_ids_only_field_present_chunks"],
+        stats["teacher_fallback_input_top_logprobs_present_chunks"],
+        stats["teacher_input_top_rows_sum"],
+        stats["teacher_input_top_last_row_len_max"],
+        stats["teacher_output_top_logprobs_present_chunks"],
+        len(generated_ids) / elapsed if elapsed > 0 else 0.0,
+    )
+    return sample

@@ -216,7 +216,6 @@ if [ "${SKIP_RAY_PORT_CLEANUP:-0}" != "1" ]; then
 fi
 
 pkill -9 -f '[r]ay/' 2>/dev/null || true
-pkill -9 python 2>/dev/null || true
 sleep 3
 
 if [ "${SKIP_RAY_PORT_CLEANUP:-0}" != "1" ]; then

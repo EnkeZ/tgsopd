@@ -1,8 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """TGSOPD 通信通道抽象。
 
-设计目标
-========
+设计目标:
 
 1. 学生 / 教师两侧的 :class:`~sglang.srt.sampling.custom_logit_processor.CustomLogitProcessor`
    都通过本模块里的 :class:`StudentChannel` / :class:`TeacherChannel` 与
@@ -33,7 +32,8 @@ import os
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence, Tuple
+from typing import Any, Hashable, List, Optional, Sequence, Tuple
+
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("TGSOPD_LOG_LEVEL", "WARN"))
@@ -41,9 +41,7 @@ logger.setLevel(os.getenv("TGSOPD_LOG_LEVEL", "WARN"))
 try:
     import zmq
 except ImportError as e:  # pragma: no cover
-    raise ImportError(
-        "TGSOPD requires `pyzmq`. Please `pip install pyzmq`."
-    ) from e
+    raise ImportError("TGSOPD requires `pyzmq`. Please `pip install pyzmq`.") from e
 
 try:
     import msgpack
@@ -71,6 +69,10 @@ MSG_STUDENT_STEP = "STU"  # student 上报 last_tok 并请求 teacher top-k
 MSG_TEACHER_STEP = "TCH"  # teacher 上报 top-k 并请求 student forced tok
 MSG_TOP_K = "TOPK"  # coord -> student
 MSG_FORCED = "FORCED"  # coord -> teacher
+MSG_STUDENT_DRAFT = "STU_DRAFT"  # student -> coord: draft token sequence for verify
+MSG_TEACHER_DRAFT_PULL = "TCH_DRAFT_PULL"  # teacher -> coord: request next pending draft
+MSG_TEACHER_DRAFT = "TCH_DRAFT"  # teacher -> coord: top-k rows for a draft sequence
+MSG_DRAFT_TOPK = "DRAFT_TOPK"  # coord -> student: top-k rows for draft sequence
 MSG_EOS = "EOS"  # student 通知 coord 提前结束
 MSG_ABORT = "ABORT"  # coord -> teacher，关闭通道
 MSG_BYE = "BYE"  # worker 主动断开
@@ -90,8 +92,41 @@ class TopKPayload:
     top_k_log_probs: List[float] = field(default_factory=list)
 
 
+@dataclass
+class DraftTopKPayload:
+    """Teacher top-K rows for a multi-token draft."""
+
+    top_k_ids_rows: List[List[int]] = field(default_factory=list)
+    top_k_log_probs_rows: List[List[float]] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
+
+
 def encode_student_step(req_id: str, last_tok: int, step: int) -> bytes:
     return _packb({"t": MSG_STUDENT_STEP, "r": req_id, "l": int(last_tok), "s": int(step)})
+
+
+def encode_student_draft(
+    req_id: str,
+    start_step: int,
+    draft_token_ids: Sequence[int],
+    prefix_ids: Optional[Sequence[int]] = None,
+    route_id: Optional[str] = None,
+) -> bytes:
+    payload = {
+        "t": MSG_STUDENT_DRAFT,
+        "r": route_id or req_id,
+        "s": int(start_step),
+        "d": [int(x) for x in draft_token_ids],
+    }
+    if route_id is not None and route_id != req_id:
+        payload["q"] = req_id
+    if prefix_ids:
+        payload["x"] = [int(x) for x in prefix_ids]
+    return _packb(payload)
+
+
+def encode_teacher_draft_pull(worker_id: str) -> bytes:
+    return _packb({"t": MSG_TEACHER_DRAFT_PULL, "r": worker_id})
 
 
 def encode_teacher_step(
@@ -104,11 +139,49 @@ def encode_teacher_step(
         {
             "t": MSG_TEACHER_STEP,
             "r": req_id,
-            "i": list(int(x) for x in top_k_ids),
+            "i": [int(x) for x in top_k_ids],
             "p": [float(x) for x in top_k_log_probs],
             "s": int(step),
         }
     )
+
+
+def encode_teacher_draft(
+    req_id: str,
+    start_step: int,
+    topk_rows: Sequence[Sequence[int]],
+    logprob_rows: Sequence[Sequence[float]],
+    metrics: Optional[dict[str, Any]] = None,
+) -> bytes:
+    payload = {
+        "t": MSG_TEACHER_DRAFT,
+        "r": req_id,
+        "s": int(start_step),
+        "i": [[int(x) for x in row] for row in topk_rows],
+        "p": [[float(x) for x in row] for row in logprob_rows],
+    }
+    if metrics:
+        payload["m"] = _normalize_metrics(metrics)
+    return _packb(payload)
+
+
+def encode_draft_topk_reply(
+    req_id: str,
+    start_step: int,
+    topk_rows: Sequence[Sequence[int]],
+    logprob_rows: Sequence[Sequence[float]],
+    metrics: Optional[dict[str, Any]] = None,
+) -> bytes:
+    payload = {
+        "t": MSG_DRAFT_TOPK,
+        "r": req_id,
+        "s": int(start_step),
+        "i": [[int(x) for x in row] for row in topk_rows],
+        "p": [[float(x) for x in row] for row in logprob_rows],
+    }
+    if metrics:
+        payload["m"] = _normalize_metrics(metrics)
+    return _packb(payload)
 
 
 def encode_eos(req_id: str) -> bytes:
@@ -129,7 +202,7 @@ def encode_topk_reply(
         {
             "t": MSG_TOP_K,
             "r": req_id,
-            "i": list(int(x) for x in top_k_ids),
+            "i": [int(x) for x in top_k_ids],
             "p": [float(x) for x in top_k_log_probs],
             "s": int(step),
         }
@@ -146,6 +219,24 @@ def encode_abort(req_id: str) -> bytes:
 
 def decode_msg(buf: bytes) -> dict:
     return _unpackb(buf)
+
+
+def _normalize_metrics(metrics: Optional[dict[str, Any]]) -> dict[str, Any]:
+    if not metrics:
+        return {}
+    normalized: dict[str, Any] = {}
+    for key, value in metrics.items():
+        if isinstance(value, bool):
+            normalized[str(key)] = bool(value)
+        elif isinstance(value, int):
+            normalized[str(key)] = int(value)
+        elif isinstance(value, float):
+            normalized[str(key)] = float(value)
+        elif value is None:
+            normalized[str(key)] = None
+        else:
+            normalized[str(key)] = str(value)
+    return normalized
 
 
 # ---------------------------------------------------------------------------
@@ -192,7 +283,8 @@ class _DealerChannel:
         self._ctx: Optional["zmq.Context"] = None
         self._sock: Optional["zmq.Socket"] = None
         self._send_lock = threading.Lock()
-        self._pending: dict[str, _PendingSlot] = {}
+        self._pending: dict[Hashable, _PendingSlot] = {}
+        self._unmatched: dict[Hashable, list[dict]] = {}
         self._pending_lock = threading.Lock()
         self._recv_thread: Optional[threading.Thread] = None
         self._stop_flag = threading.Event()
@@ -239,13 +331,14 @@ class _DealerChannel:
                 slot.error = "channel closed"
                 slot.event.set()
             self._pending.clear()
-        # 关 socket（会让 recv 线程退出）
+            self._unmatched.clear()
+        if self._recv_thread is not None:
+            self._recv_thread.join(timeout=2.0)
+        # 关 socket（recv 线程已先看到 stop flag 退出，避免 close 与 zmq_poll 并发）
         try:
             self._sock.close(linger=0)
         except Exception:
             pass
-        if self._recv_thread is not None:
-            self._recv_thread.join(timeout=2.0)
         self._connected = False
         self._sock = None
         self._recv_thread = None
@@ -260,6 +353,68 @@ class _DealerChannel:
     # ------------------------------------------------------------------
     # 后台 recv 线程
     # ------------------------------------------------------------------
+    def _route_key(self, msg: dict) -> Hashable:
+        t = msg.get("t")
+        rid = msg.get("r")
+        if t in (MSG_TOP_K, MSG_FORCED, MSG_DRAFT_TOPK):
+            return (rid, t, int(msg.get("s", -1)))
+        if t == MSG_STUDENT_DRAFT:
+            return (rid, t)
+        return rid
+
+    def _pending_key_matches_req(self, key: Hashable, req_id: str) -> bool:
+        if key == req_id:
+            return True
+        if isinstance(key, tuple) and key and key[0] == req_id:
+            return True
+        return False
+
+    def _buffer_unmatched_reply(self, msg: dict) -> bool:
+        key = self._route_key(msg)
+        if key is None:
+            return False
+        with self._pending_lock:
+            if msg.get("t") == MSG_ABORT:
+                slots = self._pop_pending_slots_for_abort_locked(str(msg.get("r")))
+                if slots:
+                    for slot in slots:
+                        slot.reply = msg
+                        slot.event.set()
+                    return True
+            self._unmatched.setdefault(key, []).append(msg)
+        return True
+
+    def _pop_buffered_reply(self, key: Hashable) -> Optional[dict]:
+        with self._pending_lock:
+            replies = self._unmatched.get(key)
+            if not replies:
+                return None
+            reply = replies.pop(0)
+            if not replies:
+                self._unmatched.pop(key, None)
+            return reply
+
+    def _pop_buffered_reply_for_key(self, key: Hashable) -> Optional[dict]:
+        reply = self._pop_buffered_reply(key)
+        if reply is not None:
+            return reply
+        if isinstance(key, tuple) and key:
+            request_reply = self._pop_buffered_reply(key[0])
+            if request_reply is not None and request_reply.get("t") == MSG_ABORT:
+                return request_reply
+            if request_reply is not None:
+                self._buffer_unmatched_reply(request_reply)
+        return None
+
+    def _pop_pending_slots_for_abort_locked(self, req_id: str) -> List[_PendingSlot]:
+        keys = [key for key in self._pending if self._pending_key_matches_req(key, req_id)]
+        return [self._pending.pop(key) for key in keys]
+
+    def _pop_pending_slots_for_abort(self, req_id: str) -> List[_PendingSlot]:
+        """Pop every pending slot for a request-level ABORT reply."""
+        with self._pending_lock:
+            return self._pop_pending_slots_for_abort_locked(req_id)
+
     def _recv_loop(self):
         poller = zmq.Poller()
         poller.register(self._sock, zmq.POLLIN)
@@ -279,67 +434,102 @@ class _DealerChannel:
             except Exception as e:
                 logger.warning(f"[TGSOPD][{self.role}] decode failed: {e}")
                 continue
+            t = msg.get("t")
             rid = msg.get("r")
             if os.environ.get("TGSOPD_DEBUG"):
-                logger.warning(
-                    f"[recv][{self.role}] got msg type={msg.get('t')} "
-                    f"rid={str(rid)[:8] if rid else None}"
-                )
+                logger.warning(f"[recv][{self.role}] got msg type={msg.get('t')} rid={str(rid)[:8] if rid else None}")
             if rid is None:
                 logger.warning(f"[TGSOPD][{self.role}] unrouted msg (no r): {msg}")
                 continue
+            if t == MSG_ABORT:
+                slots = self._pop_pending_slots_for_abort(rid)
+                if not slots:
+                    if self._buffer_unmatched_reply(msg):
+                        logger.warning(f"[TGSOPD][{self.role}] buffered unmatched abort for req={rid}: {msg}")
+                    else:
+                        logger.warning(f"[TGSOPD][{self.role}] unexpected abort for req={rid}: {msg}")
+                    continue
+                for slot in slots:
+                    slot.reply = msg
+                    slot.event.set()
+                if os.environ.get("TGSOPD_DEBUG"):
+                    logger.warning(f"[recv][{self.role}] set abort for rid={str(rid)[:8]} slots={len(slots)}")
+                continue
+            key = self._route_key(msg)
             with self._pending_lock:
-                slot = self._pending.pop(rid, None)
+                slot = self._pending.pop(key, None)
             if slot is None:
-                logger.warning(f"[TGSOPD][{self.role}] unexpected reply for rid={rid}: {msg}")
+                if self._buffer_unmatched_reply(msg):
+                    logger.warning(f"[TGSOPD][{self.role}] buffered unmatched reply for key={key}: {msg}")
+                else:
+                    logger.warning(f"[TGSOPD][{self.role}] unexpected reply for key={key}: {msg}")
                 continue
             slot.reply = msg
             if os.environ.get("TGSOPD_DEBUG"):
-                logger.warning(
-                    f"[recv][{self.role}] set event for rid={str(rid)[:8]} slot_id={id(slot)}"
-                )
+                logger.warning(f"[recv][{self.role}] set event for rid={str(rid)[:8]} slot_id={id(slot)}")
             slot.event.set()
 
     # ------------------------------------------------------------------
     # send + wait（按 req_id 路由）
     # ------------------------------------------------------------------
-    def _send_async(self, req_id: str, payload: bytes) -> _PendingSlot:
-        """非阻塞发送：注册 slot + send，立即返回 slot。caller 后续调 :meth:`_wait_slot`。
-
-        如果同 req_id 已有 pending slot（极端 race：上次 wait_slot 还没返回时被
-        新 send 抢先），用新 slot 替换旧 slot；旧 slot 的等待者会自然 timeout。
-        """
+    def _send_async_with_key(self, key: Hashable, req_id: str, payload: bytes) -> _PendingSlot:
+        """非阻塞发送：注册 slot + send，立即返回 slot。caller 后续调 :meth:`_wait_slot`。"""
         slot = _PendingSlot()
+        buffered = self._pop_buffered_reply_for_key(key)
+        if buffered is not None:
+            slot.reply = buffered
+            slot.event.set()
+            return slot
+        # 同一 req/step 的重复发送来自 SGLang logit processor 重入；复用已有 slot，
+        # 但仍把 duplicate 消息发给 coordinator，便于 coordinator 幂等重发同一回复。
         with self._pending_lock:
-            stale = self._pending.get(req_id)
-            if stale is not None:
-                # 标记旧 slot 错误，唤醒其等待者
-                stale.error = f"superseded by new send for {req_id}"
-                stale.event.set()
-            self._pending[req_id] = slot
+            stale = self._pending.get(key)
+            if stale is None:
+                self._pending[key] = slot
+            else:
+                slot = stale
         with self._send_lock:
             try:
                 self._sock.send(payload)
             except zmq.Again:
                 with self._pending_lock:
-                    self._pending.pop(req_id, None)
-                raise TimeoutError(
-                    f"TGSOPD channel SEND timeout for role={self.role} req={req_id}"
-                )
+                    if self._pending.get(key) is slot:
+                        self._pending.pop(key, None)
+                raise TimeoutError(f"TGSOPD channel SEND timeout for role={self.role} req={req_id}")
         return slot
 
-    def _wait_slot(self, req_id: str, slot: _PendingSlot) -> dict:
+    def _send_async(self, req_id: str, payload: bytes) -> _PendingSlot:
+        return self._send_async_with_key(req_id, req_id, payload)
+
+    def _wait_slot(self, key: Hashable, slot: _PendingSlot, req_id: Optional[str] = None) -> dict:
+        req_label = str(req_id or key)
+        buffered = self._pop_buffered_reply_for_key(key)
+        if buffered is not None:
+            with self._pending_lock:
+                if self._pending.get(key) is slot:
+                    self._pending.pop(key, None)
+            return buffered
         if os.environ.get("TGSOPD_DEBUG"):
             logger.warning(
-                f"[wait][{self.role}] req={req_id[:8]} slot_id={id(slot)} "
+                f"[wait][{self.role}] req={req_label[:8]} slot_id={id(slot)} "
                 f"event.is_set()={slot.event.is_set()} before wait"
             )
         if not slot.event.wait(self.timeout_ms / 1000.0):
+            buffered = self._pop_buffered_reply_for_key(key)
+            if buffered is not None:
+                with self._pending_lock:
+                    if self._pending.get(key) is slot:
+                        self._pending.pop(key, None)
+                return buffered
+            if slot.event.is_set() and slot.reply is not None:
+                with self._pending_lock:
+                    if self._pending.get(key) is slot:
+                        self._pending.pop(key, None)
+                return slot.reply
             with self._pending_lock:
-                self._pending.pop(req_id, None)
+                self._pending.pop(key, None)
             raise TimeoutError(
-                f"TGSOPD channel RECV timeout ({self.timeout_ms} ms) for "
-                f"role={self.role} req={req_id}"
+                f"TGSOPD channel RECV timeout ({self.timeout_ms} ms) for role={self.role} req={req_label}"
             )
         if slot.error is not None:
             raise RuntimeError(f"TGSOPD channel error: {slot.error}")
@@ -348,7 +538,7 @@ class _DealerChannel:
     def _send_wait(self, req_id: str, payload: bytes) -> dict:
         """blocking 兼容接口：内部走 async send + wait。"""
         slot = self._send_async(req_id, payload)
-        return self._wait_slot(req_id, slot)
+        return self._wait_slot(req_id, slot, req_id=req_id)
 
     def _send_nowait(self, payload: bytes):
         """发送 fire-and-forget 消息（如 BYE / EOS）。"""
@@ -359,18 +549,27 @@ class _DealerChannel:
                 logger.warning(f"[TGSOPD][{self.role}] _send_nowait failed: {e}")
 
     def _wait_all_slots(self, slots: Sequence[tuple]) -> List[dict]:
-        """Wait for multiple reply slots concurrently (batch-safe, lower tail latency)."""
+        """Wait for multiple reply slots concurrently (batch-safe, lower tail
+        latency)."""
         if len(slots) == 1:
-            req_id, slot = slots[0]
-            return [self._wait_slot(req_id, slot)]
+            item = slots[0]
+            if len(item) == 2:
+                req_id, slot = item
+                return [self._wait_slot(req_id, slot, req_id=req_id)]
+            key, req_id, slot = item
+            return [self._wait_slot(key, slot, req_id=req_id)]
 
         replies: List[Optional[dict]] = [None] * len(slots)
         first_error: Optional[BaseException] = None
         with ThreadPoolExecutor(max_workers=len(slots)) as pool:
-            futures = {
-                pool.submit(self._wait_slot, req_id, slot): idx
-                for idx, (req_id, slot) in enumerate(slots)
-            }
+            futures = {}
+            for idx, item in enumerate(slots):
+                if len(item) == 2:
+                    req_id, slot = item
+                    futures[pool.submit(self._wait_slot, req_id, slot, req_id)] = idx
+                else:
+                    key, req_id, slot = item
+                    futures[pool.submit(self._wait_slot, key, slot, req_id)] = idx
             for fut in as_completed(futures):
                 idx = futures[fut]
                 try:
@@ -403,9 +602,37 @@ class StudentChannel(_DealerChannel):
             raise RuntimeError(f"TGSOPD student unexpected reply: {reply}")
         return TopKPayload(top_k_ids=list(reply["i"]), top_k_log_probs=list(reply["p"]))
 
+    def _decode_draft_topk_reply(self, req_id: str, reply: dict) -> DraftTopKPayload:
+        t = reply.get("t")
+        if t == MSG_ABORT:
+            return DraftTopKPayload(top_k_ids_rows=[], top_k_log_probs_rows=[])
+        if t != MSG_DRAFT_TOPK or reply.get("r") != req_id:
+            raise RuntimeError(f"TGSOPD student draft unexpected reply: {reply}")
+        return DraftTopKPayload(
+            top_k_ids_rows=[[int(x) for x in row] for row in reply["i"]],
+            top_k_log_probs_rows=[[float(x) for x in row] for row in reply["p"]],
+            metrics=dict(reply.get("m", {}) or {}),
+        )
+
     def exchange(self, req_id: str, last_tok: int, step: int) -> TopKPayload:
         reply = self._send_wait(req_id, encode_student_step(req_id, last_tok, step))
         return self._decode_topk_reply(req_id, reply)
+
+    def exchange_draft(
+        self,
+        req_id: str,
+        start_step: int,
+        draft_token_ids: Sequence[int],
+        prefix_ids: Optional[Sequence[int]] = None,
+    ) -> DraftTopKPayload:
+        key = (req_id, MSG_DRAFT_TOPK, int(start_step))
+        slot = self._send_async_with_key(
+            key, req_id, encode_student_draft(req_id, start_step, draft_token_ids, prefix_ids)
+        )
+        if isinstance(slot, _PendingSlot) and slot.event.is_set() and slot.reply is not None:
+            return self._decode_draft_topk_reply(req_id, slot.reply)
+        reply = self._wait_slot(key, slot, req_id=req_id)
+        return self._decode_draft_topk_reply(req_id, reply)
 
     def batch_exchange(self, items: Sequence[tuple]) -> List[TopKPayload]:
         """items = ``[(req_id, last_tok, step), ...]``。先全部 send，再依次 wait。
@@ -416,8 +643,9 @@ class StudentChannel(_DealerChannel):
         # 1) 批量 send
         slots = []
         for req_id, last_tok, step in items:
-            slot = self._send_async(req_id, encode_student_step(req_id, last_tok, step))
-            slots.append((req_id, slot))
+            key = (req_id, MSG_TOP_K, int(step))
+            slot = self._send_async_with_key(key, req_id, encode_student_step(req_id, last_tok, step))
+            slots.append((key, req_id, slot))
         out: List[TopKPayload] = []
         for req_id, reply in zip(
             (req_id for req_id, _, _ in items),
@@ -446,6 +674,35 @@ class TeacherChannel(_DealerChannel):
             raise RuntimeError(f"TGSOPD teacher unexpected reply: {reply}")
         return int(reply["f"]), False
 
+    def _decode_student_draft_reply(self, req_id: str, reply: dict) -> Tuple[List[int], bool]:
+        t = reply.get("t")
+        if t == MSG_ABORT and reply.get("r") == req_id:
+            return [], True
+        if t != MSG_STUDENT_DRAFT or reply.get("r") != req_id:
+            raise RuntimeError(f"TGSOPD teacher draft unexpected reply: {reply}")
+        return [int(x) for x in reply["d"]], False
+
+    def pull_student_draft(self) -> tuple[str, int, List[int], List[int], bool]:
+        key = (self.worker_id, MSG_STUDENT_DRAFT)
+        buffered = self._pop_buffered_reply(key)
+        if buffered is not None:
+            reply = buffered
+        else:
+            slot = self._send_async_with_key(key, self.worker_id, encode_teacher_draft_pull(self.worker_id))
+            reply = self._wait_slot(key, slot, req_id=self.worker_id)
+        t = reply.get("t")
+        if t == MSG_ABORT:
+            return "", 0, [], [], True
+        if t != MSG_STUDENT_DRAFT:
+            raise RuntimeError(f"TGSOPD teacher draft pull unexpected reply: {reply}")
+        return (
+            str(reply.get("q", reply["r"])),
+            int(reply["s"]),
+            [int(x) for x in reply.get("x", [])],
+            [int(x) for x in reply["d"]],
+            False,
+        )
+
     def exchange(
         self,
         req_id: str,
@@ -453,17 +710,30 @@ class TeacherChannel(_DealerChannel):
         top_k_log_probs: Sequence[float],
         step: int,
     ) -> Tuple[int, bool]:
-        reply = self._send_wait(
-            req_id, encode_teacher_step(req_id, top_k_ids, top_k_log_probs, step)
+        slot = self._send_async_with_key(
+            (req_id, MSG_FORCED, int(step)), req_id, encode_teacher_step(req_id, top_k_ids, top_k_log_probs, step)
         )
+        reply = self._wait_slot((req_id, MSG_FORCED, int(step)), slot, req_id=req_id)
         return self._decode_forced_reply(req_id, reply)
+
+    def exchange_draft(
+        self,
+        req_id: str,
+        start_step: int,
+        topk_rows: Sequence[Sequence[int]],
+        logprob_rows: Sequence[Sequence[float]],
+        metrics: Optional[dict[str, Any]] = None,
+    ) -> Tuple[List[int], bool]:
+        self._send_nowait(encode_teacher_draft(req_id, start_step, topk_rows, logprob_rows, metrics=metrics))
+        return [], False
 
     def batch_exchange(self, items: Sequence[tuple]) -> List[Tuple[int, bool]]:
         """items = ``[(req_id, top_k_ids, top_k_log_probs, step), ...]``。"""
         slots = []
         for req_id, ids, lps, step in items:
-            slot = self._send_async(req_id, encode_teacher_step(req_id, ids, lps, step))
-            slots.append((req_id, slot))
+            key = (req_id, MSG_FORCED, int(step))
+            slot = self._send_async_with_key(key, req_id, encode_teacher_step(req_id, ids, lps, step))
+            slots.append((key, req_id, slot))
         out: List[Tuple[int, bool]] = []
         for req_id, reply in zip(
             (req_id for req_id, _, _, _ in items),

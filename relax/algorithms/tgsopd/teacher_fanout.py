@@ -1,8 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """TGSOPD 教师 fanout 机制（方案 A）。
 
-工作模式
-========
+工作模式:
 
 教师 SGLang server 由**用户脚本独立启动**（与 Relax 原有 OPD-sglang 模式一致），
 启动时必须：
@@ -19,8 +18,7 @@
 ZMQ 实时发给学生 LP）；但 fanout 必须 ``await``，否则学生提前完成会让教师
 还在排队，下次 prompt 进来时教师 KV cache 状态错乱。
 
-启动脚本示例
-============
+启动脚本示例:
 
 ::
 
@@ -49,6 +47,7 @@ import asyncio
 import copy
 import logging
 from typing import Any, Dict, Optional
+
 
 logger = logging.getLogger(__name__)
 
@@ -92,8 +91,12 @@ def build_teacher_payload(student_payload: Dict[str, Any], args, sample) -> Dict
     from relax.algorithms.tgsopd.sglang_integration import inject_tgsopd_payload
 
     inject_tgsopd_payload(
-        teacher_payload, teacher_sp, args, sample,
-        role="teacher", evaluation=False,
+        teacher_payload,
+        teacher_sp,
+        args,
+        sample,
+        role="teacher",
+        evaluation=False,
     )
     return teacher_payload
 
@@ -145,9 +148,7 @@ async def generate_with_teacher_fanout(
 
     学生完成后立即 ``notify_eos``，避免教师 LP 在学生已结束时逐步 30s 超时。
     """
-    teacher_task = asyncio.ensure_future(
-        fanout_teacher_request(args, sample, student_payload, headers)
-    )
+    teacher_task = asyncio.ensure_future(fanout_teacher_request(args, sample, student_payload, headers))
     try:
         student_output = await student_post_coro
     except Exception:
@@ -169,9 +170,7 @@ async def generate_with_teacher_fanout(
     try:
         teacher_output = await asyncio.wait_for(teacher_task, timeout=drain_s)
     except asyncio.TimeoutError:
-        logger.warning(
-            f"[TGSOPD][fanout] teacher drain timeout ({drain_s}s) after student finished"
-        )
+        logger.warning(f"[TGSOPD][fanout] teacher drain timeout ({drain_s}s) after student finished")
         teacher_task.cancel()
         teacher_output = None
     except asyncio.CancelledError:
@@ -185,8 +184,8 @@ def extract_teacher_data_to_sample(
     response_length: int,
     top_k: int = 0,
 ) -> None:
-    """从教师 fanout 响应中抽取 ``teacher_log_probs`` / ``teacher_topk_token_ids``
-    写到 sample 上，复用 OPD 现有的 ``apply_opd_kl_to_advantages`` 路径。
+    """从教师 fanout 响应中抽取 ``teacher_log_probs`` / ``teacher_topk_token_ids`` 写到
+    sample 上，复用 OPD 现有的 ``apply_opd_kl_to_advantages`` 路径。
 
     与 :func:`relax.engine.rollout.on_policy_distillation.fetch_teacher_log_probs`
     使用同样的字段抽取规则（``meta_info.input_token_logprobs`` per-token logp 列表
@@ -213,7 +212,9 @@ def extract_teacher_data_to_sample(
     token_logprobs = meta_info.get("input_token_logprobs")
     if not token_logprobs:
         _set_fallback_teacher_data(
-            sample, response_length, top_k,
+            sample,
+            response_length,
+            top_k,
             reason="missing meta_info.input_token_logprobs in teacher response",
         )
         return
@@ -223,18 +224,19 @@ def extract_teacher_data_to_sample(
         all_log_probs = [float(item[0]) for item in token_logprobs[1:]]
     except (TypeError, IndexError, ValueError) as e:
         _set_fallback_teacher_data(
-            sample, response_length, top_k,
+            sample,
+            response_length,
+            top_k,
             reason=f"input_token_logprobs decode error: {type(e).__name__}: {e}",
         )
         return
 
     if len(all_log_probs) < response_length:
         _set_fallback_teacher_data(
-            sample, response_length, top_k,
-            reason=(
-                f"teacher logprob length mismatch: got {len(all_log_probs)}, "
-                f"expected >= {response_length}"
-            ),
+            sample,
+            response_length,
+            top_k,
+            reason=(f"teacher logprob length mismatch: got {len(all_log_probs)}, expected >= {response_length}"),
         )
         return
 
@@ -242,9 +244,7 @@ def extract_teacher_data_to_sample(
 
     # top-K token ids 抽取（可选）
     if top_k > 0:
-        sample.teacher_topk_token_ids = _extract_topk_ids(
-            meta_info, response_length, top_k
-        )
+        sample.teacher_topk_token_ids = _extract_topk_ids(meta_info, response_length, top_k)
     else:
         sample.teacher_topk_token_ids = []
 
@@ -256,21 +256,19 @@ def _set_fallback_teacher_data(sample, response_length: int, top_k: int, reason:
     """教师数据抽取失败时的兜底：写空 logprobs，让 OPD KL loss 退化。"""
     # fallback 为零 logprob（reverse_kl ≈ -student_logp，OPD 系数会 cap 影响）
     sample.teacher_log_probs = [0.0] * max(response_length, 0)
-    sample.teacher_topk_token_ids = (
-        [[0] * top_k for _ in range(response_length)] if top_k > 0 else []
-    )
+    sample.teacher_topk_token_ids = [[0] * top_k for _ in range(response_length)] if top_k > 0 else []
     if sample.metadata is None:
         sample.metadata = {}
     sample.metadata["tgsopd_teacher_fallback"] = reason
     logger.warning(f"[TGSOPD][fanout] teacher data fallback: {reason}")
 
 
-def _extract_topk_ids(
-    meta_info: Dict[str, Any], response_length: int, top_k: int
-) -> list:
-    """从 SGLang ``meta_info`` 抽 top-K token ids，结构与 OPD `_extract_teacher_topk_token_ids` 一致。
+def _extract_topk_ids(meta_info: Dict[str, Any], response_length: int, top_k: int) -> list:
+    """从 SGLang ``meta_info`` 抽 top-K token ids，结构与 OPD
+    `_extract_teacher_topk_token_ids` 一致。
 
-    SGLang `input_top_logprobs` 是 list[list[tuple]]，每个 tuple 形如 (logp, token_id, ...)。
+    SGLang `input_top_logprobs` 是 list[list[tuple]]，每个 tuple 形如 (logp,
+    token_id, ...)。
     """
     top_logprobs = meta_info.get("input_top_logprobs")
     if not top_logprobs:

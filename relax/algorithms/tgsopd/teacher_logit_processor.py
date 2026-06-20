@@ -1,8 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 """TGSOPD 教师侧 ``CustomLogitProcessor``。
 
-工作机制
-========
+工作机制:
 
 - 教师 SGLang server 启动时加 ``--enable-custom-logit-processor`` flag，并通过
   环境变量传 ``TGSOPD_COORD_ENDPOINT``。
@@ -25,8 +24,7 @@
      - 收到 forced_tok：替换整行 logits 为 ``-inf``，``forced_tok`` 位置 ``0``
      - 收到 abort：替换为只允许 ``eos_token_id``
 
-设计要点
-========
+设计要点:
 
 - 与学生 LP 一样必须**可被 dill 序列化**（HTTP 传给 SGLang scheduler 反序列化）
 - 每个进程内只有一个 :class:`TeacherChannel` 实例（lazy init + lru_cache）
@@ -40,10 +38,10 @@ from __future__ import annotations
 import logging
 import os
 import threading
-from typing import Any, Dict, List, Optional
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 import torch
-
 from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
 
 from relax.algorithms.tgsopd.tgsopd_utils import (
@@ -51,6 +49,7 @@ from relax.algorithms.tgsopd.tgsopd_utils import (
     resolve_eos_token_id,
     resolve_tgsopd_req_id,
 )
+
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("TGSOPD_LOG_LEVEL", "WARN"))
@@ -94,6 +93,82 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
     _channel = None
     _channel_lock = threading.Lock()
     _worker_id_counter = 0
+    _profile_lock = threading.Lock()
+    _profile_calls = 0
+    _profile_rows = 0
+    _profile_total_ms = 0.0
+    _profile_topk_ms = 0.0
+    _profile_exchange_ms = 0.0
+    _profile_force_ms = 0.0
+    _profile_buckets: Dict[Tuple[str, int], Dict[str, float]] = {}
+
+    @classmethod
+    def _profile_interval(cls) -> int:
+        return int(os.environ.get("TGSOPD_LEGACY_LP_PROFILE_INTERVAL", "0") or 0)
+
+    @classmethod
+    def _record_profile(
+        cls,
+        *,
+        bs: int,
+        rows: int,
+        vocab_size: int,
+        topk_ms: float,
+        exchange_ms: float,
+        force_ms: float,
+        total_ms: float,
+        step_outcomes: Optional[List[Tuple[int, str, float]]] = None,
+    ) -> None:
+        interval = cls._profile_interval()
+        if interval <= 0:
+            return
+        with cls._profile_lock:
+            cls._profile_calls += 1
+            cls._profile_rows += rows
+            cls._profile_total_ms += total_ms
+            cls._profile_topk_ms += topk_ms
+            cls._profile_exchange_ms += exchange_ms
+            cls._profile_force_ms += force_ms
+            for step, outcome, exchange_row_ms in step_outcomes or []:
+                key = (str(outcome), int(step))
+                bucket = cls._profile_buckets.get(key)
+                if bucket is None:
+                    bucket = {"rows": 0.0, "exchange_ms": 0.0, "max_exchange_ms": 0.0}
+                    cls._profile_buckets[key] = bucket
+                bucket["rows"] += 1.0
+                bucket["exchange_ms"] += max(0.0, float(exchange_row_ms))
+                bucket["max_exchange_ms"] = max(bucket["max_exchange_ms"], max(0.0, float(exchange_row_ms)))
+            if cls._profile_calls % interval != 0:
+                return
+            calls = cls._profile_calls
+            denom = max(calls, 1)
+            logger.warning(
+                "[TGSOPD][teacher-lp][profile] calls=%s last_bs=%s last_vocab=%s avg_rows=%.2f "
+                "avg_total_ms=%.3f avg_topk_ms=%.3f avg_exchange_ms=%.3f avg_force_ms=%.3f "
+                "note=exchange_includes_waiting_for_student_next_step_forced_token",
+                calls,
+                bs,
+                vocab_size,
+                cls._profile_rows / denom,
+                cls._profile_total_ms / denom,
+                cls._profile_topk_ms / denom,
+                cls._profile_exchange_ms / denom,
+                cls._profile_force_ms / denom,
+            )
+            rows = []
+            for (outcome, step), bucket in cls._profile_buckets.items():
+                row_count = max(bucket["rows"], 1.0)
+                rows.append(
+                    (
+                        bucket["exchange_ms"],
+                        f"outcome={outcome} step={step} rows={int(bucket['rows'])} "
+                        f"avg_exchange_ms={bucket['exchange_ms'] / row_count:.3f} "
+                        f"max_exchange_ms={bucket['max_exchange_ms']:.3f}",
+                    )
+                )
+            if rows:
+                top = ", ".join(text for _, text in sorted(rows, reverse=True)[:8])
+                logger.warning("[TGSOPD][teacher-lp][profile-bucket] top_steps=[%s]", top)
 
     @classmethod
     def _get_channel(cls):
@@ -119,10 +194,7 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
             )
             ch.connect()
             cls._channel = ch
-            logger.warning(
-                f"[TGSOPD][teacher-lp] connected channel worker_id={worker_id} "
-                f"endpoint={endpoint}"
-            )
+            logger.warning(f"[TGSOPD][teacher-lp] connected channel worker_id={worker_id} endpoint={endpoint}")
         return cls._channel
 
     def __call__(
@@ -153,6 +225,7 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
             )
             return logits
 
+        profile_start = time.perf_counter()
         ch = self._get_channel()
 
         # 1. 先对每行计算 top-K + log_probs
@@ -162,6 +235,7 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
         row_indices: List[int] = []
 
         vocab_size = logits.size(-1)
+        topk_start = time.perf_counter()
 
         for i, param in enumerate(custom_param_list):
             if param is None:
@@ -180,38 +254,99 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
             log_probs = torch.nn.functional.log_softmax(scaled, dim=-1)
             top_log_probs, top_ids = torch.topk(log_probs, K, dim=-1)
 
-            items.append((
-                req_id,
-                top_ids.cpu().tolist(),
-                top_log_probs.cpu().tolist(),
-                int(step),
-            ))
+            items.append(
+                (
+                    req_id,
+                    top_ids.cpu().tolist(),
+                    top_log_probs.cpu().tolist(),
+                    int(step),
+                )
+            )
             eos_per_row.append(resolve_eos_token_id(param))
             row_indices.append(i)
 
+        topk_ms = (time.perf_counter() - topk_start) * 1000.0
+        exchange_ms = 0.0
+        force_ms = 0.0
+
         if not items:
+            self.__class__._record_profile(
+                bs=bs,
+                rows=0,
+                vocab_size=vocab_size,
+                topk_ms=topk_ms,
+                exchange_ms=0.0,
+                force_ms=0.0,
+                total_ms=(time.perf_counter() - profile_start) * 1000.0,
+            )
             return logits
 
         # 2. 一次性批量 RPC
         try:
+            exchange_start = time.perf_counter()
             replies = ch.batch_exchange(items)
+            exchange_ms = (time.perf_counter() - exchange_start) * 1000.0
         except TimeoutError as e:
-            logger.warning(f"[TGSOPD][teacher-lp] batch_exchange timeout: {e}")
+            exchange_ms = (time.perf_counter() - exchange_start) * 1000.0
+            logger.warning(
+                "[TGSOPD][teacher-lp] batch_exchange timeout after %.3fms rows=%s steps=%s; "
+                "teacher exchange includes waiting for student next-step forced token; forcing EOS: %s",
+                exchange_ms,
+                len(items),
+                sorted({step for _, _, _, step in items}),
+                e,
+            )
             for i, eos in zip(row_indices, eos_per_row):
                 self._force_eos(logits, i, eos)
+            self.__class__._record_profile(
+                bs=bs,
+                rows=len(items),
+                vocab_size=vocab_size,
+                topk_ms=topk_ms,
+                exchange_ms=exchange_ms,
+                force_ms=0.0,
+                total_ms=(time.perf_counter() - profile_start) * 1000.0,
+                step_outcomes=[(step, "timeout", exchange_ms) for _, _, _, step in items],
+            )
             return logits
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"[TGSOPD][teacher-lp] batch_exchange error: {e}")
+            exchange_ms = (time.perf_counter() - exchange_start) * 1000.0
+            logger.warning(f"[TGSOPD][teacher-lp] batch_exchange error after {exchange_ms:.3f}ms: {e}")
             for i, eos in zip(row_indices, eos_per_row):
                 self._force_eos(logits, i, eos)
+            self.__class__._record_profile(
+                bs=bs,
+                rows=len(items),
+                vocab_size=vocab_size,
+                topk_ms=topk_ms,
+                exchange_ms=exchange_ms,
+                force_ms=0.0,
+                total_ms=(time.perf_counter() - profile_start) * 1000.0,
+                step_outcomes=[(step, "error", exchange_ms) for _, _, _, step in items],
+            )
             return logits
 
         # 3. 对每行替换 logits
-        for row, (forced_tok, is_abort), eos in zip(row_indices, replies, eos_per_row):
+        force_start = time.perf_counter()
+        step_outcomes = []
+        for row, (forced_tok, is_abort), eos, (_, _, _, step) in zip(row_indices, replies, eos_per_row, items):
             if is_abort:
                 self._force_eos(logits, row, eos)
+                step_outcomes.append((step, "abort", exchange_ms))
                 continue
             self._force_single(logits, row, forced_tok, eos)
+            step_outcomes.append((step, "normal", exchange_ms))
+        force_ms = (time.perf_counter() - force_start) * 1000.0
+        self.__class__._record_profile(
+            bs=bs,
+            rows=len(items),
+            vocab_size=vocab_size,
+            topk_ms=topk_ms,
+            exchange_ms=exchange_ms,
+            force_ms=force_ms,
+            total_ms=(time.perf_counter() - profile_start) * 1000.0,
+            step_outcomes=step_outcomes,
+        )
 
         return logits
 

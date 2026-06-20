@@ -72,6 +72,16 @@ def convert_samples_to_train_data(args: Any, samples: list[Sample] | list[list[S
 
     # Add rollout log probabilities for off-policy correction
     if samples[0].rollout_log_probs is not None:
+        if getattr(args, "tgsopd_zmq_draft_verify", False):
+            for sample in samples:
+                response_length = int(sample.response_length or 0)
+                rollout_log_probs = list(sample.rollout_log_probs or [])
+                if len(rollout_log_probs) != response_length:
+                    raise ValueError(
+                        "TGSOPD ZMQ draft/verify rollout_log_probs length mismatch: "
+                        f"got {len(rollout_log_probs)} values for response_length={response_length}"
+                    )
+                sample.rollout_log_probs = rollout_log_probs
         train_data["rollout_log_probs"] = [sample.rollout_log_probs for sample in samples]
 
     if samples[0].rollout_routed_experts is not None:
@@ -169,7 +179,8 @@ def dict_to_tensordict(
 
     def _nesting_depth(x):
         if isinstance(x, list) and x:
-            return 1 + _nesting_depth(x[0])
+            sample = next((item for item in x if not (isinstance(item, list) and not item)), x[0])
+            return 1 + _nesting_depth(sample)
         return 0
 
     def _scalar_dtype(sample) -> Optional[torch.dtype]:
@@ -187,7 +198,10 @@ def dict_to_tensordict(
         return torch.tensor(lst, dtype=dtype, device=device)
 
     def _to_tensor_2d(lst):
-        dtype = _scalar_dtype(lst[0][0])
+        first_scalar = next((seq[0] for seq in lst if seq), None)
+        dtype = _scalar_dtype(first_scalar)
+        if dtype is None and any(not seq for seq in lst) and isinstance(first_scalar, int):
+            dtype = torch.long
         tensors = [torch.tensor(seq, dtype=dtype, device=device) for seq in lst]
         return torch.nested.as_nested_tensor(tensors, layout=torch.jagged)
 
@@ -336,6 +350,18 @@ def post_process_env(args, env):
 
     for key in ("GLOO_SOCKET_IFNAME", "TP_SOCKET_IFNAME", "NCCL_SOCKET_IFNAME"):
         _resolve_socket_ifname(env["env_vars"], key)
+
+    # Preserve job-level NCCL overrides when building the Ray runtime_env used
+    # for Serve replicas and Megatron workers. Without this, variables passed
+    # via `ray job submit --runtime-env-json` are visible to the driver but can
+    # be dropped from the nested `ray.init(runtime_env=...)` environment.
+    for key in (
+        "NCCL_SHM_DISABLE",
+        "NCCL_P2P_DISABLE",
+        "NCCL_IB_DISABLE",
+    ):
+        if key not in env["env_vars"] and key in os.environ:
+            env["env_vars"][key] = os.environ[key]
 
     if os.getenv("RAY_DEBUG", "0") == "1":
         env["env_vars"]["RAY_DEBUG_POST_MORTEM"] = "1"

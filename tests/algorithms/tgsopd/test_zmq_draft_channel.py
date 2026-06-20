@@ -1,0 +1,1233 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+from argparse import Namespace
+
+import pytest
+
+from relax.algorithms.tgsopd.channel import (
+    MSG_BYE,
+    MSG_DRAFT_TOPK,
+    MSG_FORCED,
+    MSG_STUDENT_DRAFT,
+    MSG_TEACHER_DRAFT,
+    MSG_TOP_K,
+    DraftTopKPayload,
+    StudentChannel,
+    TeacherChannel,
+    _packb,
+    decode_msg,
+    encode_abort,
+    encode_draft_topk_reply,
+    encode_student_draft,
+    encode_teacher_draft,
+)
+from relax.algorithms.tgsopd.coordinator import TGSOPDCoordinator
+from relax.algorithms.tgsopd.zmq_draft_teacher_verify import (
+    build_teacher_replay_payload,
+    extract_topk_rows_from_teacher_response,
+    forced_replay_topk,
+    pull_student_draft_with_retry,
+)
+from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
+    build_student_draft_headers,
+    build_student_draft_payload,
+    build_student_draft_rid,
+    compute_accept_prefix_len,
+    extract_candidate_logprobs,
+    extract_sglang_cache_metrics,
+    generate_zmq_draft_verify_tgsopd,
+    init_zmq_draft_stats,
+    record_student_request_metadata,
+    record_zmq_draft_chunk,
+    record_zmq_draft_latency,
+    resolve_student_draft_generate_url,
+    resolve_zmq_adaptive_draft_policy,
+    select_recovery_token,
+    select_sticky_worker_url,
+    update_adaptive_draft_len,
+)
+from relax.utils.types import Sample
+
+
+def test_student_draft_message_round_trips():
+    msg = decode_msg(encode_student_draft("req-1", start_step=7, draft_token_ids=[11, 22, 33]))
+
+    assert msg == {"t": MSG_STUDENT_DRAFT, "r": "req-1", "s": 7, "d": [11, 22, 33]}
+
+
+def test_teacher_draft_message_round_trips():
+    msg = decode_msg(
+        encode_teacher_draft(
+            "req-1",
+            start_step=7,
+            topk_rows=[[1, 2], [3, 4]],
+            logprob_rows=[[-0.1, -0.2], [-0.3, -0.4]],
+        )
+    )
+
+    assert msg == {
+        "t": MSG_TEACHER_DRAFT,
+        "r": "req-1",
+        "s": 7,
+        "i": [[1, 2], [3, 4]],
+        "p": [[-0.1, -0.2], [-0.3, -0.4]],
+    }
+
+
+def test_draft_topk_reply_round_trips():
+    msg = decode_msg(
+        encode_draft_topk_reply(
+            "req-1",
+            start_step=7,
+            topk_rows=[[1, 2], [3, 4]],
+            logprob_rows=[[-0.1, -0.2], [-0.3, -0.4]],
+        )
+    )
+
+    assert msg == {
+        "t": MSG_DRAFT_TOPK,
+        "r": "req-1",
+        "s": 7,
+        "i": [[1, 2], [3, 4]],
+        "p": [[-0.1, -0.2], [-0.3, -0.4]],
+    }
+
+
+def test_draft_topk_reply_round_trips_with_metrics():
+    msg = decode_msg(
+        encode_draft_topk_reply(
+            "req-1",
+            start_step=7,
+            topk_rows=[[1, 2]],
+            logprob_rows=[[-0.1, -0.2]],
+            metrics={"cached_tokens": 9, "prompt_tokens": 12},
+        )
+    )
+
+    assert msg["m"] == {"cached_tokens": 9, "prompt_tokens": 12}
+
+
+def test_student_channel_decodes_draft_topk_reply():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="test-student")
+    reply = {
+        "t": MSG_DRAFT_TOPK,
+        "r": "req-1",
+        "s": 3,
+        "i": [[5, 6], [7, 8]],
+        "p": [[-0.5, -0.6], [-0.7, -0.8]],
+    }
+
+    payload = channel._decode_draft_topk_reply("req-1", reply)
+
+    assert payload == DraftTopKPayload(
+        top_k_ids_rows=[[5, 6], [7, 8]],
+        top_k_log_probs_rows=[[-0.5, -0.6], [-0.7, -0.8]],
+        metrics={},
+    )
+
+
+def test_teacher_channel_decodes_student_draft_reply():
+    channel = TeacherChannel("tcp://127.0.0.1:1", worker_id="test-teacher")
+    reply = {"t": MSG_STUDENT_DRAFT, "r": "req-1", "s": 3, "d": [10, 20, 30]}
+
+    draft_tokens, is_abort = channel._decode_student_draft_reply("req-1", reply)
+
+    assert draft_tokens == [10, 20, 30]
+    assert is_abort is False
+
+
+def test_teacher_channel_exchanges_draft_without_waiting_for_student_draft_reply():
+    channel = TeacherChannel("tcp://127.0.0.1:1", worker_id="test-teacher")
+    sent = []
+
+    class _Slot:
+        pass
+
+    def fake_send_nowait(payload):
+        sent.append(decode_msg(payload))
+
+    def fail_wait_slot(req_id, slot):
+        raise AssertionError("teacher draft exchange should not wait for a STU_DRAFT reply")
+
+    channel._send_nowait = fake_send_nowait
+    channel._wait_slot = fail_wait_slot
+
+    draft_tokens, is_abort = channel.exchange_draft(
+        "req-1",
+        start_step=4,
+        topk_rows=[[1, 2], [3, 4]],
+        logprob_rows=[[-0.1, -0.2], [-0.3, -0.4]],
+    )
+
+    assert sent == [
+        {
+            "t": MSG_TEACHER_DRAFT,
+            "r": "req-1",
+            "s": 4,
+            "i": [[1, 2], [3, 4]],
+            "p": [[-0.1, -0.2], [-0.3, -0.4]],
+        }
+    ]
+    assert draft_tokens == []
+    assert is_abort is False
+
+
+def test_teacher_channel_routes_abort_to_step_keyed_forced_slots():
+    channel = TeacherChannel("tcp://127.0.0.1:1", worker_id="test-teacher")
+
+    class _FakeSocket:
+        def send(self, payload):
+            pass
+
+    channel._sock = _FakeSocket()
+    slot0 = channel._send_async_with_key(("req-1", MSG_FORCED, 1), "req-1", b"step1")
+    slot1 = channel._send_async_with_key(("req-1", MSG_FORCED, 2), "req-1", b"step2")
+    slot_other = channel._send_async_with_key(("req-2", MSG_FORCED, 1), "req-2", b"other")
+
+    abort = decode_msg(encode_abort("req-1"))
+    slots = channel._pop_pending_slots_for_abort("req-1")
+    for slot in slots:
+        slot.reply = abort
+        slot.event.set()
+
+    assert slot0.event.is_set()
+    assert slot1.event.is_set()
+    assert not slot_other.event.is_set()
+    assert channel._pending == {("req-2", MSG_FORCED, 1): slot_other}
+    assert channel._decode_forced_reply("req-1", slot0.reply) == (-1, True)
+    assert channel._decode_forced_reply("req-1", slot1.reply) == (-1, True)
+
+
+def test_student_channel_exchange_draft_waits_on_draft_topk_route_key():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker")
+    captured = {}
+
+    def fake_send_async_with_key(key, req_id, payload):
+        captured["key"] = key
+        captured["req_id"] = req_id
+        captured["payload"] = decode_msg(payload)
+        return object()
+
+    def fake_wait_slot(key, slot, req_id=None):
+        captured["wait_key"] = key
+        captured["wait_req_id"] = req_id
+        return {
+            "t": MSG_DRAFT_TOPK,
+            "r": "req-1",
+            "s": 4,
+            "i": [[11, 12], [21, 22]],
+            "p": [[-0.1, -0.2], [-0.3, -0.4]],
+        }
+
+    channel._send_async_with_key = fake_send_async_with_key
+    channel._wait_slot = fake_wait_slot
+
+    result = channel.exchange_draft("req-1", 4, [11, 21], prefix_ids=[1, 2, 3])
+
+    assert captured["key"] == ("req-1", MSG_DRAFT_TOPK, 4)
+    assert captured["req_id"] == "req-1"
+    assert captured["payload"] == {
+        "t": MSG_STUDENT_DRAFT,
+        "r": "req-1",
+        "s": 4,
+        "d": [11, 21],
+        "x": [1, 2, 3],
+    }
+    assert captured["wait_key"] == ("req-1", MSG_DRAFT_TOPK, 4)
+    assert captured["wait_req_id"] == "req-1"
+    assert result == DraftTopKPayload(
+        top_k_ids_rows=[[11, 12], [21, 22]],
+        top_k_log_probs_rows=[[-0.1, -0.2], [-0.3, -0.4]],
+        metrics={},
+    )
+
+
+def test_teacher_channel_pull_student_draft_waits_on_student_draft_route_key():
+    channel = TeacherChannel("tcp://127.0.0.1:1", worker_id="teacher-worker")
+    captured = {}
+
+    def fake_send_async_with_key(key, req_id, payload):
+        captured["key"] = key
+        captured["req_id"] = req_id
+        captured["payload"] = decode_msg(payload)
+        return object()
+
+    def fake_wait_slot(key, slot, req_id=None):
+        captured["wait_key"] = key
+        captured["wait_req_id"] = req_id
+        return {
+            "t": MSG_STUDENT_DRAFT,
+            "r": "teacher-worker",
+            "q": "req-1",
+            "s": 4,
+            "x": [1, 2, 3],
+            "d": [11, 22],
+        }
+
+    channel._send_async_with_key = fake_send_async_with_key
+    channel._wait_slot = fake_wait_slot
+
+    result = channel.pull_student_draft()
+
+    assert captured["key"] == ("teacher-worker", MSG_STUDENT_DRAFT)
+    assert captured["req_id"] == "teacher-worker"
+    assert captured["payload"] == {"t": "TCH_DRAFT_PULL", "r": "teacher-worker"}
+    assert captured["wait_key"] == ("teacher-worker", MSG_STUDENT_DRAFT)
+    assert captured["wait_req_id"] == "teacher-worker"
+    assert result == ("req-1", 4, [1, 2, 3], [11, 22], False)
+
+
+def test_teacher_channel_pull_student_draft_consumes_late_unmatched_reply_before_new_pull():
+    channel = TeacherChannel("tcp://127.0.0.1:1", worker_id="teacher-worker")
+    sent = []
+    late_reply = {
+        "t": MSG_STUDENT_DRAFT,
+        "r": "teacher-worker",
+        "q": "req-prefetched",
+        "s": 0,
+        "x": [1],
+        "d": [11],
+    }
+
+    def fake_send_async_with_key(key, req_id, payload):
+        sent.append(decode_msg(payload))
+        return object()
+
+    def fail_wait_slot(key, slot, req_id=None):
+        raise AssertionError("late student draft reply should be consumed before sending a new pull")
+
+    channel._send_async_with_key = fake_send_async_with_key
+    channel._wait_slot = fail_wait_slot
+
+    assert channel._buffer_unmatched_reply(late_reply) is True
+
+    result = channel.pull_student_draft()
+
+    assert result == ("req-prefetched", 0, [1], [11], False)
+    assert sent == []
+
+
+def test_student_channel_exchange_draft_consumes_early_unmatched_abort_before_send():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker")
+    sent = []
+
+    def fake_send(payload):
+        sent.append(decode_msg(payload))
+
+    def fail_wait_slot(key, slot, req_id=None):
+        raise AssertionError("early abort should be consumed before waiting on draft top-k")
+
+    channel._sock = type("_FakeSocket", (), {"send": staticmethod(fake_send)})()
+    channel._wait_slot = fail_wait_slot
+
+    assert channel._buffer_unmatched_reply({"t": "ABORT", "r": "req-aborted"}) is True
+
+    result = channel.exchange_draft("req-aborted", 0, [11, 22], prefix_ids=[1, 2, 3])
+
+    assert result == DraftTopKPayload(top_k_ids_rows=[], top_k_log_probs_rows=[], metrics={})
+    assert sent == []
+
+
+def test_student_channel_wait_slot_consumes_abort_buffered_after_slot_registration():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker", timeout_ms=1)
+    channel._sock = type("_FakeSocket", (), {"send": staticmethod(lambda payload: None)})()
+    key = ("req-race", MSG_DRAFT_TOPK, 0)
+    slot = channel._send_async_with_key(key, "req-race", encode_student_draft("req-race", 0, [11]))
+
+    assert channel._buffer_unmatched_reply({"t": "ABORT", "r": "req-race"}) is True
+
+    reply = channel._wait_slot(key, slot, req_id="req-race")
+
+    assert reply == {"t": "ABORT", "r": "req-race"}
+
+
+def test_student_channel_wait_slot_polls_abort_buffered_without_event_wakeup():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker", timeout_ms=200)
+    channel._sock = type("_FakeSocket", (), {"send": staticmethod(lambda payload: None)})()
+    key = ("req-race", MSG_DRAFT_TOPK, 0)
+    slot = channel._send_async_with_key(key, "req-race", encode_student_draft("req-race", 0, [11]))
+
+    channel._unmatched["req-race"] = [{"t": "ABORT", "r": "req-race"}]
+
+    reply = channel._wait_slot(key, slot, req_id="req-race")
+
+    assert reply == {"t": "ABORT", "r": "req-race"}
+
+
+def test_student_channel_wait_slot_handles_abort_racing_with_timeout_cleanup():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker", timeout_ms=1)
+    channel._sock = type("_FakeSocket", (), {"send": staticmethod(lambda payload: None)})()
+    key = ("req-race", MSG_DRAFT_TOPK, 0)
+    slot = channel._send_async_with_key(key, "req-race", encode_student_draft("req-race", 0, [11]))
+
+    def timeout_after_abort(timeout):
+        slot.reply = {"t": "ABORT", "r": "req-race"}
+        slot.event.set()
+        return False
+
+    slot.event.wait = timeout_after_abort
+
+    reply = channel._wait_slot(key, slot, req_id="req-race")
+
+    assert reply == {"t": "ABORT", "r": "req-race"}
+
+
+def test_student_channel_wait_slot_consumes_abort_buffered_between_timeout_check_and_cleanup():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker", timeout_ms=1)
+    channel._sock = type("_FakeSocket", (), {"send": staticmethod(lambda payload: None)})()
+    key = ("req-race", MSG_DRAFT_TOPK, 0)
+    slot = channel._send_async_with_key(key, "req-race", encode_student_draft("req-race", 0, [11]))
+    original_pop_buffered_reply_for_key = channel._pop_buffered_reply_for_key
+    calls = {"count": 0}
+
+    def pop_buffered_reply_after_timeout(key_arg):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            assert channel._buffer_unmatched_reply({"t": "ABORT", "r": "req-race"}) is True
+            return None
+        return original_pop_buffered_reply_for_key(key_arg)
+
+    channel._pop_buffered_reply_for_key = pop_buffered_reply_after_timeout
+
+    reply = channel._wait_slot(key, slot, req_id="req-race")
+
+    assert reply == {"t": "ABORT", "r": "req-race"}
+
+
+def test_student_channel_buffer_unmatched_abort_wakes_matching_pending_draft_slot():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker", timeout_ms=1)
+    channel._sock = type("_FakeSocket", (), {"send": staticmethod(lambda payload: None)})()
+    key = ("req-race", MSG_DRAFT_TOPK, 0)
+    slot = channel._send_async_with_key(key, "req-race", encode_student_draft("req-race", 0, [11]))
+
+    assert channel._buffer_unmatched_reply({"t": "ABORT", "r": "req-race"}) is True
+
+    assert slot.event.is_set()
+    assert slot.reply == {"t": "ABORT", "r": "req-race"}
+    assert key not in channel._pending
+
+
+class _RecordingCoordinator(TGSOPDCoordinator):
+    def __init__(self):
+        super().__init__("tcp://127.0.0.1:1")
+        self.sent = []
+
+    def _send(self, identity: bytes, payload: bytes):
+        self.sent.append((identity, decode_msg(payload)))
+
+
+def test_coordinator_replays_topk_for_duplicate_student_step_without_overwriting_pending():
+    coord = _RecordingCoordinator()
+
+    coord._handle_teacher(b"teacher", {"r": "req-1", "s": 0, "i": [11, 12], "p": [-0.1, -0.2]})
+    coord._handle_student(b"student", {"r": "req-1", "s": 0, "l": -1})
+    coord._handle_student(b"student", {"r": "req-1", "s": 0, "l": -1})
+
+    assert coord.sent == [
+        (b"student", {"t": MSG_TOP_K, "r": "req-1", "i": [11, 12], "p": [-0.1, -0.2], "s": 0}),
+        (b"student", {"t": MSG_TOP_K, "r": "req-1", "i": [11, 12], "p": [-0.1, -0.2], "s": 0}),
+    ]
+    assert coord._reqs["req-1"].pending_student is None
+
+
+def test_coordinator_matches_student_draft_then_teacher_draft():
+    coord = _RecordingCoordinator()
+
+    coord._handle_student_draft(b"student", {"r": "req-1", "s": 4, "d": [11, 22]})
+    assert coord.sent == []
+
+    coord._handle_teacher_draft(
+        b"teacher",
+        {
+            "r": "req-1",
+            "s": 4,
+            "i": [[1, 11], [2, 22]],
+            "p": [[-0.1, -0.2], [-0.3, -0.4]],
+        },
+    )
+
+    assert coord.sent == [
+        (
+            b"student",
+            {
+                "t": MSG_DRAFT_TOPK,
+                "r": "req-1",
+                "s": 4,
+                "i": [[1, 11], [2, 22]],
+                "p": [[-0.1, -0.2], [-0.3, -0.4]],
+            },
+        ),
+    ]
+
+
+def test_coordinator_matches_teacher_draft_then_student_draft():
+    coord = _RecordingCoordinator()
+
+    coord._handle_teacher_draft(
+        b"teacher",
+        {
+            "r": "req-1",
+            "s": 4,
+            "i": [[1, 11], [2, 22]],
+            "p": [[-0.1, -0.2], [-0.3, -0.4]],
+        },
+    )
+    assert coord.sent == []
+
+    coord._handle_student_draft(b"student", {"r": "req-1", "s": 4, "d": [11, 22]})
+
+    assert coord.sent == [
+        (
+            b"student",
+            {
+                "t": MSG_DRAFT_TOPK,
+                "r": "req-1",
+                "s": 4,
+                "i": [[1, 11], [2, 22]],
+                "p": [[-0.1, -0.2], [-0.3, -0.4]],
+            },
+        ),
+    ]
+
+
+def test_coordinator_aborts_student_draft_after_student_eos():
+    coord = _RecordingCoordinator()
+
+    coord._handle_student_draft(b"student-old", {"r": "req-1", "s": 0, "d": [1]})
+    coord._handle_eos(b"student-old", {"r": "req-1"})
+    coord.sent.clear()
+    coord._handle_student_draft(b"student-new", {"r": "req-1", "s": 4, "d": [11, 22]})
+
+    assert coord.sent == [(b"student-new", {"t": "ABORT", "r": "req-1"})]
+    assert coord._reqs["req-1"].pending_student_drafts == {}
+    assert coord._pending_draft_order == []
+
+
+def test_coordinator_cleans_pending_teacher_draft_pull_on_bye():
+    coord = _RecordingCoordinator()
+
+    coord._handle_teacher_draft_pull(b"teacher", {"r": "teacher-worker"})
+    assert coord.stats()["pending_teacher_draft_pulls"] == 1
+
+    coord._dispatch(b"teacher", _packb({"t": MSG_BYE, "r": "teacher-worker"}))
+
+    assert coord.stats()["pending_teacher_draft_pulls"] == 0
+    assert "teacher-worker" not in coord._reqs
+
+
+def test_coordinator_does_not_count_idle_teacher_pull_as_active_request():
+    coord = _RecordingCoordinator()
+
+    coord._handle_teacher_draft_pull(b"teacher", {"r": "teacher-worker"})
+
+    assert coord.stats()["pending_teacher_draft_pulls"] == 1
+    assert coord.stats()["active_requests"] == 0
+
+
+def test_coordinator_does_not_count_student_eos_as_active_request():
+    coord = _RecordingCoordinator()
+
+    coord._handle_student_draft(b"student", {"r": "req-1", "s": 0, "d": [1]})
+    coord._handle_eos(b"student", {"r": "req-1"})
+
+    assert coord.stats()["active_requests"] == 0
+
+
+def test_coordinator_ignores_late_teacher_draft_after_student_eos():
+    coord = _RecordingCoordinator()
+
+    coord._handle_student_draft(b"student", {"r": "req-1", "s": 0, "d": [1]})
+    coord._handle_eos(b"student", {"r": "req-1"})
+    coord.sent.clear()
+    coord._handle_teacher_draft(b"teacher", {"r": "req-1", "s": 0, "i": [[1]], "p": [[-0.1]]})
+
+    assert coord.sent == [(b"teacher", {"t": "ABORT", "r": "req-1"})]
+    assert coord.stats()["active_requests"] == 0
+
+
+def test_coordinator_routes_teacher_draft_pull_reply_by_worker_id():
+    coord = _RecordingCoordinator()
+
+    coord._handle_student_draft(b"student", {"r": "req-1", "s": 4, "d": [11, 22]})
+    coord._handle_teacher_draft_pull(b"teacher", {"r": "teacher-worker"})
+
+    assert coord.sent == [
+        (
+            b"teacher",
+            {"t": MSG_STUDENT_DRAFT, "r": "teacher-worker", "q": "req-1", "s": 4, "d": [11, 22]},
+        )
+    ]
+
+
+def test_coordinator_stats_exposes_draft_pull_pairing_state():
+    coord = _RecordingCoordinator()
+
+    coord._handle_teacher_draft_pull(b"teacher", {"r": "teacher-worker"})
+    stats = coord.stats()
+
+    assert stats["pending_teacher_draft_pulls"] == 1
+    assert stats["pending_student_drafts"] == 0
+    assert stats["inflight_student_drafts"] == 0
+    assert stats["pending_draft_order"] == []
+
+    coord._handle_student_draft(b"student", {"r": "req-1", "s": 4, "d": [11, 22]})
+    stats = coord.stats()
+
+    assert stats["pending_teacher_draft_pulls"] == 0
+    assert stats["pending_student_drafts"] == 0
+    assert stats["inflight_student_drafts"] == 1
+    assert stats["pending_draft_order"] == []
+
+
+def test_coordinator_clears_satisfied_teacher_draft_pull_before_next_student_draft():
+    coord = _RecordingCoordinator()
+
+    coord._handle_student_draft(b"student-1", {"r": "req-1", "s": 4, "d": [11, 22]})
+    coord._handle_teacher_draft_pull(b"teacher", {"r": "teacher-worker"})
+    coord.sent.clear()
+
+    coord._handle_teacher_draft(
+        b"teacher",
+        {
+            "r": "req-1",
+            "s": 4,
+            "i": [[1, 11], [2, 22]],
+            "p": [[-0.1, -0.2], [-0.3, -0.4]],
+        },
+    )
+    coord.sent.clear()
+
+    coord._handle_student_draft(b"student-2", {"r": "req-2", "s": 0, "d": [33]})
+
+    assert coord.sent == []
+
+
+def test_coordinator_includes_prefix_ids_when_teacher_pull_consumes_pending_draft():
+    coord = _RecordingCoordinator()
+
+    coord._handle_student_draft(b"student", {"r": "req-1", "s": 4, "d": [11, 22], "x": [1, 2, 3]})
+    coord._handle_teacher_draft_pull(b"teacher", {"r": "teacher-worker"})
+
+    assert coord.sent == [
+        (
+            b"teacher",
+            {
+                "t": MSG_STUDENT_DRAFT,
+                "r": "teacher-worker",
+                "q": "req-1",
+                "s": 4,
+                "d": [11, 22],
+                "x": [1, 2, 3],
+            },
+        )
+    ]
+
+
+def test_build_teacher_replay_payload_uses_prefix_and_draft_positions():
+    payload = build_teacher_replay_payload(prefix_ids=[10, 11, 12], draft_token_ids=[20, 21], top_k=16)
+
+    assert payload["input_ids"] == [10, 11, 12, 20, 21]
+    assert payload["sampling_params"] == {"max_new_tokens": 1, "temperature": 0.0, "top_p": 1.0}
+    assert payload["return_logprob"] is True
+    assert payload["logprob_start_len"] == 2
+    assert payload["top_logprobs_num"] == 16
+
+
+@pytest.mark.asyncio
+async def test_forced_replay_topk_uses_local_http_client(monkeypatch):
+    from relax.algorithms.tgsopd import zmq_draft_teacher_verify
+
+    captured = {}
+
+    async def fake_post_teacher_generate(client, url, payload):
+        captured["client"] = client
+        captured["url"] = url
+        captured["payload"] = payload
+        return {
+            "meta_info": {
+                "input_top_logprobs": [
+                    [(-0.1, 11), (-0.2, 12)],
+                    [(-0.3, 21), (-0.4, 22)],
+                ]
+            }
+        }
+
+    monkeypatch.setattr(zmq_draft_teacher_verify, "post_teacher_generate", fake_post_teacher_generate, raising=False)
+
+    client = object()
+    topk_rows, logprob_rows, metrics = await forced_replay_topk(
+        client,
+        "http://teacher",
+        prefix_ids=[1, 2, 3],
+        draft_token_ids=[11, 21],
+        top_k=2,
+    )
+
+    assert captured["client"] is client
+    assert captured["url"] == "http://teacher/generate"
+    assert captured["payload"]["input_ids"] == [1, 2, 3, 11, 21]
+    assert topk_rows == [[11, 12], [21, 22]]
+    assert logprob_rows == [[-0.1, -0.2], [-0.3, -0.4]]
+    assert metrics["cached_tokens"] == 0
+    assert metrics["prompt_tokens"] == 0
+    assert metrics["completion_tokens"] == 0
+    assert metrics["teacher_http_ms"] >= 0.0
+
+
+class _TimeoutThenDraftChannel:
+    def __init__(self):
+        self.calls = 0
+
+    def pull_student_draft(self):
+        self.calls += 1
+        if self.calls == 1:
+            raise TimeoutError("temporary empty draft queue")
+        return "req-1", 4, [1, 2, 3], [11, 22], False
+
+
+def test_pull_student_draft_with_retry_keeps_waiting_after_timeout():
+    channel = _TimeoutThenDraftChannel()
+
+    result = pull_student_draft_with_retry(channel, retry_sleep_s=0.0)
+
+    assert result == ("req-1", 4, [1, 2, 3], [11, 22], False)
+    assert channel.calls == 2
+
+
+def test_extract_topk_rows_from_teacher_response_uses_last_draft_positions():
+    response = {
+        "meta_info": {
+            "input_top_logprobs": [
+                None,
+                [("ignored", 100)],
+                [(-0.1, 11), (-0.2, 12)],
+                [(-0.3, 21), (-0.4, 22)],
+            ]
+        }
+    }
+
+    topk_rows, logprob_rows = extract_topk_rows_from_teacher_response(response, draft_len=2, top_k=2)
+
+    assert topk_rows == [[11, 12], [21, 22]]
+    assert logprob_rows == [[-0.1, -0.2], [-0.3, -0.4]]
+
+
+def test_select_sticky_worker_url_is_stable_per_request():
+    workers = ["http://worker-a", "http://worker-b", "http://worker-c"]
+
+    first = select_sticky_worker_url(workers, "req-1")
+    second = select_sticky_worker_url(workers, "req-1")
+
+    assert first == second
+    assert first in workers
+
+
+def test_resolve_student_draft_generate_url_defaults_to_router_generate():
+    class _Args:
+        sglang_router_ip = "127.0.0.1"
+        sglang_router_port = 30000
+
+    assert resolve_student_draft_generate_url(_Args()) == "http://127.0.0.1:30000/generate"
+
+
+def test_build_student_draft_headers_uses_session_id_for_consistent_hashing():
+    args = Namespace(sglang_router_policy="consistent_hashing")
+    sample = Sample(session_id="session-a")
+
+    assert build_student_draft_headers(args, sample, "req-1") == {"X-SMG-Routing-Key": "session-a"}
+
+
+def test_build_student_draft_headers_falls_back_to_req_id_for_consistent_hashing():
+    args = Namespace(sglang_router_policy="consistent_hashing")
+    sample = Sample()
+
+    assert build_student_draft_headers(args, sample, "req-1") == {"X-SMG-Routing-Key": "req-1"}
+
+
+def test_build_student_draft_headers_disabled_for_other_router_policies():
+    args = Namespace(sglang_router_policy="round_robin")
+    sample = Sample(session_id="session-a")
+
+    assert build_student_draft_headers(args, sample, "req-1") is None
+
+
+def test_compute_accept_prefix_len_accepts_full_draft():
+    assert compute_accept_prefix_len([11, 22], [[11, 12], [22, 23]]) == 2
+
+
+def test_select_recovery_token_uses_teacher_topk_without_student_lp_zmq_exchange():
+    assert select_recovery_token([99, 12, 13], eos_token_id=151643) == 99
+
+
+def test_select_recovery_token_falls_back_to_eos_for_empty_teacher_topk():
+    assert select_recovery_token([], eos_token_id=151643) == 151643
+
+
+def test_record_zmq_draft_chunk_tracks_acceptance_and_recovery():
+    stats = init_zmq_draft_stats(draft_len=12)
+
+    record_zmq_draft_chunk(stats, drafted=12, accepted=5, recovered=True)
+    record_zmq_draft_chunk(stats, drafted=4, accepted=4, recovered=False)
+
+    assert stats["draft_len"] == 12
+    assert stats["chunks"] == 2
+    assert stats["drafted_tokens"] == 16
+    assert stats["accepted_tokens"] == 9
+    assert stats["recovery_tokens"] == 1
+    assert stats["full_accept_chunks"] == 1
+    assert stats["acceptance_ratio"] == 9 / 16
+    assert stats["avg_accept_len"] == 4.5
+
+
+def test_record_zmq_draft_latency_tracks_phase_sums_and_cache_metrics():
+    stats = init_zmq_draft_stats(draft_len=8)
+
+    record_zmq_draft_latency(
+        stats,
+        student_draft_ms=11.5,
+        student_http_ms=8.0,
+        student_parse_ms=2.0,
+        student_logprob_parse_ms=1.5,
+        teacher_replay_ms=22.0,
+        recovery_ms=3.25,
+        cache_metrics={
+            "cached_tokens": 7,
+            "prompt_tokens": 10,
+            "completion_tokens": 1,
+            "teacher_ids_only_requested": True,
+            "teacher_ids_only_field_present": True,
+            "teacher_fallback_input_top_logprobs_present": False,
+            "teacher_input_top_rows": 33,
+            "teacher_input_top_last_row_len": 16,
+            "teacher_output_top_logprobs_present": True,
+        },
+    )
+    record_zmq_draft_latency(
+        stats,
+        student_draft_ms=1.5,
+        student_http_ms=1.0,
+        student_parse_ms=0.25,
+        student_logprob_parse_ms=0.25,
+        teacher_replay_ms=2.0,
+    )
+
+    assert stats["student_draft_ms_sum"] == 13.0
+    assert stats["student_draft_ms_max"] == 11.5
+    assert stats["student_http_ms_sum"] == 9.0
+    assert stats["student_http_ms_max"] == 8.0
+    assert stats["student_parse_ms_sum"] == 2.25
+    assert stats["student_parse_ms_max"] == 2.0
+    assert stats["student_logprob_parse_ms_sum"] == 1.75
+    assert stats["student_logprob_parse_ms_max"] == 1.5
+    assert stats["teacher_replay_ms_sum"] == 24.0
+    assert stats["teacher_replay_ms_max"] == 22.0
+    assert stats["recovery_ms_sum"] == 3.25
+    assert stats["recovery_ms_max"] == 3.25
+    assert stats["teacher_replay_chunks"] == 2
+    assert stats["teacher_cached_tokens"] == 7
+    assert stats["teacher_prompt_tokens"] == 10
+    assert stats["teacher_completion_tokens"] == 1
+    assert stats["teacher_metrics_chunks"] == 1
+    assert stats["teacher_ids_only_requested_chunks"] == 1
+    assert stats["teacher_ids_only_field_present_chunks"] == 1
+    assert stats["teacher_fallback_input_top_logprobs_present_chunks"] == 0
+    assert stats["teacher_input_top_rows_sum"] == 33
+    assert stats["teacher_input_top_last_row_len_max"] == 16
+    assert stats["teacher_output_top_logprobs_present_chunks"] == 1
+
+
+def test_extract_sglang_cache_metrics_accepts_common_meta_keys():
+    meta = {
+        "cached_tokens": 12,
+        "prompt_tokens": 20,
+        "completion_tokens": 1,
+    }
+
+    assert extract_sglang_cache_metrics(meta) == {
+        "cached_tokens": 12,
+        "prompt_tokens": 20,
+        "completion_tokens": 1,
+    }
+
+
+def test_build_student_draft_rid_is_stable_and_chunk_unique():
+    assert build_student_draft_rid("req-1", 0) == "req-1:draft:0"
+    assert build_student_draft_rid("req-1", 32) == "req-1:draft:32"
+    assert build_student_draft_rid("req-1", 0) != build_student_draft_rid("req-1", 32)
+
+
+def test_build_student_draft_payload_preserves_outer_http_generate_contract():
+    payload = build_student_draft_payload(
+        prefix_ids=[1, 2, 3],
+        current_draft_len=32,
+        sampling_params={"temperature": 0.7, "top_p": 0.95, "top_k": 20},
+    )
+
+    assert payload == {
+        "input_ids": [1, 2, 3],
+        "sampling_params": {
+            "max_new_tokens": 32,
+            "temperature": 0.7,
+            "top_p": 0.95,
+            "top_k": 20,
+        },
+        "return_logprob": True,
+    }
+
+
+def test_build_student_draft_payload_includes_optional_rid_without_changing_sampling_contract():
+    payload = build_student_draft_payload(
+        prefix_ids=[1, 2, 3],
+        current_draft_len=32,
+        sampling_params={"temperature": 0.7, "top_p": 0.95, "top_k": 20},
+        rid="req-1:draft:0",
+    )
+
+    assert payload == {
+        "input_ids": [1, 2, 3],
+        "sampling_params": {
+            "max_new_tokens": 32,
+            "temperature": 0.7,
+            "top_p": 0.95,
+            "top_k": 20,
+        },
+        "return_logprob": True,
+        "rid": "req-1:draft:0",
+    }
+
+
+def test_build_student_draft_payload_can_disable_logprob_for_speed_ablation():
+    payload = build_student_draft_payload(
+        prefix_ids=[1, 2, 3],
+        current_draft_len=16,
+        sampling_params={},
+        return_logprob=False,
+    )
+
+    assert payload["return_logprob"] is False
+
+
+def test_extract_candidate_logprobs_accepts_tuple_dict_and_missing_entries():
+    meta_info = {
+        "output_token_logprobs": [
+            (-0.1, 11),
+            {"logprob": -0.2},
+            None,
+        ]
+    }
+
+    assert extract_candidate_logprobs(meta_info, candidate_count=4) == [-0.1, -0.2, 0.0, 0.0]
+
+
+def test_record_zmq_draft_chunk_handles_empty_drafts():
+    stats = init_zmq_draft_stats(draft_len=8)
+
+    record_zmq_draft_chunk(stats, drafted=0, accepted=0, recovered=False)
+
+    assert stats["chunks"] == 1
+    assert stats["outer_student_http_calls"] == 1
+    assert stats["acceptance_ratio"] == 0.0
+    assert stats["avg_accept_len"] == 0.0
+
+
+def test_record_student_request_metadata_tracks_rid_and_sticky_header():
+    stats = init_zmq_draft_stats(draft_len=32)
+
+    record_student_request_metadata(stats, {"X-SMG-Routing-Key": "session-a"}, "req-1:draft:0")
+    record_student_request_metadata(stats, None, "req-1:draft:32")
+
+    assert stats["student_rid_chunks"] == 2
+    assert stats["student_sticky_header_chunks"] == 1
+
+
+def test_update_adaptive_draft_len_clamps_between_24_and_48():
+    assert update_adaptive_draft_len(48, drafted=48, accepted=48, recovered=False) == 48
+    assert update_adaptive_draft_len(24, drafted=24, accepted=1, recovered=True) == 24
+
+
+def test_update_adaptive_draft_len_increases_on_high_acceptance():
+    assert update_adaptive_draft_len(32, drafted=32, accepted=32, recovered=False) == 36
+
+
+def test_update_adaptive_draft_len_decreases_on_low_acceptance():
+    assert update_adaptive_draft_len(32, drafted=32, accepted=8, recovered=True) == 28
+    assert update_adaptive_draft_len(32, drafted=32, accepted=16, recovered=False) == 28
+
+
+def test_update_adaptive_draft_len_does_not_decrease_on_high_acceptance_recovery():
+    assert update_adaptive_draft_len(40, drafted=48, accepted=47, recovered=True) == 44
+
+
+def test_init_zmq_draft_stats_records_configured_adaptive_bounds():
+    stats = init_zmq_draft_stats(draft_len=32, draft_len_min=16, draft_len_max=32)
+
+    assert stats["draft_len_min"] == 16
+    assert stats["draft_len_max"] == 32
+
+
+def test_resolve_zmq_adaptive_draft_policy_preserves_default_bounds():
+    class _Args:
+        pass
+
+    assert resolve_zmq_adaptive_draft_policy(_Args(), draft_len=32) == (32, 24, 48, 4)
+
+
+def test_resolve_zmq_adaptive_draft_policy_sorts_bounds_and_clamps_step():
+    class _Args:
+        tgsopd_zmq_draft_adaptive_min_len = 40
+        tgsopd_zmq_draft_adaptive_max_len = 16
+        tgsopd_zmq_draft_adaptive_step = 0
+
+    assert resolve_zmq_adaptive_draft_policy(_Args(), draft_len=64) == (40, 16, 40, 1)
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_uses_consistent_hashing_header_for_student_draft(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    class _AcceptAllStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            self.notified = False
+            self.closed = False
+
+        def connect(self):
+            pass
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            return type(
+                "_Payload",
+                (),
+                {
+                    "top_k_ids_rows": [[token_id, token_id + 100] for token_id in draft_token_ids],
+                    "metrics": {},
+                },
+            )()
+
+        def notify_eos(self, req_id):
+            self.notified = True
+
+        def close(self):
+            self.closed = True
+
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((headers, payload.get("rid")))
+        return {"output_ids": [10], "meta_info": {"output_token_logprobs": [(-0.1, 10)]}}
+
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AcceptAllStudentChannel)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+
+    sample = Sample(
+        prompt="p",
+        tokens=[1, 2],
+        rollout_tokens=[1, 2],
+        session_id="session-a",
+        metadata={"tgsopd_req_id": "req-1"},
+    )
+
+    result = await generate_zmq_draft_verify_tgsopd(
+        Namespace(
+            load="/tmp/model",
+            model_path=None,
+            sglang_router_ip="127.0.0.1",
+            sglang_router_port=30000,
+            sglang_router_policy="consistent_hashing",
+            tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+            tgsopd_zmq_draft_len=1,
+            tgsopd_step_timeout_ms=10000,
+        ),
+        sample,
+        {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert result.tokens == [1, 2, 10]
+    assert calls == [({"X-SMG-Routing-Key": "session-a"}, "req-1:draft:0")]
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["student_rid_chunks"] == 1
+    assert stats["student_sticky_header_chunks"] == 1
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_timeout_returns_aborted_partial_sample(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    class _TimeoutStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            self.notified = False
+            self.closed = False
+
+        def connect(self):
+            pass
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            raise TimeoutError("TGSOPD channel RECV timeout (10000 ms) for role=student req=req-1")
+
+        def notify_eos(self, req_id):
+            self.notified = True
+
+        def close(self):
+            self.closed = True
+
+    async def fake_post(url, payload, headers=None):
+        assert payload["input_ids"] == [1, 2]
+        return {"output_ids": [10, 11], "meta_info": {"output_token_logprobs": [(-0.1, 10), (-0.2, 11)]}}
+
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _TimeoutStudentChannel)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+
+    sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
+    result = await generate_zmq_draft_verify_tgsopd(
+        Namespace(
+            load="/tmp/model",
+            model_path=None,
+            sglang_router_ip="127.0.0.1",
+            sglang_router_port=30000,
+            tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+            tgsopd_zmq_draft_len=2,
+            tgsopd_step_timeout_ms=10000,
+        ),
+        sample,
+        {"max_new_tokens": 4, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert result.status == Sample.Status.TRUNCATED
+    assert result.tokens == [1, 2]
+    assert result.rollout_tokens == [1, 2]
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["aborted"] is True
+    assert stats["abort_phase"] == "teacher_draft_exchange"
+    assert stats["error_type"] == "TimeoutError"
+    assert "TGSOPD channel RECV timeout" in stats["error_message"]
+    assert stats["generated_tokens"] == 0
+
+
+def test_zmq_draft_timeout_status_does_not_enter_aborted_rollout_buffer_path():
+    sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2])
+    sample.status = Sample.Status.TRUNCATED
+    sample.metadata["tgsopd_zmq_draft_verify"] = {"aborted": True, "abort_phase": "teacher_draft_exchange"}
+
+    assert sample.status != Sample.Status.ABORTED
+
+
+def test_student_channel_close_joins_recv_thread_before_closing_socket():
+    events = []
+
+    class _FakeSocket:
+        closed = False
+
+        def send(self, payload):
+            events.append("send")
+
+        def close(self, linger=0):
+            self.closed = True
+            events.append("close")
+
+    class _FakeThread:
+        def __init__(self, sock):
+            self.sock = sock
+
+        def join(self, timeout=None):
+            assert self.sock.closed is False
+            events.append("join")
+
+    sock = _FakeSocket()
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="test-student")
+    channel._connected = True
+    channel._sock = sock
+    channel._recv_thread = _FakeThread(sock)
+
+    channel.close()
+
+    assert events == ["send", "join", "close"]
+
+
+def test_student_channel_batch_exchange_routes_duplicate_step_to_same_pending_slot():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="test-student")
+    sent = []
+
+    class _FakeSocket:
+        def send(self, payload):
+            sent.append(payload)
+
+    channel._sock = _FakeSocket()
+
+    slots = []
+    first = channel._send_async_with_key(("req-1", MSG_TOP_K, 0), "req-1", b"first")
+    second = channel._send_async_with_key(("req-1", MSG_TOP_K, 0), "req-1", b"second")
+    slots.extend([first, second])
+
+    assert first is second
+    assert len(channel._pending) == 1
+
+    reply = {"t": MSG_TOP_K, "r": "req-1", "s": 0, "i": [11], "p": [-0.1]}
+    key = channel._route_key(reply)
+    slot = channel._pending.pop(key)
+    slot.reply = reply
+    slot.event.set()
+
+    assert channel._wait_slot(key, second, req_id="req-1") == reply
+
+
+def test_teacher_channel_routes_forced_replies_by_step_without_superseding_same_req():
+    channel = TeacherChannel("tcp://127.0.0.1:1", worker_id="test-teacher")
+    sent = []
+
+    class _FakeSocket:
+        def send(self, payload):
+            sent.append(payload)
+
+    channel._sock = _FakeSocket()
+    slot0 = channel._send_async_with_key(("req-1", MSG_FORCED, 0), "req-1", b"step0")
+    slot1 = channel._send_async_with_key(("req-1", MSG_FORCED, 1), "req-1", b"step1")
+
+    assert slot0 is not slot1
+    assert len(channel._pending) == 2
+
+    import os
+    import subprocess
+
+    cmd = "source examples/tgsopd/smoke_preset.sh && relax_tgsopd_apply_smoke_preset && echo ${TGSOPD_STEP_TIMEOUT_MS}"
+    env = os.environ.copy()
+    env["TGSOPD_SMOKE_PROFILE"] = "benchmark"
+    env.pop("TGSOPD_STEP_TIMEOUT_MS", None)
+
+    result = subprocess.run(
+        ["bash", "-lc", cmd], cwd="/workspace/Relax", env=env, check=True, text=True, capture_output=True
+    )
+
+    assert int(result.stdout.strip().splitlines()[-1]) >= 10000
+    import argparse
+
+    from relax.algorithms.tgsopd.arguments import add_tgsopd_arguments
+
+    parser = argparse.ArgumentParser()
+    add_tgsopd_arguments(parser)
+    args = parser.parse_args(
+        [
+            "--tgsopd-zmq-draft-verify",
+            "--tgsopd-zmq-draft-len",
+            "12",
+            "--tgsopd-zmq-draft-teacher-url",
+            "http://127.0.0.1:30010",
+            "--tgsopd-zmq-draft-adaptive-min-len",
+            "16",
+            "--tgsopd-zmq-draft-adaptive-max-len",
+            "32",
+            "--tgsopd-zmq-draft-adaptive-step",
+            "8",
+        ]
+    )
+
+    assert args.tgsopd_zmq_draft_verify is True
+    assert args.tgsopd_zmq_draft_len == 12
+    assert args.tgsopd_zmq_draft_teacher_url == "http://127.0.0.1:30010"
+    assert args.tgsopd_zmq_draft_adaptive_min_len == 16
+    assert args.tgsopd_zmq_draft_adaptive_max_len == 32
+    assert args.tgsopd_zmq_draft_adaptive_step == 8

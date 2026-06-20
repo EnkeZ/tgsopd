@@ -14,20 +14,22 @@
 
     # sglang_engine.py: 在 _init_normal 调 launch_server_process 之前
     from relax.algorithms.tgsopd.sglang_integration import apply_tgsopd_server_args
+
     apply_tgsopd_server_args(server_args_dict, self.args, role="student")
     self.process = launch_server_process(ServerArgs(**server_args_dict))
 
     # sglang_rollout.py: 在构造完 payload 之后
     from relax.algorithms.tgsopd.sglang_integration import inject_tgsopd_payload
-    inject_tgsopd_payload(payload, sampling_params, args, sample, role="student",
-                          evaluation=evaluation)
+
+    inject_tgsopd_payload(payload, sampling_params, args, sample, role="student", evaluation=evaluation)
 """
 
 from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict
+
 
 logger = logging.getLogger(__name__)
 
@@ -67,7 +69,7 @@ def apply_tgsopd_server_args(
         SGLang scheduler 子进程（通过 ``multiprocessing.Process(spawn)``）继承到，
         然后 LP 类在 ``_get_channel()`` 时读取。
     """
-    if not getattr(args, "use_tgsopd", False) or is_tgsopd_native_mode(args):
+    if not getattr(args, "use_tgsopd", False):
         return server_args_dict
 
     endpoint = _resolve_coord_endpoint(args)
@@ -89,7 +91,8 @@ def apply_tgsopd_server_args(
 
 
 def notify_tgsopd_student_finished(args, req_id: str) -> None:
-    """After student generate completes, abort the paired teacher decode promptly."""
+    """After student generate completes, abort the paired teacher decode
+    promptly."""
     if not getattr(args, "use_tgsopd", False) or not req_id:
         return
     from relax.algorithms.tgsopd.tgsopd_utils import notify_coordinator_eos
@@ -104,9 +107,8 @@ def _build_request_id(sample, args) -> str:
     """从 Sample 构造 TGSOPD 配对 id。
 
     要求：教师和学生侧对同一个 prompt 必须用**同样的 id**。我们用
-    ``sample.metadata['tgsopd_req_id']``——由学生 / 教师 Rollout 在生成
-    Sample 时统一注入；如果还没有，则用 ``sample.session_id`` 或 sample.uid
-    作 fallback。
+    ``sample.metadata['tgsopd_req_id']``——由学生 / 教师 Rollout 在生成 Sample
+    时统一注入；如果还没有，则用 ``sample.session_id`` 或 sample.uid 作 fallback。
     """
     rid = None
     if hasattr(sample, "metadata") and isinstance(sample.metadata, dict):
@@ -132,28 +134,6 @@ def _get_tgsopd_mode(args) -> str:
 
 def is_tgsopd_legacy_mode(args) -> bool:
     return getattr(args, "use_tgsopd", False) and _get_tgsopd_mode(args) == "legacy-zmq"
-
-
-def is_tgsopd_native_mode(args) -> bool:
-    return getattr(args, "use_tgsopd", False) and _get_tgsopd_mode(args) == "native-sglang"
-
-
-def _inject_native_tgsopd_payload(payload: Dict[str, Any], args) -> Dict[str, Any]:
-    teacher_model_path = getattr(args, "tgsopd_teacher_load", None) or getattr(args, "opd_teacher_load", None)
-    if not teacher_model_path:
-        raise ValueError("native-sglang TGSOPD requires --tgsopd-teacher-load or --opd-teacher-load")
-
-    payload["tgsopd"] = {
-        "enabled": True,
-        "mode": "native_sglang",
-        "teacher_model_path": str(teacher_model_path),
-        "top_k": int(getattr(args, "tgsopd_top_k", 32)),
-        "teacher_temperature": float(getattr(args, "tgsopd_teacher_temperature", 1.0)),
-        "require_same_tokenizer": True,
-        "return_teacher_logprobs": True,
-        "return_teacher_topk": True,
-    }
-    return payload
 
 
 def inject_tgsopd_payload(
@@ -183,11 +163,6 @@ def inject_tgsopd_payload(
         return payload
     if evaluation:
         return payload
-    if is_tgsopd_native_mode(args):
-        if role != "student":
-            raise ValueError("native-sglang TGSOPD payload is only injected on the student request")
-        return _inject_native_tgsopd_payload(payload, args)
-
     req_id = _build_request_id(sample, args)
     if hasattr(sample, "metadata"):
         if sample.metadata is None:
@@ -219,9 +194,7 @@ def inject_tgsopd_payload(
         custom_params = {
             "tgsopd_req_id": req_id,
             "tgsopd_top_k": int(getattr(args, "tgsopd_top_k", 32)),
-            "tgsopd_teacher_temperature": float(
-                getattr(args, "tgsopd_teacher_temperature", 1.0)
-            ),
+            "tgsopd_teacher_temperature": float(getattr(args, "tgsopd_teacher_temperature", 1.0)),
             "eos_token_id": _get_eos_token_id(args),
         }
         # 教师 sampling 强制 greedy（配合 LP 的 forced sample）

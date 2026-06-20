@@ -134,13 +134,18 @@ class ReloadableProcessGroup(torch.distributed.ProcessGroup):
     GROUPS = {}
 
     def __init__(self, group, ranks):
+        group_rank = dist.get_rank(group)
+        group_size = dist.get_world_size(group)
         super().__init__(
-            rank=dist.get_rank(group),
-            size=dist.get_world_size(group),
+            rank=group_rank,
+            size=group_size,
         )
         self.group = group
+        self._rank = group_rank
+        self._size = group_size
+        self._name = group.name()
         self.group_info = {
-            "ranks": ranks,
+            "ranks": list(ranks),
         }
         pid = os.getpid()
         if pid not in ReloadableProcessGroup.GROUPS:
@@ -217,13 +222,13 @@ class ReloadableProcessGroup(torch.distributed.ProcessGroup):
                 ) from last_error
 
     def rank(self) -> int:
-        return self.group.rank()
+        return self._rank
 
     def size(self) -> int:
-        return self.group.size()
+        return self._size
 
     def name(self) -> str:
-        return self.group.name()
+        return self._name
 
     def shutdown(self) -> None:
         if self.group is not None:

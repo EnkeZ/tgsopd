@@ -1,284 +1,180 @@
-# TGSOPD (Teacher Guided Sample On-Policy Distillation)
+# TGSOPD（Teacher Guided Sample On-Policy Distillation）
 
-> 学生 rollout 在每一步采样时，必须从教师在相同 prefix 下的 top-K 候选 token 中根据自己的 logits 进行采样，从而同时获得：
-> - 教师信号的可靠性（学生不能采到教师认为概率极低的 token）
-> - 学生自主探索性（top-K 内仍按学生分布采样）
-> - 教师 rollout 节点的资源利用率（教师与学生 step-by-step 同步推进，KV cache 始终热）
+> 学生 rollout 在每一步采样时，只能从教师在相同 prefix 下的 top-K 候选 token 中按学生 logits 采样，从而同时保留教师约束和学生探索。
 
-## 与普通 OPD（事后教师打分）的本质差异
+## 与普通 OPD 的区别
 
-| 维度 | OPD-sglang（事后）| **TGSOPD-sglang（同步）** |
-|---|---|---|
-| 教师介入时机 | 学生完整 rollout 后，HTTP 发请求让教师"打分" | **每个 decode step 前**，教师 top-K mask 学生采样 logits |
-| 学生采样空间 | 全 vocab（自由） | **教师 top-K 内**（mode-covering 强制约束） |
-| 教师 KV cache 命中率 | 0%（每次从头 forward） | **接近 100%**（教师与学生 step-by-step 同步推进） |
-| 适用场景 | 通用蒸馏 | **解决 on-policy 分布偏置过拟合**，长 response 末端不漂移 |
+| 维度          | OPD-sglang（事后）                | TGSOPD-sglang（同步）                             |
+| ------------- | --------------------------------- | ------------------------------------------------- |
+| 教师介入时机  | 学生完整 rollout 后，请求教师打分 | 学生 decode 过程中由教师 top-K 约束采样           |
+| 学生采样空间  | 全 vocab                          | 教师 top-K 内                                     |
+| 教师 KV cache | 每次请求通常从头 forward          | 与学生同步推进，cache 保持热                      |
+| 适用场景      | 通用蒸馏                          | 降低 on-policy 分布偏置，避免长 response 末端漂移 |
 
-机制图见 [`/loukang_data/opd/OPD/RELAX_TGSOPD_DESIGN.md`](../../../opd/OPD/RELAX_TGSOPD_DESIGN.md) §2.1。
+## 当前保留的两条路径
 
----
+本目录只保留 `TGSOPD_MODE=legacy-zmq`。历史实验路径已经移除或不再作为主线维护。
 
-## TGSOPD modes
+### 1. strict per-token（兼容主线）
 
-`TGSOPD_MODE=legacy-zmq` is the default. It uses the existing ZMQ coordinator, student/teacher custom logit processors, and teacher fanout request.
-
-`TGSOPD_MODE=native-sglang` is the experimental native SGLang path. It requires `/workspace/sglang-tgsopd` and sets `PYTHONPATH=/workspace/sglang-tgsopd/python:$PYTHONPATH`. This mode skips the legacy coordinator and teacher fanout startup. During early development it may fail with a clear native-support error; it must not silently fall back to legacy behavior.
-
-### Native SGLang Engine paired decode route (M4)
-
-`TGSOPD_MODE=native-sglang` currently targets the strict paired-decode mainline. The smoke path uses the reusable SGLang Engine paired decode API from `/workspace/sglang-tgsopd/python/sglang/srt/tgsopd/engine_paired_decode.py` through Relax's custom generation hook:
-
-```text
-relax.algorithms.tgsopd.native_engine_generate.generate_native_engine_tgsopd
-```
-
-This path keeps the strict invariant: every accepted student token is sampled under the teacher top-K for the same prefix. It uses Triton/PyTorch backends first to avoid FlashInfer environment issues:
-
-```text
-attention_backend=triton
-sampling_backend=pytorch
-moe_runner_backend=triton
-fp8_gemm_runner_backend=triton
-```
-
-For large-teacher/small-student settings, teacher decode can still be the bottleneck. The future optimization direction is speculative/MTP-style TGSOPD: student drafts multiple tokens, teacher verifies a chunk, and only the accepted prefix is kept. That is not the current M4 implementation target.
-
-#### Native student draft-replay mode (experimental)
-
-`TGSOPD_MODE=native-sglang` also supports `TGSOPD_NATIVE_DECODE_MODE=student-draft-replay`. In this mode the student acts as the draft model: it generates a short candidate chunk, the teacher scores `prefix + draft` in one forced-replay prefill/logprob request, and the runner accepts the longest prefix whose tokens are in the teacher top-K. If the first rejected token appears, the rejected suffix is discarded and one strict TGSOPD recovery token is sampled from the teacher top-K.
-
-Example:
+默认路径使用 ZMQ coordinator、student/teacher custom logit processor 和 teacher fanout：
 
 ```bash
 SMOKE=1 \
-TGSOPD_MODE=native-sglang \
-TGSOPD_NATIVE_DECODE_MODE=student-draft-replay \
-TGSOPD_NATIVE_STUDENT_DRAFT_LEN=4 \
+TGSOPD_MODE=legacy-zmq \
+TGSOPD_ZMQ_DRAFT_VERIFY=0 \
 bash examples/tgsopd/start_all.sh
 ```
 
-This mode is intended to reduce teacher verification overhead for large teachers by replacing multiple teacher decode calls with one teacher prefill/scoring call per draft chunk.
+该路径在每个 decode step 进行一次学生 token / 教师 top-K 配对，语义最直接，适合作为 correctness baseline。
 
-Smoke examples:
+### 2. outer-http draft32（当前性能主线）
 
-```bash
-SMOKE=1 TGSOPD_MODE=legacy-zmq bash examples/tgsopd/start_all.sh
-SMOKE=1 TGSOPD_MODE=native-sglang bash examples/tgsopd/start_all.sh
-```
+该路径仍运行在 `legacy-zmq` 拓扑上，但把学生侧 per-token 交换改为 chunked draft/verify：学生通过 rollout SGLang router 的 `/generate` 生成 draft chunk，teacher verifier sidecar 对 chunk 做 forced replay/top-K 验证，失败时截断 Python token list，并用新 prefix 发起下一次 chunk 请求。
 
-Verify the active SGLang import path:
+推荐配置：
 
 ```bash
-PYTHONPATH=/workspace/sglang-tgsopd/python:$PYTHONPATH python - <<'PY'
-import sglang
-print(sglang.__file__)
-print(getattr(sglang, '__version__', None))
-PY
-```
-
----
-
-## 🚀 推荐用法：一行命令启动（默认）
-
-```bash
-cd /root/Relax
+SMOKE=1 \
+TGSOPD_MODE=legacy-zmq \
+TGSOPD_ZMQ_DRAFT_VERIFY=1 \
+TGSOPD_ZMQ_DRAFT_MODE=outer-http \
+TGSOPD_ZMQ_DRAFT_LEN=32 \
+SGLANG_ROUTER_POLICY=consistent_hashing \
+TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY=0 \
+TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY=1 \
+TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY=0 \
 bash examples/tgsopd/start_all.sh
 ```
 
-**就这么简单。** [`start_all.sh`](start_all.sh) 会：
-1. 检查模型 / 数据集路径是否存在（缺啥提示啥）
-2. 显示后台日志位置
-3. 调用 [`run-qwen3-1p7B-tgsopd-sglang.sh`](run-qwen3-1p7B-tgsopd-sglang.sh)，它会**自动后台启动**协调器 + 教师 SGLang server，不用手动开多个 Terminal。
+关键点：
 
-### 自定义模型路径
+- `TGSOPD_ZMQ_DRAFT_MODE` 只支持 `outer-http`。
+- `SGLANG_ROUTER_POLICY=consistent_hashing` 用于提升 chunk 请求 sticky routing 命中率。
+- `TGSOPD_ZMQ_DRAFT_LEN=32` 是当前推荐的固定 draft 长度。
+- teacher verifier sidecar 由启动脚本自动拉起；重新启动前会清理 stale verifier，避免旧 verifier 抢 draft pull 导致 step0 timeout。
 
-默认模型/数据都在 `/root` 下（容器镜像约定）。如果路径不一样，用环境变量覆盖：
+## 一键启动
 
 ```bash
-MODEL_DIR=/loukang_data/opd/checkpoints \
-TEACHER_MODEL=/loukang_data/opd/checkpoints/lllyx/Qwen3-4B-Base-GRPO \
-STUDENT_MODEL=/loukang_data/opd/checkpoints/lllyx/Qwen3-1.7B-SFT \
-PROMPT_SET=/loukang_data/datasets/dapo-math-17k.jsonl \
-    bash examples/tgsopd/start_all.sh
+cd /workspace/Relax
+bash examples/tgsopd/start_all.sh
 ```
 
-### 后台日志位置
+`start_all.sh` 会完成：
 
-| 进程 | 日志路径 |
-|---|---|
-| TGSOPD 协调器 | `/tmp/tgsopd_coord_<时间戳>.log` |
-| 教师 SGLang server | `/tmp/tgsopd_teacher_<时间戳>.log` |
-| Relax 训练 | `qwen3-1.7B-tgsopd-<时间戳>.log`（前台输出 + tee） |
+1. 检查模型、数据和 Megatron-LM 路径。
+2. 解析 Ray / coordinator / teacher / Serve 端口。
+3. 清理上一轮残留 Ray Serve、coordinator、teacher、SGLang 进程。
+4. 启动 coordinator、teacher SGLang server，以及训练 job。
 
-实时观察：
+常用 smoke：
+
 ```bash
-tail -f /tmp/tgsopd_coord_*.log    # 协调器：每 5 秒打 paired_steps / aborts / active_requests
-tail -f /tmp/tgsopd_teacher_*.log  # 教师 SGLang server 启动 + 处理请求日志
+SMOKE=1 bash examples/tgsopd/start_all.sh
+SMOKE=1 SGLANG_ATTENTION_BACKEND=fa3 bash examples/tgsopd/start_all.sh
+SMOKE=1 MAX_RESP_LENGTH=128 bash examples/tgsopd/start_all.sh
 ```
 
-### 关键环境变量（可选覆盖）
+## 常用环境变量
+
+| 变量                      | 作用                                                       |
+| ------------------------- | ---------------------------------------------------------- |
+| `STUDENT_MODEL`           | 学生模型路径                                               |
+| `TEACHER_MODEL`           | 教师模型路径                                               |
+| `PROMPT_SET`              | 训练 prompt 数据                                           |
+| `EVAL_PROMPT_SET`         | eval prompt 数据                                           |
+| `NUM_GPUS`                | Ray 本地 GPU 总数                                          |
+| `STUDENT_GPUS`            | 学生 actor/rollout 使用 GPU 数                             |
+| `TEACHER_GPU_ID`          | 教师 SGLang server 使用 GPU                                |
+| `TEACHER_PORT`            | 教师 SGLang server 端口                                    |
+| `TGSOPD_COORD_PORT`       | coordinator 端口                                           |
+| `TGSOPD_COORD_ENDPOINT`   | coordinator advertise endpoint                             |
+| `TGSOPD_STEP_TIMEOUT_MS`  | 单步 ZMQ exchange 超时                                     |
+| `TGSOPD_ZMQ_DRAFT_VERIFY` | 是否启用 outer-http draft/verify                           |
+| `TGSOPD_ZMQ_DRAFT_LEN`    | draft chunk 长度                                           |
+| `SGLANG_ROUTER_POLICY`    | SGLang router policy，draft path 推荐 `consistent_hashing` |
+
+示例：
 
 ```bash
-# 教师 SGLang 配置
-TEACHER_MODEL=/path/to/teacher TEACHER_PORT=30010 TEACHER_TP=2 \
-    bash examples/tgsopd/run-qwen3-1p7B-tgsopd-sglang.sh
-
-# 协调器 endpoint
-TGSOPD_COORD_ENDPOINT=tcp://0.0.0.0:5555 \
-    bash examples/tgsopd/run-qwen3-1p7B-tgsopd-sglang.sh
+MODEL_DIR=/workspace \
+STUDENT_MODEL=/workspace/Qwen3-1.7B-Base \
+TEACHER_MODEL=/workspace/JustRL-DeepSeek-1.5B \
+PROMPT_SET=/workspace/dapo-math-17k/dapo-math-17k.jsonl \
+SMOKE=1 \
+bash examples/tgsopd/start_all.sh
 ```
 
----
+## 日志
 
-## 🛠️ 调试模式：手动外部启动协调器 / 教师（可选）
-
-> ⚠️ **如果你只是想跑训练，请走"推荐用法"，不要看这一节。**
->
-> 这一节只适用于"我想前台看协调器实时配对日志 / 我要调试某个 SGLang 异常"等开发场景。
-
-### 问题背景
-
-[`scripts/entrypoint/local.sh:44-53`](../../scripts/entrypoint/local.sh:44-53) 在 source 时会无差别清理所有 ray / python / sglang 进程：
+默认日志目录由 `TGSOPD_LOG_DIR` 控制，通常为 `${MODEL_DIR}/logs/tgsopd`。
 
 ```bash
-pkill -9 sglang
-ray stop --force
-pkill -9 ray
-pkill -9 python
+tail -f ${TGSOPD_LOG_DIR}/tgsopd_coord_*.log
+tail -f ${TGSOPD_LOG_DIR}/tgsopd_teacher_*.log
+tail -f ${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-*.log
 ```
 
-→ 如果你在 Terminal 1+2 手动启了协调器 / 教师 SGLang，再在 Terminal 3 跑训练脚本，**这两个会被 kill 掉、ray 会被重启**。
+健康信号：
 
-### 解决方案：`KEEP_EXTERNAL_PROCESSES=1`
+- coordinator 的 `paired_steps` 持续增长。
+- `active_requests` 接近当前 rollout batch。
+- outer-http draft path 日志中出现 `[TGSOPD][zmq-draft]` summary，且 `sticky_header_chunks` 与 `outer_student_http_calls` 口径一致。
+- 不应持续出现 `batch_exchange timeout`、`ABORT` 或 step0 timeout。
 
-设置这个环境变量，跳过 `local.sh` 的清理与 ray 启动：
+## 调试模式：外部启动 coordinator / teacher
 
-**Terminal 1（前台跑协调器）**：
+如果需要手动调试 helper 进程，可设置：
+
 ```bash
-cd /root/Relax
-/usr/bin/python3 examples/tgsopd/start_coordinator.py \
-    --endpoint ipc:///tmp/tgsopd.sock
-```
-
-**Terminal 2（前台跑教师 SGLang server）**：
-```bash
-TGSOPD_COORD_ENDPOINT=ipc:///tmp/tgsopd.sock \
-TGSOPD_ROLE=teacher \
-/usr/bin/python3 -m sglang.launch_server \
-    --model-path /root/Qwen3-4B \
-    --enable-custom-logit-processor \
-    --tp-size 2 \
-    --port 30010 \
-    --mem-fraction-static 0.6
-```
-
-**Terminal 3（必须自己先启 ray，然后跑训练）**：
-```bash
-ray start --head --num-gpus 8 --disable-usage-stats \
-    --dashboard-host=0.0.0.0 --dashboard-port=8265
-
-cd /root/Relax
 KEEP_EXTERNAL_PROCESSES=1 \
 SKIP_AUTO_COORDINATOR=1 \
 SKIP_AUTO_TEACHER=1 \
-TGSOPD_COORD_ENDPOINT=ipc:///tmp/tgsopd.sock \
-TEACHER_PORT=30010 \
-    bash examples/tgsopd/run-qwen3-1p7B-tgsopd-sglang.sh
+bash examples/tgsopd/start_all.sh
 ```
 
-> `KEEP_EXTERNAL_PROCESSES=1` 会让训练脚本跳过 source `local.sh`（不 pkill、不重启 ray）；
-> `SKIP_AUTO_COORDINATOR=1` / `SKIP_AUTO_TEACHER=1` 防止脚本再次后台启动（避免重复）。
-
----
-
-## 关键参数说明
-
-| 参数 | 说明 |
-|---|---|
-| `--use-tgsopd` | 总开关 |
-| `--tgsopd-top-k 32` | 教师 top-K 候选集大小（学生采样空间） |
-| `--tgsopd-coord-endpoint` | ZMQ ROUTER endpoint（教师/学生/协调器三方一致） |
-| `--tgsopd-teacher-router-url` | 教师 SGLang router base URL |
-| `--tgsopd-teacher-temperature 1.0` | 教师 logits 温度（影响 top-K 划分） |
-| `--tgsopd-step-timeout-ms 30000` | 单步同步超时（兜底为强制 EOS） |
-| `--opd-kl-coef 1.0` | **复用 OPD KL loss**：教师 logprob 写到 `sample.teacher_log_probs` 后由 `apply_opd_kl_to_advantages` 算 KL |
-| `--opd-log-prob-top-k 32` | 应与 `--tgsopd-top-k` 一致 |
-
----
-
-## 监控指标
-
-启动后看几个关键指标：
-
-| 指标 | 健康范围 | 异常对策 |
-|---|---|---|
-| `tgsopd_coord/paired_steps` | 累计单调上升 | 不增 → 协调器死锁 / endpoint 错 |
-| `tgsopd_coord/aborts` | 应 ≈ 已完成 request 数 | 远超 paired_steps → 教师 hang，加 GPU/TP |
-| `tgsopd_coord/active_requests` | 稳态 ≈ batch_size | 持续走高 → 教师跟不上 |
-| `actor/entropy` | 缓慢下降 | 断崖式下跌 → 学生 collapse |
-| `val-topk/overlap_ratio` | 应 → 1.0 | 长期偏低 → 教师/学生 tokenizer 不一致 |
-| `critic/rewards/mean` | 缓慢下降到平稳 | 持续涨且 val-acc 下降 → 过拟合 |
-
-详细解读见 [`TGSOPD_METRICS.md`](../../../opd/OPD/TGSOPD_METRICS.md)。
-
----
-
-## 与现有 OPD-sglang 的代码复用关系
-
-| 模块 | OPD-sglang | TGSOPD-sglang | 复用程度 |
-|---|---|---|---|
-| 教师 SGLang server 启动 | 训练脚本内 `nohup` 启 | 同（脚本内 auto-launch） | 100% |
-| 学生 SGLang server 启动 | Relax 自动 | 同（加 LP hook）| 改 1 行 |
-| 教师 logprob 拿取 | 学生 rollout 完后 HTTP fetch | **fanout 并发拿** | 改 1 处 generate |
-| `teacher_log_probs` 字段 | `sample.teacher_log_probs` | 同（fanout 自动写入） | 100% |
-| OPD KL loss | `apply_opd_kl_to_advantages` | **直接复用** | 100% |
-
----
-
-## 调试技巧
-
-### 1. 协调器无 stats 变化（paired_steps 不增）
-
-可能原因：
-- env var `TGSOPD_COORD_ENDPOINT` 没传到 SGLang 子进程
-- 教师 server 启动时漏了 `--enable-custom-logit-processor`
-- 学生 / 教师 endpoint 不一致
-
-调试：
-```bash
-tail -f /tmp/tgsopd_coord_*.log
-# 应该看到 "HELLO from <identity> role=student" 和 "role=teacher" 两次
-# 5 秒一次的 stats 行里 workers 字段应该有 stu_* 和 tch_* 两类 entry
-```
-
-### 2. `paired_steps` 增长但 `val-acc` 不变
-
-可能是 `extract_teacher_data_to_sample` 没拿到 `input_token_logprobs`，触发 fallback。
-看 `sample.metadata['tgsopd_teacher_fallback']`，或者训练日志里 `[TGSOPD][fanout] teacher data fallback: ...` warning。
-
-### 3. 训练慢 / `wait_prev_gen` 高
-
-教师 forward 太慢（教师模型太大 / TP 太小）。增大 `TEACHER_TP` 或减小教师模型。
-fanout 并发本身基本不增加学生 rollout 耗时（asyncio.gather）。
-
-### 4. 重跑前清理残留进程
+手动 coordinator 示例：
 
 ```bash
-pkill -9 -f start_coordinator.py
-pkill -9 -f "sglang.launch_server.*30010"
-ray stop --force
+/usr/bin/python3 examples/tgsopd/start_coordinator.py \
+    --endpoint tcp://0.0.0.0:29555
 ```
 
----
+手动 teacher SGLang 示例：
 
-## 实施进度（Step 1-5）
+```bash
+TGSOPD_COORD_ENDPOINT=tcp://127.0.0.1:29555 \
+TGSOPD_ROLE=teacher \
+/usr/bin/python3 -m sglang.launch_server \
+    --model-path /workspace/JustRL-DeepSeek-1.5B \
+    --enable-custom-logit-processor \
+    --tp-size 1 \
+    --port 30010
+```
 
-| Step | 内容 | 状态 |
-|---|---|---|
-| 1 | 协调器 + 通信通道（[`relax/algorithms/tgsopd/coordinator.py`](../../relax/algorithms/tgsopd/coordinator.py)，[`channel.py`](../../relax/algorithms/tgsopd/channel.py)） | ✅ |
-| 2 | 学生 / 教师 SGLang `CustomLogitProcessor`（[`student_logit_processor.py`](../../relax/algorithms/tgsopd/student_logit_processor.py)，[`teacher_logit_processor.py`](../../relax/algorithms/tgsopd/teacher_logit_processor.py)） | ✅ |
-| 3 | SGLang server 启动 hook + 学生 Rollout payload 注入（[`sglang_integration.py`](../../relax/algorithms/tgsopd/sglang_integration.py)） | ✅ |
-| 4 | 教师 fanout 集成（[`teacher_fanout.py`](../../relax/algorithms/tgsopd/teacher_fanout.py)） | ✅ |
-| 5 | 端到端启动脚本 + KL loss 复用（本目录） | ✅ |
-| 4.5 | 托管式 TeacherRollout component（可选优化） | TODO |
-| 6 | 监控指标完善 + 调参 | TODO |
+## Profiling
+
+legacy LP profiling 默认关闭，可按需开启：
+
+```bash
+TGSOPD_LEGACY_LP_PROFILE_INTERVAL=100 \
+SMOKE=1 TGSOPD_MODE=legacy-zmq bash examples/tgsopd/start_all.sh
+```
+
+这会打印：
+
+- `[TGSOPD][student-lp][profile]`：row collection、ZMQ wait、top-K mask 时间。
+- `[TGSOPD][teacher-lp][profile]`：teacher `log_softmax/topk/cpu().tolist()`、ZMQ exchange、forced-logit rewrite 时间。
+
+## Lifecycle/offload opt-ins
+
+outer-http draft32 当前推荐叠加以下 opt-in 来减少 process group lifecycle 开销：
+
+```bash
+TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY=0
+TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY=1
+TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY=0
+```
+
+这些 opt-in 只应在 `use_tgsopd && tgsopd_mode == legacy-zmq` 下生效，不改变普通训练默认行为。`delay=0` 表示仍执行 destroy，只跳过额外 post-destroy sleep；不要跳过 update 阶段的 destroy 本身。

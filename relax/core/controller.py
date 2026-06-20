@@ -120,8 +120,9 @@ class Controller:
         """Deploy the MetricsService as a lightweight Ray Serve deployment.
 
         The metrics service runs on CPU only, collecting and forwarding metrics
-        to configured backends (TensorBoard, W&B, ClearML, SwanLab). It must be deployed
-        before other services so they can connect to it during initialization.
+        to configured backends (TensorBoard, W&B, ClearML, SwanLab). It must be
+        deployed before other services so they can connect to it during
+        initialization.
         """
         from relax.utils.metrics.service import MetricsService
 

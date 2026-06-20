@@ -26,8 +26,8 @@ if _telemetry_hook:
 from relax.core.controller import Controller  # noqa: E402
 from relax.utils.arguments import parse_args  # noqa: E402
 from relax.utils.logging_utils import get_logger  # noqa: E402
-from relax.utils.metrics.adapters.swanlab import finish_swanlab
-from relax.utils.tracking_utils import finish_metrics_service, init_tracking
+from relax.utils.metrics.adapters.swanlab import finish_swanlab  # noqa: E402
+from relax.utils.tracking_utils import finish_metrics_service, init_tracking  # noqa: E402
 from relax.utils.utils import post_process_env, set_serve_port  # noqa: E402
 
 

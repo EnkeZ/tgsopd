@@ -258,7 +258,8 @@ class MegatronTrainRayActor(TrainRayActor):
     def sleep(self) -> None:
         assert self.args.offload_train
 
-        clear_memory(clear_host_memory=True)
+        with timer("sleep_clear_memory_before_offload"):
+            clear_memory(clear_host_memory=True)
         print_memory("before offload model")
         # In disaggregate PPO (use_critic + not colocate), the actor's NCCL
         # weight-sync groups to rollout engines do not survive a sleep, so we
@@ -272,10 +273,17 @@ class MegatronTrainRayActor(TrainRayActor):
             and hasattr(self.weight_updater, "disconnect_rollout_engines")
         ):
             self.weight_updater.disconnect_rollout_engines()
-        destroy_process_groups()
+        destroy_process_groups_kwargs = {}
+        if getattr(self.args, "use_tgsopd", False) and getattr(self.args, "tgsopd_mode", None) == "legacy-zmq":
+            destroy_delay = os.environ.get("TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY")
+            if destroy_delay is not None:
+                destroy_process_groups_kwargs["post_destroy_delay"] = max(0.0, float(destroy_delay))
+        with timer("sleep_destroy_process_groups"):
+            destroy_process_groups(**destroy_process_groups_kwargs)
 
         if self._torch_memory_saver_enabled:
-            torch_memory_saver.pause()
+            with timer("sleep_torch_memory_saver_pause"):
+                torch_memory_saver.pause()
 
         print_memory("after offload model")
 
@@ -285,10 +293,21 @@ class MegatronTrainRayActor(TrainRayActor):
         print_memory("before wake_up model")
 
         if self._torch_memory_saver_enabled:
-            torch_memory_saver.resume()
+            with timer("wake_up_torch_memory_saver_resume"):
+                torch_memory_saver.resume()
 
-        clear_memory()
-        reload_process_groups(timeout_minutes=self.args.distributed_timeout_minutes)
+        skip_wake_up_clear_memory = bool(
+            getattr(self.args, "use_tgsopd", False)
+            and getattr(self.args, "tgsopd_mode", None) == "legacy-zmq"
+            and os.environ.get("TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY", "0") == "1"
+        )
+        if skip_wake_up_clear_memory:
+            logger.warning("[TGSOPD] skip wake_up clear_memory by opt-in env gate")
+        else:
+            with timer("wake_up_clear_memory"):
+                clear_memory()
+        with timer("wake_up_reload_process_groups"):
+            reload_process_groups(timeout_minutes=self.args.distributed_timeout_minutes)
         print_memory("after wake_up model")
 
     def _switch_model(self, target_tag: str) -> None:
@@ -408,7 +427,8 @@ class MegatronTrainRayActor(TrainRayActor):
             ray.get(self.genrm_manager.offload.remote())
 
         if self.args.offload_train:
-            self.wake_up()
+            with inverse_timer("train_wait"):
+                self.wake_up()
 
         if self.args.debug_train_only:
             logger.info(f"start to get rollout_id: {rollout_id} data from transfer queue for debug with mcore.")
@@ -573,6 +593,14 @@ class MegatronTrainRayActor(TrainRayActor):
 
             self.prof.step(rollout_id=rollout_id)
 
+        # ``inverse_timer("train_wait")`` restarts the wait timer when the train
+        # block exits. Stop and drop that immediate post-train interval here so
+        # sleep/update_weights are reported only by their own timers. Keep the
+        # accumulated pre-train wait so log_perf_data can report it below.
+        train_wait_elapsed = Timer().timers.get("train_wait", 0.0)
+        Timer().end("train_wait")
+        Timer().timers["train_wait"] = train_wait_elapsed
+
         train_dump_utils.save_debug_train_data(
             self.args, rollout_id=rollout_id, rollout_data=rollout_data, tokenizer=self.tokenizer
         )
@@ -601,7 +629,6 @@ class MegatronTrainRayActor(TrainRayActor):
         )
         all_total_lengths = sum(all_total_lengths, [])  # flatten
         Timer().seq_lens = all_total_lengths
-        log_perf_data(rollout_id, self.args)
         is_train_done = (rollout_id + 1) == self.args.num_rollout
         if self.args.save is not None and (
             self.args.rotate_ckpt
@@ -612,6 +639,7 @@ class MegatronTrainRayActor(TrainRayActor):
         if self.args.offload_train:
             self.sleep()
         self.update_weights()
+        log_perf_data(rollout_id, self.args)
         tracking_utils.flush_metrics(self.args, compute_rollout_step(self.args, rollout_id))
         dist.barrier(group=get_gloo_group())
         if dist.get_rank() == 0:
@@ -628,6 +656,8 @@ class MegatronTrainRayActor(TrainRayActor):
         # races with eval and tears down the SGLang engines mid-flight.
         if is_train_done:
             self._wait_for_previous_eval()
+
+        Timer().start("train_wait")
 
     def compute_ref_log_prob(self, rollout_id: int) -> None:
         if self.args.use_routing_replay:
@@ -1061,25 +1091,28 @@ class MegatronTrainRayActor(TrainRayActor):
             # SGLang's resume_memory_occupation tries to reclaim GPU memory.
             # Without this, rank 0 may trigger SGLang resume while other ranks
             # still hold GPU memory, causing cuMemCreate OOM in SGLang schedulers.
-            dist.barrier(group=get_gloo_group())
+            with timer("update_weights_pre_onload_barrier"):
+                dist.barrier(group=get_gloo_group())
 
         if self.args.offload_rollout and dist.get_rank() == 0:
             # Onload rollout (weights) and genrm (KV resume only — genrm has no NCCL
             # weight sync since the reward model is static) in parallel so both engines
             # come back together before the next rollout step.
-            onload_handles = [self.rollout_manager.onload_weights.remote()]
-            if self.genrm_manager is not None:
-                onload_handles.append(self.genrm_manager.onload.remote())
-            ray.get(onload_handles)
+            with timer("rollout_onload_weights"):
+                onload_handles = [self.rollout_manager.onload_weights.remote()]
+                if self.genrm_manager is not None:
+                    onload_handles.append(self.genrm_manager.onload.remote())
+                ray.get(onload_handles)
 
         if self.args.use_fault_tolerance:
             if dist.get_rank() == 0:
                 ray.get(self.rollout_manager.recover_rollout_engines.remote())
             dist.barrier(group=get_gloo_group())
 
-        rollout_engines, rollout_engine_lock, num_new_engines, engine_gpu_counts, engine_gpu_offsets = ray.get(
-            self.rollout_manager.get_rollout_engines_and_lock.remote()
-        )
+        with timer("update_weights_get_rollout_engines"):
+            rollout_engines, rollout_engine_lock, num_new_engines, engine_gpu_counts, engine_gpu_offsets = ray.get(
+                self.rollout_manager.get_rollout_engines_and_lock.remote()
+            )
 
         # Disaggregate PPO tears down the actor↔rollout NCCL groups on sleep(),
         # so we must wake_up() fully (not just reload_process_groups) and force
@@ -1087,29 +1120,33 @@ class MegatronTrainRayActor(TrainRayActor):
         reconnect_rollout_engines = self.args.offload_train and self.args.use_critic and not self.args.colocate
 
         if reconnect_rollout_engines:
-            self.wake_up()
+            with timer("weight_sync_reconnect"):
+                self.wake_up()
         elif self.args.offload_train:
-            reload_process_groups(timeout_minutes=self.args.distributed_timeout_minutes)
+            with timer("weight_sync_reconnect"):
+                reload_process_groups(timeout_minutes=self.args.distributed_timeout_minutes)
 
         if num_new_engines > 0 or reconnect_rollout_engines:
-            self.weight_updater.connect_rollout_engines(
-                rollout_engines,
-                rollout_engine_lock,
-                engine_gpu_counts=engine_gpu_counts,
-                engine_gpu_offsets=engine_gpu_offsets,
-            )
-            dist.barrier(group=get_gloo_group())
-            if dist.get_rank() == 0:
-                ray.get(self.rollout_manager.clear_num_new_engines.remote())
+            with timer("weight_sync_reconnect"):
+                self.weight_updater.connect_rollout_engines(
+                    rollout_engines,
+                    rollout_engine_lock,
+                    engine_gpu_counts=engine_gpu_counts,
+                    engine_gpu_offsets=engine_gpu_offsets,
+                )
+                dist.barrier(group=get_gloo_group())
+                if dist.get_rank() == 0:
+                    ray.get(self.rollout_manager.clear_num_new_engines.remote())
 
         with (
             torch_memory_saver.disable()
             if self.args.offload_train and self._torch_memory_saver_enabled
             else nullcontext()
         ):
-            print_memory("before update_weights")
-            self.weight_updater.update_weights()
-            print_memory("after update_weights")
+            with timer("update_weights_core"):
+                print_memory("before update_weights")
+                self.weight_updater.update_weights()
+                print_memory("after update_weights")
 
             if self.args.ci_test and len(rollout_engines) > 0:
                 engine = random.choice(rollout_engines)
@@ -1132,10 +1169,17 @@ class MegatronTrainRayActor(TrainRayActor):
         if reconnect_rollout_engines:
             self.sleep()
         elif self.args.offload_train:
-            destroy_process_groups()
+            destroy_process_groups_kwargs = {}
+            if getattr(self.args, "use_tgsopd", False) and getattr(self.args, "tgsopd_mode", None) == "legacy-zmq":
+                destroy_delay = os.environ.get("TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY")
+                if destroy_delay is not None:
+                    destroy_process_groups_kwargs["post_destroy_delay"] = max(0.0, float(destroy_delay))
+            with timer("update_weights_destroy_process_groups"):
+                destroy_process_groups(**destroy_process_groups_kwargs)
 
         if self.args.offload_rollout and dist.get_rank() == 0:
-            ray.get(self.rollout_manager.onload_kv.remote())
+            with timer("rollout_onload_kv"):
+                ray.get(self.rollout_manager.onload_kv.remote())
 
     @timer("wait update_weights_fully_async")
     def _check_services_health(self) -> tuple[bool, bool]:

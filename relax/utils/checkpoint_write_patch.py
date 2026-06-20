@@ -229,9 +229,9 @@ def patch_checkpoint_write():
 def _patch_write_preloaded_data_parallel():
     """Patch parallel bucket writer when the legacy fork-based API is present.
 
-    Newer Megatron builds expose ``write_preloaded_data_multithread`` instead of
-    ``write_preloaded_data_multiproc`` and already use threads, so no patch is
-    needed there.
+    Newer Megatron builds expose ``write_preloaded_data_multithread`` instead
+    of ``write_preloaded_data_multiproc`` and already use threads, so no patch
+    is needed there.
     """
     from megatron.core.dist_checkpointing.strategies.filesystem_async import FileSystemWriterAsync
 
@@ -242,10 +242,7 @@ def _patch_write_preloaded_data_parallel():
                 "skipping legacy multiproc patch"
             )
         else:
-            logger.warning(
-                "FileSystemWriterAsync has no known parallel write method; "
-                "skipping bucket-writer patch"
-            )
+            logger.warning("FileSystemWriterAsync has no known parallel write method; skipping bucket-writer patch")
         return
 
     # Legacy Megatron: ``write_preloaded_data_multiproc`` forks child processes.

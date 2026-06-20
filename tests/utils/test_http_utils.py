@@ -7,7 +7,21 @@ import asyncio
 import httpx
 import pytest
 
-from relax.utils.http_utils import _post
+from relax.utils.http_utils import _post, build_http_client_limits_kwargs
+
+
+def test_build_http_client_limits_kwargs_matches_concurrency_for_keepalive():
+    assert build_http_client_limits_kwargs(8) == {
+        "max_connections": 8,
+        "max_keepalive_connections": 8,
+    }
+
+
+def test_build_http_client_limits_kwargs_clamps_to_one():
+    assert build_http_client_limits_kwargs(0) == {
+        "max_connections": 1,
+        "max_keepalive_connections": 1,
+    }
 
 
 class _StubClient:

@@ -1519,32 +1519,46 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
         def add_swanlab_arguments(parser):
             parser.add_argument("--use-swanlab", action="store_true", default=False)
             parser.add_argument(
-                "--swanlab-project", type=str, default=None,
+                "--swanlab-project",
+                type=str,
+                default=None,
                 help="SwanLab project 名称（缺省复用 --tb-project-name）",
             )
             parser.add_argument(
-                "--swanlab-experiment-name", type=str, default=None,
+                "--swanlab-experiment-name",
+                type=str,
+                default=None,
                 help="SwanLab experiment 名称（缺省复用 --tb-experiment-name）",
             )
             parser.add_argument(
-                "--swanlab-api-key", type=str, default=None,
+                "--swanlab-api-key",
+                type=str,
+                default=None,
                 help="SwanLab API key（也可通过 SWANLAB_API_KEY 环境变量）",
             )
             parser.add_argument(
-                "--swanlab-mode", type=str, default=None,
+                "--swanlab-mode",
+                type=str,
+                default=None,
                 choices=[None, "cloud", "local", "disabled", "offline"],
                 help="SwanLab 运行模式：cloud（默认上传云端）/local/disabled/offline",
             )
             parser.add_argument(
-                "--swanlab-workspace", type=str, default=None,
+                "--swanlab-workspace",
+                type=str,
+                default=None,
                 help="SwanLab 工作空间（组织）名称（个人账户可不填）",
             )
             parser.add_argument(
-                "--swanlab-description", type=str, default=None,
+                "--swanlab-description",
+                type=str,
+                default=None,
                 help="SwanLab 实验描述",
             )
             parser.add_argument(
-                "--swanlab-logdir", type=str, default=None,
+                "--swanlab-logdir",
+                type=str,
+                default=None,
                 help="SwanLab 本地日志目录（缺省 ./swanlog）",
             )
             return parser
@@ -2000,6 +2014,7 @@ def get_slime_extra_args_provider(add_custom_arguments=None):
         parser = add_on_policy_distillation_arguments(parser)
         # TGSOPD (Teacher Guided Sample OPD)：在 OPD 之后注册，可与 OPD 互补
         from relax.algorithms.tgsopd.arguments import add_tgsopd_arguments
+
         parser = add_tgsopd_arguments(parser)
         parser = add_wandb_arguments(parser)
         parser = add_tensorboard_arguments(parser)

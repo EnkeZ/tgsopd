@@ -13,6 +13,7 @@ relax_tgsopd_apply_smoke_preset() {
     local _cli_backend="${SGLANG_ATTENTION_BACKEND:-}"
     local _cli_max_resp="${MAX_RESP_LENGTH:-}"
     local _cli_num_rollout="${NUM_ROLLOUT:-}"
+    local _smoke_profile="${TGSOPD_SMOKE_PROFILE:-fast}"
 
     export SMOKE=1
     export SKIP_ALL_EVAL=1
@@ -27,6 +28,23 @@ relax_tgsopd_apply_smoke_preset() {
     export N_SAMPLES_PER_PROMPT=1
     export MAX_RESP_LENGTH=64
     export NUM_ROLLOUT=1
+    if [ "${_smoke_profile}" = "concurrency" ]; then
+        export MINI_BATCH_SIZE=4
+        export GLOBAL_BATCH_SIZE=4
+        export N_SAMPLES_PER_PROMPT=1
+        export MAX_RESP_LENGTH=128
+        export NUM_ROLLOUT=4
+    elif [ "${_smoke_profile}" = "benchmark" ]; then
+        export NUM_GPUS=4
+        export STUDENT_GPUS=3
+        export TEACHER_GPU_ID=3
+        export MINI_BATCH_SIZE=6
+        export GLOBAL_BATCH_SIZE=6
+        export N_SAMPLES_PER_PROMPT=1
+        export MAX_RESP_LENGTH=256
+        export NUM_ROLLOUT=6
+        export TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-10000}"
+    fi
     export SWANLAB_RUN_SUFFIX="${SWANLAB_RUN_SUFFIX:-smoke}"
     export TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-3000}"
 
@@ -58,23 +76,13 @@ relax_tgsopd_apply_smoke_preset() {
 relax_tgsopd_validate_mode() {
     export TGSOPD_MODE="${TGSOPD_MODE:-legacy-zmq}"
     case "${TGSOPD_MODE}" in
-        legacy-zmq|native-sglang)
+        legacy-zmq)
             ;;
         *)
-            echo "ERROR: invalid TGSOPD_MODE=${TGSOPD_MODE}; expected legacy-zmq or native-sglang"
+            echo "ERROR: invalid TGSOPD_MODE=${TGSOPD_MODE}; expected legacy-zmq"
             return 1
             ;;
     esac
-    if [ "${TGSOPD_MODE}" = "native-sglang" ]; then
-        export CUSTOM_GENERATE_FUNCTION_PATH="relax.algorithms.tgsopd.native_engine_generate.generate_native_engine_tgsopd"
-        # Ensure Ray workers import SGLang from the tgsopd checkout.
-        export PYTHONPATH="/workspace/sglang-tgsopd/python:${PYTHONPATH:-}"
-        export FLASHINFER_DISABLE_VERSION_CHECK="${FLASHINFER_DISABLE_VERSION_CHECK:-1}"
-        # We have 8 free GPUs; the native actor needs one outside the placement group.
-        export NUM_GPUS=8
-        export TGSOPD_NATIVE_DECODE_MODE="${TGSOPD_NATIVE_DECODE_MODE:-strict}"
-        export TGSOPD_NATIVE_STUDENT_DRAFT_LEN="${TGSOPD_NATIVE_STUDENT_DRAFT_LEN:-4}"
-    fi
 }
 
 relax_tgsopd_smoke_validate() {
@@ -83,12 +91,16 @@ relax_tgsopd_smoke_validate() {
 
     local train_iters
     train_iters=$(( NUM_ROLLOUT * MINI_BATCH_SIZE * N_SAMPLES_PER_PROMPT / GLOBAL_BATCH_SIZE ))
-    echo "[TGSOPD][SMOKE] student_gpus=${STUDENT_GPUS} rbs=${MINI_BATCH_SIZE} gbs=${GLOBAL_BATCH_SIZE} num_rollout=${NUM_ROLLOUT} max_resp=${MAX_RESP_LENGTH} backend=${SGLANG_ATTENTION_BACKEND} train_iters=${train_iters}"
+    echo "[TGSOPD][SMOKE] profile=${TGSOPD_SMOKE_PROFILE:-fast} student_gpus=${STUDENT_GPUS} rbs=${MINI_BATCH_SIZE} gbs=${GLOBAL_BATCH_SIZE} num_rollout=${NUM_ROLLOUT} max_resp=${MAX_RESP_LENGTH} backend=${SGLANG_ATTENTION_BACKEND} train_iters=${train_iters}"
 
-    if [ "${STUDENT_GPUS}" != "1" ] || [ "${MINI_BATCH_SIZE}" != "1" ] || [ "${GLOBAL_BATCH_SIZE}" != "1" ]; then
-        echo "ERROR: [SMOKE] GPU/batch 未对齐（期望 student=1 rbs=1 gbs=1）。"
+    if [ "${STUDENT_GPUS}" -lt "1" ]; then
+        echo "ERROR: [SMOKE] GPU 未对齐（期望 student>=1）。"
         echo "       请使用: SMOKE=1 bash examples/tgsopd/start_all.sh"
         echo "       勿只 export 部分变量；勿混用正式训练默认值。"
+        return 1
+    fi
+    if [ "${MINI_BATCH_SIZE}" != "${GLOBAL_BATCH_SIZE}" ]; then
+        echo "ERROR: [SMOKE] batch 未对齐（期望 rbs=gbs，当前 rbs=${MINI_BATCH_SIZE} gbs=${GLOBAL_BATCH_SIZE}）。"
         return 1
     fi
     if [ "${train_iters}" -lt 1 ]; then

@@ -5,15 +5,15 @@ import wandb
 from relax.utils.logging_utils import get_logger
 from relax.utils.metrics.adapters.apprise import _AppriseAdapter
 from relax.utils.metrics.adapters.clearml import _ClearMLAdapter
-from relax.utils.metrics.adapters.tensorboard import _TensorboardAdapter
 from relax.utils.metrics.adapters.swanlab import (
     init_swanlab_primary,
     init_swanlab_secondary,
     log_swanlab,
 )
+from relax.utils.metrics.adapters.tensorboard import _TensorboardAdapter
 from relax.utils.metrics.adapters.wandb import init_wandb_primary, init_wandb_secondary
-from relax.utils.metrics.metrics_service_adapter import get_metrics_service_adapter, init_metrics_service_adapter
 from relax.utils.metrics.client import get_metrics_client
+from relax.utils.metrics.metrics_service_adapter import get_metrics_service_adapter, init_metrics_service_adapter
 
 
 logger = get_logger(__name__)

@@ -29,6 +29,7 @@ import signal
 import sys
 import time
 
+
 logging.basicConfig(
     level=os.environ.get("TGSOPD_LOG_LEVEL", "INFO"),
     format="[%(asctime)s %(levelname)s %(name)s] %(message)s",
@@ -38,7 +39,9 @@ logging.basicConfig(
 def main():
     parser = argparse.ArgumentParser(description="TGSOPD coordinator (standalone)")
     parser.add_argument(
-        "--endpoint", type=str, required=True,
+        "--endpoint",
+        type=str,
+        required=True,
         help="ZMQ ROUTER endpoint，如 ipc:///tmp/tgsopd.sock 或 tcp://0.0.0.0:5555",
     )
     parser.add_argument("--poll-timeout-ms", type=int, default=50)
@@ -74,6 +77,11 @@ def main():
                 print(
                     f"[start_coordinator] stats: paired_steps={stats['paired_steps']} "
                     f"aborts={stats['aborts']} active_requests={stats['active_requests']} "
+                    f"pending_teacher_draft_pulls={stats['pending_teacher_draft_pulls']} "
+                    f"pending_student_drafts={stats['pending_student_drafts']} "
+                    f"inflight_student_drafts={stats['inflight_student_drafts']} "
+                    f"pending_teacher_drafts={stats['pending_teacher_drafts']} "
+                    f"pending_draft_order={stats['pending_draft_order']} "
                     f"workers={list(stats['workers'].keys())}"
                 )
                 last_stats_print = now
