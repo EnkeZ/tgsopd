@@ -13,15 +13,21 @@ relax_tgsopd_apply_fast_path_defaults() {
     export TGSOPD_ZMQ_DRAFT_VERIFY="${TGSOPD_ZMQ_DRAFT_VERIFY:-1}"
     export TGSOPD_ZMQ_DRAFT_MODE="${TGSOPD_ZMQ_DRAFT_MODE:-outer-http}"
     export TGSOPD_ZMQ_DRAFT_LEN="${TGSOPD_ZMQ_DRAFT_LEN:-32}"
+    export TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN="${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN:-24}"
+    export TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN="${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN:-48}"
+    export TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP="${TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP:-4}"
     export TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY="${TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY:-1}"
     export SGLANG_ROUTER_POLICY="${SGLANG_ROUTER_POLICY:-consistent_hashing}"
-    export TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY="${TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY:-0}"
-    export TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY="${TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY:-1}"
-    export TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY="${TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY:-0}"
     # outer-http draft/verify custom generation does not support evaluation yet: eval samples lack the
     # training rollout metadata / teacher-verifier sidecar contract used by draft chunk verification.
     export SKIP_ALL_EVAL="${SKIP_ALL_EVAL:-1}"
     export SKIP_EVAL_BEFORE_TRAIN="${SKIP_EVAL_BEFORE_TRAIN:-1}"
+}
+
+relax_tgsopd_apply_lifecycle_fast_path_defaults() {
+    export TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY="${TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY:-0}"
+    export TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY="${TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY:-1}"
+    export TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY="${TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY:-0}"
 }
 
 relax_tgsopd_apply_backend_defaults() {
@@ -118,6 +124,7 @@ relax_tgsopd_apply_smoke_preset() {
         export NUM_ROLLOUT=6
         export TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-10000}"
         relax_tgsopd_apply_fast_path_defaults
+        relax_tgsopd_apply_lifecycle_fast_path_defaults
     fi
     export SWANLAB_RUN_SUFFIX="${SWANLAB_RUN_SUFFIX:-smoke}"
     export TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-3000}"

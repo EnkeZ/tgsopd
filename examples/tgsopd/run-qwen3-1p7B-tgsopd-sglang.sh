@@ -181,6 +181,21 @@ EVAL_TEMPERATURE="${EVAL_TEMPERATURE:-0.7}"   # 对齐 val_kwargs.temperature=0.
 EVAL_TOP_P="${EVAL_TOP_P:-0.95}"              # 对齐 val_kwargs.top_p=0.95
 SKIP_EVAL_BEFORE_TRAIN="${SKIP_EVAL_BEFORE_TRAIN:-1}"  # 1=跳过训练前 AIME eval
 
+# ==========================================================================
+# Auto-launched sidecar cleanup
+# ==========================================================================
+_relax_tgsopd_cleanup_auto_sidecars() {
+    [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ] && return 0
+
+    [ -n "${TEACHER_DRAFT_VERIFIER_PID:-}" ] && kill "${TEACHER_DRAFT_VERIFIER_PID}" 2>/dev/null || true
+    [ -n "${TEACHER_PID:-}" ] && kill "${TEACHER_PID}" 2>/dev/null || true
+    [ -n "${COORD_PID:-}" ] && kill "${COORD_PID}" 2>/dev/null || true
+    if [ -n "${TEACHER_PORT:-}" ]; then
+        _relax_cleanup_force_free_teacher_port "${TEACHER_PORT}" 2>/dev/null || true
+    fi
+}
+trap _relax_tgsopd_cleanup_auto_sidecars EXIT INT TERM
+
 # ============================================================================
 # Step 1: 启动 TGSOPD 协调器（默认自动后台启动）
 # ============================================================================
@@ -382,6 +397,12 @@ if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ]; then
     [ -n "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-adaptive-min-len "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN}")
     [ -n "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-adaptive-max-len "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN}")
     [ -n "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-adaptive-step "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP}")
+    [ -n "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-adaptive-policy "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY}")
+    [ -n "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-target-accepted-per-call "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL}")
+    [ -n "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-latency-backoff-ms "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS}")
+    if [ "${TGSOPD_ZMQ_DRAFT_DIRECT_WORKER:-0}" = "1" ]; then
+        TGSOPD_ARGS+=(--tgsopd-zmq-draft-direct-worker)
+    fi
     TGSOPD_ARGS+=(--tgsopd-zmq-draft-teacher-url "http://${TEACHER_HOST}:${TEACHER_PORT}")
     CUSTOM_GENERATE_FUNCTION_PATH="relax.algorithms.tgsopd.zmq_draft_verify_generate.generate_zmq_draft_verify_tgsopd"
     echo "[TGSOPD] legacy-zmq draft-verify topology: outer-http uses rollout SGLang router /generate + teacher verifier"

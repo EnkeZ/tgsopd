@@ -4,13 +4,34 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import time
 import uuid
 from argparse import Namespace
+from dataclasses import dataclass
 from typing import Any
 
+from relax.algorithms.tgsopd.zmq_draft_student_coalescer import (
+    get_student_draft_coalescer,
+    is_student_draft_coalescer_enabled,
+)
 from relax.utils.logging_utils import get_logger
 from relax.utils.types import Sample
+
+
+@dataclass
+class StudentDraftGenerateRoute:
+    url: str
+    mode: str
+    worker_url: str | None = None
+    fallback_reason: str | None = None
+
+
+def _env_flag(name: str, default: bool = False) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
 logger = get_logger(__name__)
@@ -50,14 +71,42 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "drafted_tokens": 0,
         "accepted_tokens": 0,
         "recovery_tokens": 0,
+        "recovery_chunks": 0,
+        "rejected_tokens": 0,
+        "rejected_ratio": 0.0,
         "full_accept_chunks": 0,
         "acceptance_ratio": 0.0,
         "avg_accept_len": 0.0,
         "avg_draft_len": 0.0,
+        "student_http_ms_per_chunk": 0.0,
+        "teacher_replay_ms_per_chunk": 0.0,
+        "verifier_queue_ms_per_chunk": 0.0,
+        "accepted_tokens_per_student_http_call": 0.0,
+        "draft_len_low_accept_streak_max": 0,
+        "draft_len_high_accept_streak_max": 0,
+        "draft_len_adjustment_cooldown_chunks": 0,
+        "draft_len_last_adjustment": "none",
+        "draft_len_last_effective_adjustment": "none",
+        "draft_len_increase_total": 0,
+        "draft_len_decrease_total": 0,
+        "draft_len_cooldown_total": 0,
+        "draft_len_clamped_total": 0,
+        "draft_len_adaptive_policy": "accept_ratio",
+        "draft_len_target_accepted_per_call": 28,
+        "draft_len_latency_backoff_ms": 800.0,
         "student_draft_ms_sum": 0.0,
         "student_draft_ms_max": 0.0,
         "student_http_ms_sum": 0.0,
         "student_http_ms_max": 0.0,
+        "pipeline_potential_overlap_ms_sum": 0.0,
+        "pipeline_potential_overlap_ms_max": 0.0,
+        "pipeline_teacher_wait_ms_sum": 0.0,
+        "pipeline_teacher_wait_ms_max": 0.0,
+        "pipeline_student_draft_ms_per_chunk": 0.0,
+        "pipeline_full_accept_prefetch_eligible_chunks": 0,
+        "pipeline_non_full_accept_chunks": 0,
+        "pipeline_eos_after_accept_chunks": 0,
+        "pipeline_overlap_opportunity_ratio": 0.0,
         "student_parse_ms_sum": 0.0,
         "student_parse_ms_max": 0.0,
         "student_logprob_parse_ms_sum": 0.0,
@@ -87,6 +136,25 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "teacher_output_top_logprobs_present_chunks": 0,
         "student_rid_chunks": 0,
         "student_sticky_header_chunks": 0,
+        "student_route_mode": "router",
+        "student_direct_worker_enabled": False,
+        "student_direct_worker_chunks": 0,
+        "student_router_chunks": 0,
+        "student_router_fallback_chunks": 0,
+        "student_direct_worker_discovery_attempts": 0,
+        "student_direct_worker_discovery_errors": 0,
+        "student_direct_worker_empty_discovery": 0,
+        "student_direct_worker_post_errors": 0,
+        "student_direct_worker_fallback_posts": 0,
+        "student_direct_worker_count": 0,
+        "student_coalescer_enabled": False,
+        "student_coalescer_mode": "direct",
+        "student_coalescer_queue_ms_sum": 0.0,
+        "student_coalescer_queue_ms_max": 0.0,
+        "student_coalescer_flush_size_sum": 0,
+        "student_coalescer_flush_size_max": 0,
+        "student_coalescer_physical_http_calls": 0,
+        "student_coalescer_errors": 0,
     }
 
 
@@ -115,6 +183,15 @@ def record_zmq_draft_latency(
     )
     stats["teacher_replay_ms_max"] = max(float(stats.get("teacher_replay_ms_max", 0.0)), float(teacher_replay_ms))
     stats["recovery_ms_max"] = max(float(stats.get("recovery_ms_max", 0.0)), float(recovery_ms))
+    overlap_ms = min(float(student_http_ms), float(teacher_replay_ms))
+    stats["pipeline_potential_overlap_ms_sum"] += overlap_ms
+    stats["pipeline_potential_overlap_ms_max"] = max(
+        float(stats.get("pipeline_potential_overlap_ms_max", 0.0)), overlap_ms
+    )
+    stats["pipeline_teacher_wait_ms_sum"] += float(teacher_replay_ms)
+    stats["pipeline_teacher_wait_ms_max"] = max(
+        float(stats.get("pipeline_teacher_wait_ms_max", 0.0)), float(teacher_replay_ms)
+    )
     if teacher_replay_ms > 0:
         stats["teacher_replay_chunks"] += 1
     if cache_metrics:
@@ -171,6 +248,83 @@ def resolve_student_draft_generate_url(args: Namespace) -> str:
     return f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
 
 
+def is_student_draft_direct_worker_enabled(args: Namespace) -> bool:
+    value = getattr(args, "tgsopd_zmq_draft_direct_worker", None)
+    if value is None:
+        return _env_flag("TGSOPD_ZMQ_DRAFT_DIRECT_WORKER", default=False)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+async def discover_student_draft_worker_urls(args: Namespace, get_fn: Any) -> list[str]:
+    router_base = f"http://{args.sglang_router_ip}:{args.sglang_router_port}"
+    use_list_workers = bool(getattr(args, "use_slime_router", False))
+    if not use_list_workers:
+        try:
+            import sglang_router
+            from packaging.version import parse
+
+            use_list_workers = parse(str(sglang_router.__version__)) <= parse("0.2.1")
+        except Exception:
+            use_list_workers = False
+
+    if use_list_workers:
+        response = await get_fn(f"{router_base}/list_workers")
+        return [str(url).rstrip("/") for url in response.get("urls", []) if url]
+
+    response = await get_fn(f"{router_base}/workers")
+    return [str(worker.get("url")).rstrip("/") for worker in response.get("workers", []) if worker.get("url")]
+
+
+async def resolve_student_draft_generate_route(
+    args: Namespace,
+    req_id: str,
+    get_fn: Any,
+    stats: dict[str, Any] | None = None,
+) -> StudentDraftGenerateRoute:
+    router_url = resolve_student_draft_generate_url(args)
+    if not is_student_draft_direct_worker_enabled(args):
+        return StudentDraftGenerateRoute(url=router_url, mode="router")
+
+    if stats is not None:
+        stats["student_direct_worker_enabled"] = True
+        stats["student_direct_worker_discovery_attempts"] += 1
+    try:
+        worker_urls = await discover_student_draft_worker_urls(args, get_fn)
+    except Exception as exc:
+        if stats is not None:
+            stats["student_direct_worker_discovery_errors"] += 1
+        logger.warning("[TGSOPD][zmq-draft] direct worker discovery failed; fallback to router: %s", exc)
+        return StudentDraftGenerateRoute(url=router_url, mode="router_fallback", fallback_reason=type(exc).__name__)
+
+    if not worker_urls:
+        if stats is not None:
+            stats["student_direct_worker_empty_discovery"] += 1
+        logger.warning("[TGSOPD][zmq-draft] direct worker discovery returned no workers; fallback to router")
+        return StudentDraftGenerateRoute(url=router_url, mode="router_fallback", fallback_reason="empty_workers")
+
+    if stats is not None:
+        stats["student_direct_worker_count"] = max(
+            int(stats.get("student_direct_worker_count", 0) or 0), len(worker_urls)
+        )
+    worker_url = select_sticky_worker_url(worker_urls, req_id)
+    return StudentDraftGenerateRoute(url=f"{worker_url}/generate", mode="direct_worker", worker_url=worker_url)
+
+
+def record_student_route(stats: dict[str, Any], route: StudentDraftGenerateRoute) -> None:
+    stats["student_route_mode"] = route.mode
+    if route.mode == "direct_worker":
+        stats["student_direct_worker_enabled"] = True
+        stats["student_direct_worker_chunks"] += 1
+    elif route.mode == "router_fallback":
+        stats["student_direct_worker_enabled"] = True
+        stats["student_router_fallback_chunks"] += 1
+        stats["student_router_chunks"] += 1
+    else:
+        stats["student_router_chunks"] += 1
+
+
 def build_student_draft_headers(args: Namespace, sample: Sample, req_id: str) -> dict[str, str] | None:
     if getattr(args, "sglang_router_policy", None) != "consistent_hashing":
         return None
@@ -213,6 +367,67 @@ def record_student_request_metadata(stats: dict[str, Any], headers: dict[str, st
         stats["student_sticky_header_chunks"] += 1
 
 
+def record_student_coalescer_result(stats: dict[str, Any], result: Any) -> None:
+    stats["student_coalescer_mode"] = str(getattr(result, "mode", "single") or "single")
+    queue_wait_ms = float(getattr(result, "queue_wait_ms", 0.0) or 0.0)
+    flush_size = int(getattr(result, "flush_size", 1) or 1)
+    stats["student_coalescer_queue_ms_sum"] += queue_wait_ms
+    stats["student_coalescer_queue_ms_max"] = max(
+        float(stats.get("student_coalescer_queue_ms_max", 0.0) or 0.0), queue_wait_ms
+    )
+    stats["student_coalescer_flush_size_sum"] += flush_size
+    stats["student_coalescer_flush_size_max"] = max(
+        int(stats.get("student_coalescer_flush_size_max", 0) or 0), flush_size
+    )
+    physical_http_calls = float(getattr(result, "physical_http_calls", 1.0) or 0.0)
+    stats["student_coalescer_physical_http_calls"] += physical_http_calls
+
+
+async def post_student_draft_generate(
+    args: Namespace,
+    post_fn: Any,
+    stats: dict[str, Any],
+    url: str,
+    payload: dict[str, Any],
+    headers: dict[str, str] | None,
+    req_id: str,
+    start_step: int,
+    timeout_ms: int,
+    fallback_url: str | None = None,
+    route_mode: str = "router",
+) -> dict[str, Any]:
+    try:
+        if not is_student_draft_coalescer_enabled(args):
+            return await post_fn(url, payload, headers=headers)
+        stats["student_coalescer_enabled"] = True
+        routing_key = headers.get("X-SMG-Routing-Key") if headers else None
+        result = await get_student_draft_coalescer(args, post_fn=post_fn).submit(
+            url=url,
+            payload=payload,
+            headers=headers,
+            req_id=req_id,
+            start_step=start_step,
+            routing_key=routing_key,
+            timeout_ms=timeout_ms,
+        )
+        record_student_coalescer_result(stats, result)
+        return result.response
+    except Exception:
+        if is_student_draft_coalescer_enabled(args):
+            stats["student_coalescer_errors"] += 1
+        if route_mode == "direct_worker":
+            stats["student_direct_worker_post_errors"] += 1
+            if fallback_url:
+                stats["student_direct_worker_fallback_posts"] += 1
+                logger.warning(
+                    "[TGSOPD][zmq-draft] direct student POST failed for req=%s step=%s; fallback to router",
+                    req_id,
+                    start_step,
+                )
+                return await post_fn(fallback_url, payload, headers=headers)
+        raise
+
+
 def extract_candidate_logprobs(meta_info: dict[str, Any], candidate_count: int) -> list[float]:
     output_logprobs = (meta_info or {}).get("output_token_logprobs", [])
     candidate_logprobs: list[float] = []
@@ -230,13 +445,22 @@ def extract_candidate_logprobs(meta_info: dict[str, Any], candidate_count: int) 
     return candidate_logprobs
 
 
-def record_zmq_draft_chunk(stats: dict[str, Any], drafted: int, accepted: int, recovered: bool) -> None:
+def record_zmq_draft_chunk(
+    stats: dict[str, Any],
+    drafted: int,
+    accepted: int,
+    recovered: bool,
+    *,
+    eos_after_accept: bool = False,
+    has_remaining_after_accept: bool = False,
+) -> None:
     drafted = int(drafted)
     accepted = int(accepted)
     stats["chunks"] += 1
     stats["outer_student_http_calls"] += 1
     stats["drafted_tokens"] += drafted
     stats["accepted_tokens"] += accepted
+    stats["rejected_tokens"] += max(0, drafted - accepted)
     stats["draft_len_sum"] += drafted
     if drafted > 0:
         observed_min = int(stats.get("draft_len_min_observed", 0) or 0)
@@ -244,13 +468,78 @@ def record_zmq_draft_chunk(stats: dict[str, Any], drafted: int, accepted: int, r
         stats["draft_len_max_observed"] = max(int(stats.get("draft_len_max_observed", 0) or 0), drafted)
     if recovered:
         stats["recovery_tokens"] += 1
-    if drafted > 0 and accepted == drafted:
+        stats["recovery_chunks"] += 1
+    full_accept = drafted > 0 and accepted == drafted
+    if full_accept:
         stats["full_accept_chunks"] += 1
+    if eos_after_accept:
+        stats["pipeline_eos_after_accept_chunks"] += 1
+    elif full_accept and has_remaining_after_accept:
+        stats["pipeline_full_accept_prefetch_eligible_chunks"] += 1
+    elif not full_accept or recovered:
+        stats["pipeline_non_full_accept_chunks"] += 1
     stats["acceptance_ratio"] = (
         float(stats["accepted_tokens"]) / float(stats["drafted_tokens"]) if stats["drafted_tokens"] else 0.0
     )
+    stats["rejected_ratio"] = (
+        float(stats["rejected_tokens"]) / float(stats["drafted_tokens"]) if stats["drafted_tokens"] else 0.0
+    )
     stats["avg_accept_len"] = float(stats["accepted_tokens"]) / float(stats["chunks"]) if stats["chunks"] else 0.0
     stats["avg_draft_len"] = float(stats["draft_len_sum"]) / float(stats["chunks"]) if stats["chunks"] else 0.0
+
+
+def record_adaptive_draft_state(stats: dict[str, Any], state: dict[str, Any]) -> None:
+    stats["draft_len_low_accept_streak_max"] = max(
+        int(stats.get("draft_len_low_accept_streak_max", 0) or 0),
+        int(state.get("low_accept_streak", 0) or 0),
+    )
+    stats["draft_len_high_accept_streak_max"] = max(
+        int(stats.get("draft_len_high_accept_streak_max", 0) or 0),
+        int(state.get("high_accept_streak", 0) or 0),
+    )
+    stats["draft_len_adjustment_cooldown_chunks"] = int(state.get("draft_len_cooldown", 0) or 0)
+    stats["draft_len_last_adjustment"] = str(state.get("last_adjustment", "none") or "none")
+    stats["draft_len_last_effective_adjustment"] = str(
+        state.get(
+            "last_effective_adjustment",
+            stats.get("draft_len_last_effective_adjustment", "none"),
+        )
+        or "none"
+    )
+    stats["draft_len_increase_total"] = int(state.get("draft_len_increase_total", 0) or 0)
+    stats["draft_len_decrease_total"] = int(state.get("draft_len_decrease_total", 0) or 0)
+    stats["draft_len_cooldown_total"] = int(state.get("draft_len_cooldown_total", 0) or 0)
+    stats["draft_len_clamped_total"] = int(state.get("draft_len_clamped_total", 0) or 0)
+
+
+def finalize_zmq_draft_stats(stats: dict[str, Any]) -> None:
+    chunks = int(stats.get("chunks", 0) or 0)
+    student_calls = int(stats.get("outer_student_http_calls", 0) or 0)
+    drafted_tokens = int(stats.get("drafted_tokens", 0) or 0)
+    if chunks > 0:
+        stats["student_http_ms_per_chunk"] = float(stats.get("student_http_ms_sum", 0.0) or 0.0) / float(chunks)
+        stats["teacher_replay_ms_per_chunk"] = float(stats.get("teacher_replay_ms_sum", 0.0) or 0.0) / float(chunks)
+        stats["verifier_queue_ms_per_chunk"] = float(stats.get("verifier_queue_ms_sum", 0.0) or 0.0) / float(chunks)
+        stats["pipeline_student_draft_ms_per_chunk"] = float(
+            stats.get("student_draft_ms_sum", 0.0) or 0.0
+        ) / float(chunks)
+    else:
+        stats["student_http_ms_per_chunk"] = 0.0
+        stats["teacher_replay_ms_per_chunk"] = 0.0
+        stats["verifier_queue_ms_per_chunk"] = 0.0
+        stats["pipeline_student_draft_ms_per_chunk"] = 0.0
+    stats["accepted_tokens_per_student_http_call"] = (
+        float(stats.get("accepted_tokens", 0) or 0) / float(student_calls) if student_calls else 0.0
+    )
+    stats["rejected_ratio"] = float(stats.get("rejected_tokens", 0) or 0) / float(drafted_tokens) if drafted_tokens else 0.0
+    pipeline_denominator_ms = float(stats.get("student_draft_ms_sum", 0.0) or 0.0) + float(
+        stats.get("teacher_replay_ms_sum", 0.0) or 0.0
+    )
+    stats["pipeline_overlap_opportunity_ratio"] = (
+        float(stats.get("pipeline_potential_overlap_ms_sum", 0.0) or 0.0) / pipeline_denominator_ms
+        if pipeline_denominator_ms > 0
+        else 0.0
+    )
 
 
 def update_adaptive_draft_len(
@@ -276,6 +565,112 @@ def update_adaptive_draft_len(
     return max(int(min_len), min(int(max_len), next_len))
 
 
+def update_adaptive_draft_len_with_state(
+    current_draft_len: int,
+    *,
+    drafted: int,
+    accepted: int,
+    recovered: bool,
+    state: dict[str, Any],
+    min_len: int = 24,
+    max_len: int = 48,
+    step: int = 4,
+    low_accept_threshold: float = 0.55,
+    high_accept_threshold: float = 0.90,
+    low_accept_streak_required: int = 1,
+    high_accept_streak_required: int = 2,
+    cooldown_chunks: int = 1,
+    adaptive_policy: str = "accept_ratio",
+    target_accepted_per_call: int = 28,
+    student_http_ms: float = 0.0,
+    latency_backoff_ms: float = 800.0,
+) -> int:
+    min_len = int(min_len)
+    max_len = int(max_len)
+    step = int(step)
+    current = max(min_len, min(max_len, int(current_draft_len)))
+    if drafted <= 0:
+        state["last_accept_ratio"] = 0.0
+        state["last_adjustment"] = "none"
+        state.setdefault("last_effective_adjustment", "none")
+        return current
+
+    accept_ratio = float(accepted) / float(drafted)
+    state["last_accept_ratio"] = accept_ratio
+    state["last_accepted_per_call"] = int(accepted)
+
+    policy = str(adaptive_policy or "accept_ratio")
+    if policy == "accepted_per_call":
+        target = max(1, int(target_accepted_per_call))
+        latency_backoff = float(latency_backoff_ms)
+        latency_too_high = latency_backoff > 0 and float(student_http_ms) > latency_backoff
+        high_accept = bool(accepted == drafted and accepted >= target and not latency_too_high)
+        low_accept = bool(recovered or accepted < target * 0.6)
+        if latency_too_high and accepted == drafted and accepted >= target:
+            state["high_accept_streak"] = 0
+            state["low_accept_streak"] = 0
+            state["last_adjustment"] = "latency_backoff"
+            state.setdefault("last_effective_adjustment", "none")
+            state["draft_len_cooldown"] = 0
+            return current
+    else:
+        high_accept = accepted == drafted or accept_ratio >= float(high_accept_threshold)
+        low_accept = accept_ratio <= float(low_accept_threshold) or (recovered and accept_ratio < 0.75)
+
+    if low_accept:
+        state["low_accept_streak"] = int(state.get("low_accept_streak", 0) or 0) + 1
+        state["high_accept_streak"] = 0
+    elif high_accept:
+        state["high_accept_streak"] = int(state.get("high_accept_streak", 0) or 0) + 1
+        state["low_accept_streak"] = 0
+    else:
+        state["low_accept_streak"] = 0
+        state["high_accept_streak"] = 0
+
+    cooldown = int(state.get("draft_len_cooldown", 0) or 0)
+    if cooldown > 0:
+        state["draft_len_cooldown"] = max(0, cooldown - 1)
+        state["draft_len_cooldown_total"] = int(state.get("draft_len_cooldown_total", 0) or 0) + 1
+        state["last_adjustment"] = "cooldown"
+        state.setdefault("last_effective_adjustment", "none")
+        return current
+
+    next_len = current
+    if low_accept and int(state["low_accept_streak"]) >= int(low_accept_streak_required):
+        next_len = max(min_len, current - step)
+        state["low_accept_streak"] = 0
+        state["high_accept_streak"] = 0
+        if next_len < current:
+            state["last_adjustment"] = "decrease"
+            state["last_effective_adjustment"] = "decrease"
+            state["draft_len_decrease_total"] = int(state.get("draft_len_decrease_total", 0) or 0) + 1
+        else:
+            state["last_adjustment"] = "clamped"
+            state["draft_len_clamped_total"] = int(state.get("draft_len_clamped_total", 0) or 0) + 1
+            state.setdefault("last_effective_adjustment", "none")
+    elif high_accept and int(state["high_accept_streak"]) >= int(high_accept_streak_required):
+        next_len = min(max_len, current + step)
+        state["low_accept_streak"] = 0
+        state["high_accept_streak"] = 0
+        if next_len > current:
+            state["last_adjustment"] = "increase"
+            state["last_effective_adjustment"] = "increase"
+            state["draft_len_increase_total"] = int(state.get("draft_len_increase_total", 0) or 0) + 1
+        else:
+            state["last_adjustment"] = "clamped"
+            state["draft_len_clamped_total"] = int(state.get("draft_len_clamped_total", 0) or 0) + 1
+            state.setdefault("last_effective_adjustment", "none")
+    else:
+        state["last_adjustment"] = "none"
+        state.setdefault("last_effective_adjustment", "none")
+
+    if next_len != current:
+        state["draft_len_cooldown"] = max(0, int(cooldown_chunks))
+    else:
+        state["draft_len_cooldown"] = 0
+    return next_len
+
+
 def resolve_zmq_adaptive_draft_policy(args: Namespace, draft_len: int) -> tuple[int, int, int, int]:
     min_len = int(getattr(args, "tgsopd_zmq_draft_adaptive_min_len", 24))
     max_len = int(getattr(args, "tgsopd_zmq_draft_adaptive_max_len", 48))
@@ -284,6 +679,15 @@ def resolve_zmq_adaptive_draft_policy(args: Namespace, draft_len: int) -> tuple[
     step = max(1, int(getattr(args, "tgsopd_zmq_draft_adaptive_step", 4)))
     initial_len = max(min_len, min(max_len, int(draft_len)))
     return initial_len, min_len, max_len, step
+
+
+def resolve_zmq_adaptive_draft_strategy(args: Namespace) -> tuple[str, int, float]:
+    policy = str(getattr(args, "tgsopd_zmq_draft_adaptive_policy", "accept_ratio") or "accept_ratio")
+    if policy not in {"accept_ratio", "accepted_per_call"}:
+        policy = "accept_ratio"
+    target_accepted_per_call = max(1, int(getattr(args, "tgsopd_zmq_draft_target_accepted_per_call", 28)))
+    latency_backoff_ms = max(0.0, float(getattr(args, "tgsopd_zmq_draft_latency_backoff_ms", 800.0)))
+    return policy, target_accepted_per_call, latency_backoff_ms
 
 
 async def generate_zmq_draft_verify_tgsopd(
@@ -298,7 +702,7 @@ async def generate_zmq_draft_verify_tgsopd(
     from sglang.srt.utils.hf_transformers_utils import get_tokenizer
 
     from relax.algorithms.tgsopd.channel import StudentChannel
-    from relax.utils.http_utils import post
+    from relax.utils.http_utils import get, post
 
     student_model_path = getattr(args, "load", None) or getattr(args, "model_path", None)
     if not student_model_path:
@@ -314,7 +718,6 @@ async def generate_zmq_draft_verify_tgsopd(
     student_logprobs: list[float] = []
     teacher_topk_token_ids: list[list[int]] = []
 
-    student_url = f"http://{args.sglang_router_ip}:{args.sglang_router_port}/generate"
     coord_endpoint = str(getattr(args, "tgsopd_coord_endpoint", ""))
     if not coord_endpoint:
         raise ValueError("ZMQ draft/verify requires --tgsopd-coord-endpoint")
@@ -323,13 +726,20 @@ async def generate_zmq_draft_verify_tgsopd(
     adaptive_draft_len, adaptive_min_len, adaptive_max_len, adaptive_step = resolve_zmq_adaptive_draft_policy(
         args, draft_len
     )
+    adaptive_policy, target_accepted_per_call, latency_backoff_ms = resolve_zmq_adaptive_draft_strategy(args)
     max_new_tokens = int(sampling_params.get("max_new_tokens", 1))
     eos_token_id = getattr(args, "eos_token_id", None)
     eos_token_id = int(eos_token_id) if eos_token_id is not None else None
     req_id = str((getattr(sample, "metadata", {}) or {}).get("tgsopd_req_id") or uuid.uuid4())
-    student_url = resolve_student_draft_generate_url(args)
+    router_student_url = resolve_student_draft_generate_url(args)
     student_headers = build_student_draft_headers(args, sample, req_id)
     stats = init_zmq_draft_stats(draft_len, draft_len_min=adaptive_min_len, draft_len_max=adaptive_max_len)
+    stats["draft_len_adaptive_policy"] = adaptive_policy
+    stats["draft_len_target_accepted_per_call"] = target_accepted_per_call
+    stats["draft_len_latency_backoff_ms"] = latency_backoff_ms
+    student_route = await resolve_student_draft_generate_route(args, req_id, get, stats=stats)
+    student_url = student_route.url
+    adaptive_state: dict[str, Any] = {}
 
     ch = StudentChannel(
         coord_endpoint,
@@ -353,8 +763,21 @@ async def generate_zmq_draft_verify_tgsopd(
                 rid=draft_rid,
             )
             record_student_request_metadata(stats, student_headers, draft_rid)
+            record_student_route(stats, student_route)
             student_start = time.perf_counter()
-            student_response = await post(student_url, draft_payload, headers=student_headers)
+            student_response = await post_student_draft_generate(
+                args,
+                post,
+                stats,
+                student_url,
+                draft_payload,
+                student_headers,
+                req_id,
+                start_step,
+                int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
+                fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
+                route_mode=student_route.mode,
+            )
             student_http_ms = (time.perf_counter() - student_start) * 1000.0
             parse_start = time.perf_counter()
             candidate_token_ids = [int(x) for x in student_response.get("output_ids", [])[:current_draft_len]]
@@ -402,7 +825,16 @@ async def generate_zmq_draft_verify_tgsopd(
             accept_len = compute_accept_prefix_len(candidate_token_ids, topk_rows)
             accepted = candidate_token_ids[:accept_len]
             recovered = accept_len < len(candidate_token_ids) and len(generated_ids) + accept_len < max_new_tokens
-            record_zmq_draft_chunk(stats, drafted=len(candidate_token_ids), accepted=accept_len, recovered=recovered)
+            eos_after_accept = eos_token_id is not None and eos_token_id in accepted
+            has_remaining_after_accept = len(generated_ids) + accept_len < max_new_tokens
+            record_zmq_draft_chunk(
+                stats,
+                drafted=len(candidate_token_ids),
+                accepted=accept_len,
+                recovered=recovered,
+                eos_after_accept=eos_after_accept,
+                has_remaining_after_accept=has_remaining_after_accept,
+            )
             record_zmq_draft_latency(
                 stats,
                 student_draft_ms=student_draft_ms,
@@ -441,15 +873,21 @@ async def generate_zmq_draft_verify_tgsopd(
                 if eos_token_id is not None and rec_token == eos_token_id:
                     break
 
-            next_adaptive_draft_len = update_adaptive_draft_len(
+            next_adaptive_draft_len = update_adaptive_draft_len_with_state(
                 adaptive_draft_len,
                 drafted=len(candidate_token_ids),
                 accepted=accept_len,
                 recovered=recovered,
+                state=adaptive_state,
                 min_len=adaptive_min_len,
                 max_len=adaptive_max_len,
                 step=adaptive_step,
+                adaptive_policy=adaptive_policy,
+                target_accepted_per_call=target_accepted_per_call,
+                student_http_ms=student_http_ms,
+                latency_backoff_ms=latency_backoff_ms,
             )
+            record_adaptive_draft_state(stats, adaptive_state)
             if next_adaptive_draft_len > adaptive_draft_len:
                 stats["draft_len_increase_chunks"] += 1
             elif next_adaptive_draft_len < adaptive_draft_len:
@@ -471,20 +909,34 @@ async def generate_zmq_draft_verify_tgsopd(
     stats["generated_tokens"] = len(generated_ids)
     stats["tok_per_s"] = len(generated_ids) / elapsed if elapsed > 0 else 0.0
     stats["draft_len_final"] = adaptive_draft_len
+    record_adaptive_draft_state(stats, adaptive_state)
+    finalize_zmq_draft_stats(stats)
     sample.metadata["tgsopd_zmq_draft_verify"] = dict(stats)
     logger.info(
         "[TGSOPD][zmq-draft] generated=%s draft_len=%s adaptive=%s-%s final=%s avg_draft=%.2f "
         "chunks=%s outer_student_http_calls=%s student_rid_chunks=%s sticky_header_chunks=%s "
-        "accept_ratio=%.3f avg_accept=%.2f recovery=%s full_accept=%s "
-        "student_ms=%.2f student_http_ms=%.2f student_parse_ms=%.2f student_logprob_parse_ms=%.2f "
-        "teacher_ms=%.2f teacher_http_ms=%.2f verifier_queue_ms=%.2f "
+        "student_route=%s direct_enabled=%s direct_chunks=%s router_chunks=%s router_fallback_chunks=%s "
+        "direct_discovery_attempts=%s direct_discovery_errors=%s direct_empty_discovery=%s "
+        "direct_post_errors=%s direct_fallback_posts=%s direct_worker_count=%s "
+        "coalesce_enabled=%s coalesce_mode=%s coalesce_q_ms=%.2f coalesce_batch_avg=%.2f "
+        "coalesce_batch_max=%s physical_http_calls=%s coalesce_errors=%s "
+        "accept_ratio=%.3f rejected_ratio=%.3f avg_accept=%.2f accepted_per_call=%.2f recovery=%s recovery_chunks=%s full_accept=%s "
+        "student_ms=%.2f student_http_ms=%.2f student_http_ms_per_chunk=%.2f "
+        "pipeline_overlap_ms=%.2f pipeline_overlap_ms_max=%.2f pipeline_teacher_wait_ms=%.2f "
+        "pipeline_teacher_wait_ms_max=%.2f pipeline_student_ms_per_chunk=%.2f "
+        "pipeline_prefetch_eligible=%s pipeline_non_full=%s pipeline_eos=%s pipeline_overlap_ratio=%.3f "
+        "student_parse_ms=%.2f student_logprob_parse_ms=%.2f "
+        "teacher_ms=%.2f teacher_ms_per_chunk=%.2f teacher_http_ms=%.2f "
+        "verifier_queue_ms=%.2f verifier_queue_ms_per_chunk=%.2f "
         "verifier_total_ms=%.2f coord_overhead_ms=%.2f recovery_ms=%.2f "
         "student_ms_max=%.2f student_http_ms_max=%.2f student_parse_ms_max=%.2f "
         "student_logprob_parse_ms_max=%.2f teacher_ms_max=%.2f teacher_http_ms_max=%.2f "
         "verifier_queue_ms_max=%.2f verifier_total_ms_max=%.2f coord_overhead_ms_max=%.2f "
         "teacher_ids_only_requested=%s teacher_ids_only_field_present=%s "
         "teacher_fallback_input_top_logprobs_present=%s teacher_input_top_rows=%s "
-        "teacher_input_top_last_row_len_max=%s teacher_output_top_logprobs_present=%s tok_per_s=%.2f",
+        "teacher_input_top_last_row_len_max=%s teacher_output_top_logprobs_present=%s "
+        "draft_adj=%s effective_adj=%s adj_inc=%s adj_dec=%s adj_cooldown=%s adj_clamped=%s cooldown=%s "
+        "low_streak_max=%s high_streak_max=%s tok_per_s=%.2f",
         len(generated_ids),
         draft_len,
         stats["draft_len_min"],
@@ -495,17 +947,54 @@ async def generate_zmq_draft_verify_tgsopd(
         stats["outer_student_http_calls"],
         stats["student_rid_chunks"],
         stats["student_sticky_header_chunks"],
+        stats["student_route_mode"],
+        stats["student_direct_worker_enabled"],
+        stats["student_direct_worker_chunks"],
+        stats["student_router_chunks"],
+        stats["student_router_fallback_chunks"],
+        stats["student_direct_worker_discovery_attempts"],
+        stats["student_direct_worker_discovery_errors"],
+        stats["student_direct_worker_empty_discovery"],
+        stats["student_direct_worker_post_errors"],
+        stats["student_direct_worker_fallback_posts"],
+        stats["student_direct_worker_count"],
+        stats["student_coalescer_enabled"],
+        stats["student_coalescer_mode"],
+        stats["student_coalescer_queue_ms_sum"],
+        (
+            float(stats["student_coalescer_flush_size_sum"]) / float(stats["student_coalescer_physical_http_calls"])
+            if stats["student_coalescer_physical_http_calls"]
+            else 0.0
+        ),
+        stats["student_coalescer_flush_size_max"],
+        stats["student_coalescer_physical_http_calls"],
+        stats["student_coalescer_errors"],
         stats["acceptance_ratio"],
+        stats["rejected_ratio"],
         stats["avg_accept_len"],
+        stats["accepted_tokens_per_student_http_call"],
         stats["recovery_tokens"],
+        stats["recovery_chunks"],
         stats["full_accept_chunks"],
         stats["student_draft_ms_sum"],
         stats["student_http_ms_sum"],
+        stats["student_http_ms_per_chunk"],
+        stats["pipeline_potential_overlap_ms_sum"],
+        stats["pipeline_potential_overlap_ms_max"],
+        stats["pipeline_teacher_wait_ms_sum"],
+        stats["pipeline_teacher_wait_ms_max"],
+        stats["pipeline_student_draft_ms_per_chunk"],
+        stats["pipeline_full_accept_prefetch_eligible_chunks"],
+        stats["pipeline_non_full_accept_chunks"],
+        stats["pipeline_eos_after_accept_chunks"],
+        stats["pipeline_overlap_opportunity_ratio"],
         stats["student_parse_ms_sum"],
         stats["student_logprob_parse_ms_sum"],
         stats["teacher_replay_ms_sum"],
+        stats["teacher_replay_ms_per_chunk"],
         stats["teacher_http_ms_sum"],
         stats["verifier_queue_ms_sum"],
+        stats["verifier_queue_ms_per_chunk"],
         stats["verifier_total_ms_sum"],
         stats["coord_overhead_ms_sum"],
         stats["recovery_ms_sum"],
@@ -524,6 +1013,15 @@ async def generate_zmq_draft_verify_tgsopd(
         stats["teacher_input_top_rows_sum"],
         stats["teacher_input_top_last_row_len_max"],
         stats["teacher_output_top_logprobs_present_chunks"],
+        stats["draft_len_last_adjustment"],
+        stats["draft_len_last_effective_adjustment"],
+        stats["draft_len_increase_total"],
+        stats["draft_len_decrease_total"],
+        stats["draft_len_cooldown_total"],
+        stats["draft_len_clamped_total"],
+        stats["draft_len_adjustment_cooldown_chunks"],
+        stats["draft_len_low_accept_streak_max"],
+        stats["draft_len_high_accept_streak_max"],
         len(generated_ids) / elapsed if elapsed > 0 else 0.0,
     )
     return sample

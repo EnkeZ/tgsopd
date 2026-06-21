@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import copy
 from argparse import Namespace
 
 import pytest
@@ -28,6 +29,7 @@ from relax.algorithms.tgsopd.zmq_draft_teacher_verify import (
     forced_replay_topk,
     pull_student_draft_with_retry,
 )
+from relax.algorithms.tgsopd import zmq_draft_verify_generate
 from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     build_student_draft_headers,
     build_student_draft_payload,
@@ -35,16 +37,22 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     compute_accept_prefix_len,
     extract_candidate_logprobs,
     extract_sglang_cache_metrics,
+    finalize_zmq_draft_stats,
     generate_zmq_draft_verify_tgsopd,
     init_zmq_draft_stats,
+    is_student_draft_direct_worker_enabled,
+    record_adaptive_draft_state,
     record_student_request_metadata,
     record_zmq_draft_chunk,
     record_zmq_draft_latency,
+    resolve_student_draft_generate_route,
     resolve_student_draft_generate_url,
     resolve_zmq_adaptive_draft_policy,
+    resolve_zmq_adaptive_draft_strategy,
     select_recovery_token,
     select_sticky_worker_url,
     update_adaptive_draft_len,
+    update_adaptive_draft_len_with_state,
 )
 from relax.utils.types import Sample
 
@@ -730,6 +738,109 @@ def test_resolve_student_draft_generate_url_defaults_to_router_generate():
     assert resolve_student_draft_generate_url(_Args()) == "http://127.0.0.1:30000/generate"
 
 
+def test_student_draft_direct_worker_is_disabled_by_default():
+    args = Namespace(sglang_router_ip="127.0.0.1", sglang_router_port=30000)
+
+    assert is_student_draft_direct_worker_enabled(args) is False
+    assert resolve_student_draft_generate_url(args) == "http://127.0.0.1:30000/generate"
+
+
+@pytest.mark.asyncio
+async def test_resolve_student_draft_generate_route_direct_worker_uses_list_workers_for_slime_router():
+    calls = []
+
+    async def fake_get(url):
+        calls.append(url)
+        return {"urls": ["http://worker-a:30000", "http://worker-b:30000"]}
+
+    args = Namespace(
+        sglang_router_ip="127.0.0.1",
+        sglang_router_port=30000,
+        use_slime_router=True,
+        tgsopd_zmq_draft_direct_worker=True,
+    )
+    stats = init_zmq_draft_stats(draft_len=32)
+
+    route = await resolve_student_draft_generate_route(args, "req-1", fake_get, stats=stats)
+
+    expected_worker = select_sticky_worker_url(["http://worker-a:30000", "http://worker-b:30000"], "req-1")
+    assert calls == ["http://127.0.0.1:30000/list_workers"]
+    assert route.url == f"{expected_worker}/generate"
+    assert route.mode == "direct_worker"
+    assert route.worker_url == expected_worker
+    assert stats["student_direct_worker_discovery_attempts"] == 1
+    assert stats["student_direct_worker_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_resolve_student_draft_generate_route_direct_worker_uses_workers_endpoint(monkeypatch):
+    calls = []
+
+    async def fake_get(url):
+        calls.append(url)
+        return {"workers": [{"url": "http://worker-a:30000"}, {"url": "http://worker-b:30000"}]}
+
+    monkeypatch.setattr("sglang_router.__version__", "0.3.0")
+    args = Namespace(
+        sglang_router_ip="127.0.0.1",
+        sglang_router_port=30000,
+        use_slime_router=False,
+        tgsopd_zmq_draft_direct_worker=True,
+    )
+    stats = init_zmq_draft_stats(draft_len=32)
+
+    route = await resolve_student_draft_generate_route(args, "req-2", fake_get, stats=stats)
+
+    expected_worker = select_sticky_worker_url(["http://worker-a:30000", "http://worker-b:30000"], "req-2")
+    assert calls == ["http://127.0.0.1:30000/workers"]
+    assert route.url == f"{expected_worker}/generate"
+    assert route.mode == "direct_worker"
+    assert stats["student_direct_worker_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_resolve_student_draft_generate_route_falls_back_to_router_on_discovery_error():
+    async def fake_get(url):
+        raise RuntimeError("router unavailable")
+
+    args = Namespace(
+        sglang_router_ip="127.0.0.1",
+        sglang_router_port=30000,
+        use_slime_router=True,
+        tgsopd_zmq_draft_direct_worker=True,
+    )
+    stats = init_zmq_draft_stats(draft_len=32)
+
+    route = await resolve_student_draft_generate_route(args, "req-1", fake_get, stats=stats)
+
+    assert route.url == "http://127.0.0.1:30000/generate"
+    assert route.mode == "router_fallback"
+    assert route.fallback_reason == "RuntimeError"
+    assert stats["student_direct_worker_discovery_attempts"] == 1
+    assert stats["student_direct_worker_discovery_errors"] == 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_student_draft_generate_route_falls_back_to_router_on_empty_workers():
+    async def fake_get(url):
+        return {"urls": []}
+
+    args = Namespace(
+        sglang_router_ip="127.0.0.1",
+        sglang_router_port=30000,
+        use_slime_router=True,
+        tgsopd_zmq_draft_direct_worker=True,
+    )
+    stats = init_zmq_draft_stats(draft_len=32)
+
+    route = await resolve_student_draft_generate_route(args, "req-1", fake_get, stats=stats)
+
+    assert route.url == "http://127.0.0.1:30000/generate"
+    assert route.mode == "router_fallback"
+    assert route.fallback_reason == "empty_workers"
+    assert stats["student_direct_worker_empty_discovery"] == 1
+
+
 def test_build_student_draft_headers_uses_session_id_for_consistent_hashing():
     args = Namespace(sglang_router_policy="consistent_hashing")
     sample = Sample(session_id="session-a")
@@ -777,6 +888,78 @@ def test_record_zmq_draft_chunk_tracks_acceptance_and_recovery():
     assert stats["full_accept_chunks"] == 1
     assert stats["acceptance_ratio"] == 9 / 16
     assert stats["avg_accept_len"] == 4.5
+
+
+def test_init_zmq_draft_stats_includes_pipeline_overlap_metrics():
+    stats = init_zmq_draft_stats(draft_len=12)
+
+    assert stats["pipeline_potential_overlap_ms_sum"] == 0.0
+    assert stats["pipeline_potential_overlap_ms_max"] == 0.0
+    assert stats["pipeline_teacher_wait_ms_sum"] == 0.0
+    assert stats["pipeline_teacher_wait_ms_max"] == 0.0
+    assert stats["pipeline_student_draft_ms_per_chunk"] == 0.0
+    assert stats["pipeline_full_accept_prefetch_eligible_chunks"] == 0
+    assert stats["pipeline_non_full_accept_chunks"] == 0
+    assert stats["pipeline_eos_after_accept_chunks"] == 0
+    assert stats["pipeline_overlap_opportunity_ratio"] == 0.0
+
+
+def test_record_zmq_draft_latency_tracks_pipeline_overlap_metrics():
+    stats = init_zmq_draft_stats(draft_len=12)
+
+    record_zmq_draft_latency(stats, student_draft_ms=15.0, student_http_ms=10.0, teacher_replay_ms=4.0)
+    record_zmq_draft_latency(stats, student_draft_ms=9.0, student_http_ms=3.0, teacher_replay_ms=8.0)
+    finalize_zmq_draft_stats(stats)
+
+    assert stats["pipeline_potential_overlap_ms_sum"] == pytest.approx(7.0)
+    assert stats["pipeline_potential_overlap_ms_max"] == pytest.approx(4.0)
+    assert stats["pipeline_teacher_wait_ms_sum"] == pytest.approx(12.0)
+    assert stats["pipeline_teacher_wait_ms_max"] == pytest.approx(8.0)
+    assert stats["pipeline_overlap_opportunity_ratio"] == pytest.approx(7.0 / 36.0)
+
+
+def test_record_zmq_draft_chunk_tracks_prefetch_eligible_full_accept_chunks():
+    stats = init_zmq_draft_stats(draft_len=12)
+
+    record_zmq_draft_chunk(
+        stats,
+        drafted=12,
+        accepted=12,
+        recovered=False,
+        eos_after_accept=False,
+        has_remaining_after_accept=True,
+    )
+
+    assert stats["pipeline_full_accept_prefetch_eligible_chunks"] == 1
+    assert stats["pipeline_non_full_accept_chunks"] == 0
+    assert stats["pipeline_eos_after_accept_chunks"] == 0
+
+
+def test_record_zmq_draft_chunk_tracks_non_full_accept_chunks():
+    stats = init_zmq_draft_stats(draft_len=12)
+
+    record_zmq_draft_chunk(stats, drafted=12, accepted=5, recovered=True)
+
+    assert stats["pipeline_full_accept_prefetch_eligible_chunks"] == 0
+    assert stats["pipeline_non_full_accept_chunks"] == 1
+    assert stats["pipeline_eos_after_accept_chunks"] == 0
+
+
+def test_record_zmq_draft_chunk_tracks_eos_after_accept_chunks():
+    stats = init_zmq_draft_stats(draft_len=12)
+
+    record_zmq_draft_chunk(
+        stats,
+        drafted=12,
+        accepted=12,
+        recovered=False,
+        eos_after_accept=True,
+        has_remaining_after_accept=False,
+    )
+
+    assert stats["pipeline_full_accept_prefetch_eligible_chunks"] == 0
+    assert stats["pipeline_non_full_accept_chunks"] == 0
+    assert stats["pipeline_eos_after_accept_chunks"] == 1
 
 
 def test_record_zmq_draft_latency_tracks_phase_sums_and_cache_metrics():
@@ -958,6 +1141,290 @@ def test_update_adaptive_draft_len_does_not_decrease_on_high_acceptance_recovery
     assert update_adaptive_draft_len(40, drafted=48, accepted=47, recovered=True) == 44
 
 
+def test_update_adaptive_draft_len_with_state_requires_two_high_accept_chunks_to_increase():
+    state = {}
+
+    first = update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+    )
+    second = update_adaptive_draft_len_with_state(
+        first,
+        drafted=32,
+        accepted=31,
+        recovered=False,
+        state=state,
+    )
+
+    assert first == 32
+    assert second == 36
+    assert state["high_accept_streak"] == 0
+    assert state["last_adjustment"] == "increase"
+
+
+def test_update_adaptive_draft_len_with_state_decreases_immediately_on_low_acceptance():
+    state = {}
+
+    next_len = update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=12,
+        recovered=True,
+        state=state,
+    )
+
+    assert next_len == 28
+    assert state["low_accept_streak"] == 0
+    assert state["last_adjustment"] == "decrease"
+
+
+def test_update_adaptive_draft_len_with_state_respects_cooldown_after_adjustment():
+    state = {}
+
+    next_len = update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=12,
+        recovered=True,
+        state=state,
+    )
+    cooldown_len = update_adaptive_draft_len_with_state(
+        next_len,
+        drafted=28,
+        accepted=28,
+        recovered=False,
+        state=state,
+        high_accept_streak_required=1,
+    )
+
+    assert next_len == 28
+    assert cooldown_len == 28
+    assert state["draft_len_cooldown"] == 0
+    assert state["last_adjustment"] == "cooldown"
+
+
+def test_update_adaptive_draft_len_with_state_clamps_bounds():
+    low_state = {}
+    high_state = {}
+
+    assert (
+        update_adaptive_draft_len_with_state(
+            24,
+            drafted=24,
+            accepted=1,
+            recovered=True,
+            state=low_state,
+        )
+        == 24
+    )
+    update_adaptive_draft_len_with_state(48, drafted=48, accepted=48, recovered=False, state=high_state)
+    assert update_adaptive_draft_len_with_state(48, drafted=48, accepted=48, recovered=False, state=high_state) == 48
+
+
+def test_update_adaptive_draft_len_with_state_accepted_per_call_increases_after_target_full_accept_streak():
+    state = {}
+
+    first = update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="accepted_per_call",
+        target_accepted_per_call=28,
+        student_http_ms=400.0,
+        latency_backoff_ms=800.0,
+    )
+    second = update_adaptive_draft_len_with_state(
+        first,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="accepted_per_call",
+        target_accepted_per_call=28,
+        student_http_ms=500.0,
+        latency_backoff_ms=800.0,
+    )
+
+    assert first == 32
+    assert second == 36
+    assert state["last_adjustment"] == "increase"
+    assert state["last_effective_adjustment"] == "increase"
+
+
+def test_update_adaptive_draft_len_with_state_accepted_per_call_decreases_below_target_floor():
+    state = {}
+
+    next_len = update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=16,
+        recovered=False,
+        state=state,
+        adaptive_policy="accepted_per_call",
+        target_accepted_per_call=28,
+        student_http_ms=300.0,
+        latency_backoff_ms=800.0,
+    )
+
+    assert next_len == 28
+    assert state["last_adjustment"] == "decrease"
+    assert state["last_effective_adjustment"] == "decrease"
+
+
+def test_update_adaptive_draft_len_with_state_accepted_per_call_recovery_decreases():
+    state = {}
+
+    next_len = update_adaptive_draft_len_with_state(
+        40,
+        drafted=40,
+        accepted=32,
+        recovered=True,
+        state=state,
+        adaptive_policy="accepted_per_call",
+        target_accepted_per_call=28,
+        student_http_ms=300.0,
+        latency_backoff_ms=800.0,
+    )
+
+    assert next_len == 36
+    assert state["last_adjustment"] == "decrease"
+
+
+def test_update_adaptive_draft_len_with_state_accepted_per_call_latency_backoff_blocks_increase():
+    state = {}
+
+    first = update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="accepted_per_call",
+        target_accepted_per_call=28,
+        student_http_ms=900.0,
+        latency_backoff_ms=800.0,
+    )
+    second = update_adaptive_draft_len_with_state(
+        first,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="accepted_per_call",
+        target_accepted_per_call=28,
+        student_http_ms=950.0,
+        latency_backoff_ms=800.0,
+    )
+
+    assert first == 32
+    assert second == 32
+    assert state["last_adjustment"] == "latency_backoff"
+    assert state["last_effective_adjustment"] == "none"
+
+
+def test_record_zmq_draft_chunk_tracks_rejections_and_recovery_chunks():
+    stats = init_zmq_draft_stats(draft_len=32)
+
+    record_zmq_draft_chunk(stats, drafted=32, accepted=20, recovered=True)
+    record_zmq_draft_chunk(stats, drafted=16, accepted=16, recovered=False)
+
+    assert stats["rejected_tokens"] == 12
+    assert stats["recovery_chunks"] == 1
+    assert stats["rejected_ratio"] == pytest.approx(12 / 48)
+
+
+def test_record_adaptive_draft_state_tracks_streak_max_and_last_adjustment():
+    stats = init_zmq_draft_stats(draft_len=32)
+    state = {
+        "low_accept_streak": 2,
+        "high_accept_streak": 3,
+        "draft_len_cooldown": 1,
+        "last_adjustment": "increase",
+    }
+
+    record_adaptive_draft_state(stats, state)
+
+    assert stats["draft_len_low_accept_streak_max"] == 2
+    assert stats["draft_len_high_accept_streak_max"] == 3
+    assert stats["draft_len_adjustment_cooldown_chunks"] == 1
+    assert stats["draft_len_last_adjustment"] == "increase"
+
+
+def test_record_adaptive_draft_state_keeps_last_effective_adjustment_across_cooldown():
+    stats = init_zmq_draft_stats(draft_len=32)
+
+    record_adaptive_draft_state(
+        stats,
+        {
+            "last_adjustment": "decrease",
+            "last_effective_adjustment": "decrease",
+            "draft_len_increase_total": 0,
+            "draft_len_decrease_total": 1,
+            "draft_len_cooldown_total": 0,
+            "draft_len_clamped_total": 0,
+        },
+    )
+    record_adaptive_draft_state(
+        stats,
+        {
+            "last_adjustment": "cooldown",
+            "last_effective_adjustment": "decrease",
+            "draft_len_increase_total": 0,
+            "draft_len_decrease_total": 1,
+            "draft_len_cooldown_total": 1,
+            "draft_len_clamped_total": 0,
+        },
+    )
+
+    assert stats["draft_len_last_adjustment"] == "cooldown"
+    assert stats["draft_len_last_effective_adjustment"] == "decrease"
+    assert stats["draft_len_increase_total"] == 0
+    assert stats["draft_len_decrease_total"] == 1
+    assert stats["draft_len_cooldown_total"] == 1
+    assert stats["draft_len_clamped_total"] == 0
+
+
+def test_update_adaptive_draft_len_with_state_counts_effective_adjustments_and_clamps():
+    state = {}
+
+    decreased = update_adaptive_draft_len_with_state(32, drafted=32, accepted=8, recovered=True, state=state)
+    cooldown = update_adaptive_draft_len_with_state(decreased, drafted=28, accepted=28, recovered=False, state=state)
+    clamped = update_adaptive_draft_len_with_state(24, drafted=24, accepted=1, recovered=True, state=state)
+
+    assert decreased == 28
+    assert cooldown == 28
+    assert clamped == 24
+    assert state["draft_len_decrease_total"] == 1
+    assert state["draft_len_cooldown_total"] == 1
+    assert state["draft_len_clamped_total"] == 1
+    assert state["last_adjustment"] == "clamped"
+    assert state["last_effective_adjustment"] == "decrease"
+
+
+def test_finalize_zmq_draft_stats_adds_per_chunk_and_per_call_metrics():
+    stats = init_zmq_draft_stats(draft_len=32)
+    record_zmq_draft_chunk(stats, drafted=32, accepted=20, recovered=True)
+    record_zmq_draft_latency(
+        stats,
+        student_http_ms=64.0,
+        teacher_replay_ms=32.0,
+        cache_metrics={"verifier_queue_ms": 8.0, "verifier_total_ms": 16.0},
+    )
+
+    finalize_zmq_draft_stats(stats)
+
+    assert stats["student_http_ms_per_chunk"] == pytest.approx(64.0)
+    assert stats["teacher_replay_ms_per_chunk"] == pytest.approx(32.0)
+    assert stats["verifier_queue_ms_per_chunk"] == pytest.approx(8.0)
+    assert stats["accepted_tokens_per_student_http_call"] == pytest.approx(20.0)
+    assert stats["rejected_ratio"] == pytest.approx(12 / 32)
+
+
 def test_init_zmq_draft_stats_records_configured_adaptive_bounds():
     stats = init_zmq_draft_stats(draft_len=32, draft_len_min=16, draft_len_max=32)
 
@@ -979,6 +1446,22 @@ def test_resolve_zmq_adaptive_draft_policy_sorts_bounds_and_clamps_step():
         tgsopd_zmq_draft_adaptive_step = 0
 
     assert resolve_zmq_adaptive_draft_policy(_Args(), draft_len=64) == (40, 16, 40, 1)
+
+
+def test_resolve_zmq_adaptive_draft_strategy_preserves_safe_defaults():
+    class _Args:
+        pass
+
+    assert resolve_zmq_adaptive_draft_strategy(_Args()) == ("accept_ratio", 28, 800.0)
+
+
+def test_resolve_zmq_adaptive_draft_strategy_reads_accepted_per_call_config():
+    class _Args:
+        tgsopd_zmq_draft_adaptive_policy = "accepted_per_call"
+        tgsopd_zmq_draft_target_accepted_per_call = 32
+        tgsopd_zmq_draft_latency_backoff_ms = 1200
+
+    assert resolve_zmq_adaptive_draft_strategy(_Args()) == ("accepted_per_call", 32, 1200.0)
 
 
 @pytest.mark.asyncio
@@ -1049,6 +1532,426 @@ async def test_zmq_draft_verify_uses_consistent_hashing_header_for_student_draft
     stats = result.metadata["tgsopd_zmq_draft_verify"]
     assert stats["student_rid_chunks"] == 1
     assert stats["student_sticky_header_chunks"] == 1
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_uses_student_coalescer_when_enabled(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    class _AcceptAllStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            pass
+
+        def connect(self):
+            pass
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            return type(
+                "_Payload",
+                (),
+                {
+                    "top_k_ids_rows": [[token_id, token_id + 100] for token_id in draft_token_ids],
+                    "metrics": {},
+                },
+            )()
+
+        def notify_eos(self, req_id):
+            pass
+
+        def close(self):
+            pass
+
+    class _FakeCoalescer:
+        def __init__(self):
+            self.calls = []
+
+        async def submit(self, url, payload, headers, req_id, start_step, routing_key=None, timeout_ms=None):
+            self.calls.append(
+                {
+                    "url": url,
+                    "payload": payload,
+                    "headers": headers,
+                    "req_id": req_id,
+                    "start_step": start_step,
+                    "routing_key": routing_key,
+                    "timeout_ms": timeout_ms,
+                }
+            )
+            return type(
+                "_Result",
+                (),
+                {
+                    "response": {"output_ids": [10], "meta_info": {"output_token_logprobs": [(-0.1, 10)]}},
+                    "queue_wait_ms": 3.0,
+                    "http_ms": 7.0,
+                    "flush_size": 2,
+                    "mode": "single",
+                    "physical_http_calls": 1.0,
+                },
+            )()
+
+    async def fake_post(url, payload, headers=None):
+        raise AssertionError("direct post should not be used when coalescer is enabled")
+
+    coalescer = _FakeCoalescer()
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AcceptAllStudentChannel)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr(zmq_draft_verify_generate, "get_student_draft_coalescer", lambda args, post_fn=None: coalescer)
+
+    sample = Sample(
+        prompt="p",
+        tokens=[1, 2],
+        rollout_tokens=[1, 2],
+        session_id="session-a",
+        metadata={"tgsopd_req_id": "req-1"},
+    )
+    result = await generate_zmq_draft_verify_tgsopd(
+        Namespace(
+            load="/tmp/model",
+            model_path=None,
+            sglang_router_ip="127.0.0.1",
+            sglang_router_port=30000,
+            sglang_router_policy="consistent_hashing",
+            tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+            tgsopd_zmq_draft_len=1,
+            tgsopd_step_timeout_ms=10000,
+            tgsopd_zmq_draft_coalesce_student=True,
+            tgsopd_zmq_draft_coalesce_window_ms=5,
+            tgsopd_zmq_draft_coalesce_max_batch_size=8,
+            tgsopd_zmq_draft_coalesce_max_inflight=4,
+            tgsopd_zmq_draft_coalesce_mode="single",
+        ),
+        sample,
+        {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert result.tokens == [1, 2, 10]
+    assert coalescer.calls == [
+        {
+            "url": "http://127.0.0.1:30000/generate",
+            "payload": {
+                "input_ids": [1, 2],
+                "sampling_params": {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+                "return_logprob": True,
+                "rid": "req-1:draft:0",
+            },
+            "headers": {"X-SMG-Routing-Key": "session-a"},
+            "req_id": "req-1",
+            "start_step": 0,
+            "routing_key": "session-a",
+            "timeout_ms": 10000,
+        }
+    ]
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["student_coalescer_enabled"] is True
+    assert stats["student_coalescer_mode"] == "single"
+    assert stats["student_coalescer_queue_ms_sum"] == pytest.approx(3.0)
+    assert stats["student_coalescer_flush_size_sum"] == 2
+    assert stats["student_coalescer_flush_size_max"] == 2
+    assert stats["student_coalescer_physical_http_calls"] == 1
+
+
+def test_record_student_coalescer_result_uses_fractional_physical_call_for_batch_result():
+    stats = init_zmq_draft_stats(32)
+    result = type(
+        "_Result",
+        (),
+        {
+            "queue_wait_ms": 2.0,
+            "flush_size": 4,
+            "mode": "batch",
+            "physical_http_calls": 0.25,
+        },
+    )()
+
+    zmq_draft_verify_generate.record_student_coalescer_result(stats, result)
+
+    assert stats["student_coalescer_mode"] == "batch"
+    assert stats["student_coalescer_queue_ms_sum"] == pytest.approx(2.0)
+    assert stats["student_coalescer_flush_size_sum"] == 4
+    assert stats["student_coalescer_flush_size_max"] == 4
+    assert stats["student_coalescer_physical_http_calls"] == pytest.approx(0.25)
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_direct_worker_posts_same_payload_rid_and_headers(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    class _AcceptAllStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            pass
+
+        def connect(self):
+            pass
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            return type(
+                "_Payload",
+                (),
+                {
+                    "top_k_ids_rows": [[token_id, token_id + 100] for token_id in draft_token_ids],
+                    "metrics": {},
+                },
+            )()
+
+        def notify_eos(self, req_id):
+            pass
+
+        def close(self):
+            pass
+
+    async def fake_get(url):
+        return {"urls": ["http://worker-a:30000", "http://worker-b:30000"]}
+
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append({"url": url, "payload": copy.deepcopy(payload), "headers": copy.deepcopy(headers)})
+        return {"output_ids": [10], "meta_info": {"output_token_logprobs": [(-0.1, 10)]}}
+
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AcceptAllStudentChannel)
+    monkeypatch.setattr("relax.utils.http_utils.get", fake_get)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+
+    sample = Sample(
+        prompt="p",
+        tokens=[1, 2],
+        rollout_tokens=[1, 2],
+        session_id="session-a",
+        metadata={"tgsopd_req_id": "req-1"},
+    )
+    result = await generate_zmq_draft_verify_tgsopd(
+        Namespace(
+            load="/tmp/model",
+            model_path=None,
+            sglang_router_ip="127.0.0.1",
+            sglang_router_port=30000,
+            sglang_router_policy="consistent_hashing",
+            use_slime_router=True,
+            tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+            tgsopd_zmq_draft_len=1,
+            tgsopd_step_timeout_ms=10000,
+            tgsopd_zmq_draft_direct_worker=True,
+        ),
+        sample,
+        {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    expected_worker = select_sticky_worker_url(["http://worker-a:30000", "http://worker-b:30000"], "req-1")
+    assert result.tokens == [1, 2, 10]
+    assert calls == [
+        {
+            "url": f"{expected_worker}/generate",
+            "payload": {
+                "input_ids": [1, 2],
+                "sampling_params": {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+                "return_logprob": True,
+                "rid": "req-1:draft:0",
+            },
+            "headers": {"X-SMG-Routing-Key": "session-a"},
+        }
+    ]
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["student_direct_worker_enabled"] is True
+    assert stats["student_direct_worker_chunks"] == 1
+    assert stats["student_router_chunks"] == 0
+    assert stats["student_direct_worker_fallback_posts"] == 0
+    assert stats["student_rid_chunks"] == 1
+    assert stats["student_sticky_header_chunks"] == 1
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_direct_worker_post_failure_falls_back_to_router(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    class _AcceptAllStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            pass
+
+        def connect(self):
+            pass
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            return type("_Payload", (), {"top_k_ids_rows": [[10, 11]], "metrics": {}})()
+
+        def notify_eos(self, req_id):
+            pass
+
+        def close(self):
+            pass
+
+    async def fake_get(url):
+        return {"urls": ["http://worker-a:30000", "http://worker-b:30000"]}
+
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append({"url": url, "payload": copy.deepcopy(payload), "headers": copy.deepcopy(headers)})
+        if url.startswith("http://worker-"):
+            raise RuntimeError("worker direct failed")
+        return {"output_ids": [10], "meta_info": {"output_token_logprobs": [(-0.1, 10)]}}
+
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AcceptAllStudentChannel)
+    monkeypatch.setattr("relax.utils.http_utils.get", fake_get)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+
+    sample = Sample(
+        prompt="p",
+        tokens=[1, 2],
+        rollout_tokens=[1, 2],
+        session_id="session-a",
+        metadata={"tgsopd_req_id": "req-1"},
+    )
+    result = await generate_zmq_draft_verify_tgsopd(
+        Namespace(
+            load="/tmp/model",
+            model_path=None,
+            sglang_router_ip="127.0.0.1",
+            sglang_router_port=30000,
+            sglang_router_policy="consistent_hashing",
+            use_slime_router=True,
+            tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+            tgsopd_zmq_draft_len=1,
+            tgsopd_step_timeout_ms=10000,
+            tgsopd_zmq_draft_direct_worker=True,
+        ),
+        sample,
+        {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    expected_worker = select_sticky_worker_url(["http://worker-a:30000", "http://worker-b:30000"], "req-1")
+    assert result.tokens == [1, 2, 10]
+    assert [call["url"] for call in calls] == [f"{expected_worker}/generate", "http://127.0.0.1:30000/generate"]
+    assert calls[0]["payload"] == calls[1]["payload"]
+    assert calls[0]["headers"] == calls[1]["headers"]
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["student_direct_worker_post_errors"] == 1
+    assert stats["student_direct_worker_fallback_posts"] == 1
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_uses_student_coalescer_with_direct_worker_url(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    class _AcceptAllStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            pass
+
+        def connect(self):
+            pass
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            return type("_Payload", (), {"top_k_ids_rows": [[10, 110]], "metrics": {}})()
+
+        def notify_eos(self, req_id):
+            pass
+
+        def close(self):
+            pass
+
+    class _FakeCoalescer:
+        def __init__(self):
+            self.calls = []
+
+        async def submit(self, url, payload, headers, req_id, start_step, routing_key=None, timeout_ms=None):
+            self.calls.append(
+                {
+                    "url": url,
+                    "payload": copy.deepcopy(payload),
+                    "headers": copy.deepcopy(headers),
+                    "req_id": req_id,
+                    "start_step": start_step,
+                    "routing_key": routing_key,
+                    "timeout_ms": timeout_ms,
+                }
+            )
+            return type(
+                "_Result",
+                (),
+                {
+                    "response": {"output_ids": [10], "meta_info": {"output_token_logprobs": [(-0.1, 10)]}},
+                    "queue_wait_ms": 3.0,
+                    "http_ms": 7.0,
+                    "flush_size": 2,
+                    "mode": "single",
+                    "physical_http_calls": 1.0,
+                },
+            )()
+
+    async def fake_get(url):
+        return {"urls": ["http://worker-a:30000", "http://worker-b:30000"]}
+
+    async def fake_post(url, payload, headers=None):
+        raise AssertionError("direct post should not be used when coalescer is enabled")
+
+    coalescer = _FakeCoalescer()
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AcceptAllStudentChannel)
+    monkeypatch.setattr("relax.utils.http_utils.get", fake_get)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr(zmq_draft_verify_generate, "get_student_draft_coalescer", lambda args, post_fn=None: coalescer)
+
+    sample = Sample(
+        prompt="p",
+        tokens=[1, 2],
+        rollout_tokens=[1, 2],
+        session_id="session-a",
+        metadata={"tgsopd_req_id": "req-1"},
+    )
+    result = await generate_zmq_draft_verify_tgsopd(
+        Namespace(
+            load="/tmp/model",
+            model_path=None,
+            sglang_router_ip="127.0.0.1",
+            sglang_router_port=30000,
+            sglang_router_policy="consistent_hashing",
+            use_slime_router=True,
+            tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+            tgsopd_zmq_draft_len=1,
+            tgsopd_step_timeout_ms=10000,
+            tgsopd_zmq_draft_direct_worker=True,
+            tgsopd_zmq_draft_coalesce_student=True,
+            tgsopd_zmq_draft_coalesce_window_ms=5,
+            tgsopd_zmq_draft_coalesce_max_batch_size=8,
+            tgsopd_zmq_draft_coalesce_max_inflight=4,
+            tgsopd_zmq_draft_coalesce_mode="single",
+        ),
+        sample,
+        {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    expected_worker = select_sticky_worker_url(["http://worker-a:30000", "http://worker-b:30000"], "req-1")
+    assert result.tokens == [1, 2, 10]
+    assert coalescer.calls == [
+        {
+            "url": f"{expected_worker}/generate",
+            "payload": {
+                "input_ids": [1, 2],
+                "sampling_params": {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+                "return_logprob": True,
+                "rid": "req-1:draft:0",
+            },
+            "headers": {"X-SMG-Routing-Key": "session-a"},
+            "req_id": "req-1",
+            "start_step": 0,
+            "routing_key": "session-a",
+            "timeout_ms": 10000,
+        }
+    ]
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["student_coalescer_enabled"] is True
+    assert stats["student_direct_worker_chunks"] == 1
 
 
 @pytest.mark.asyncio
@@ -1222,6 +2125,13 @@ def test_teacher_channel_routes_forced_replies_by_step_without_superseding_same_
             "32",
             "--tgsopd-zmq-draft-adaptive-step",
             "8",
+            "--tgsopd-zmq-draft-adaptive-policy",
+            "accepted_per_call",
+            "--tgsopd-zmq-draft-target-accepted-per-call",
+            "28",
+            "--tgsopd-zmq-draft-latency-backoff-ms",
+            "800",
+            "--tgsopd-zmq-draft-direct-worker",
         ]
     )
 
@@ -1231,3 +2141,13 @@ def test_teacher_channel_routes_forced_replies_by_step_without_superseding_same_
     assert args.tgsopd_zmq_draft_adaptive_min_len == 16
     assert args.tgsopd_zmq_draft_adaptive_max_len == 32
     assert args.tgsopd_zmq_draft_adaptive_step == 8
+    assert args.tgsopd_zmq_draft_adaptive_policy == "accepted_per_call"
+    assert args.tgsopd_zmq_draft_target_accepted_per_call == 28
+    assert args.tgsopd_zmq_draft_latency_backoff_ms == 800
+    assert args.tgsopd_zmq_draft_direct_worker is True
+
+    default_args = parser.parse_args([])
+    assert default_args.tgsopd_zmq_draft_adaptive_policy == "accept_ratio"
+    assert default_args.tgsopd_zmq_draft_target_accepted_per_call == 28
+    assert default_args.tgsopd_zmq_draft_latency_backoff_ms == 800
+    assert default_args.tgsopd_zmq_draft_direct_worker is False

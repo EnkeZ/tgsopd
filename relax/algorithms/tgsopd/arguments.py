@@ -135,9 +135,37 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         help="Adaptive draft length adjustment step for outer-http ZMQ draft/verify.",
     )
     group.add_argument(
+        "--tgsopd-zmq-draft-adaptive-policy",
+        type=str,
+        choices=("accept_ratio", "accepted_per_call"),
+        default="accept_ratio",
+        help="Adaptive draft length policy for outer-http ZMQ draft/verify.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-target-accepted-per-call",
+        type=int,
+        default=28,
+        help="Target accepted tokens per student HTTP call for accepted_per_call adaptive draft policy.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-latency-backoff-ms",
+        type=float,
+        default=800.0,
+        help="Do not increase draft length in accepted_per_call policy when student HTTP latency exceeds this ms.",
+    )
+    group.add_argument(
         "--tgsopd-zmq-draft-teacher-url",
         type=str,
         default="http://127.0.0.1:30010",
         help="Teacher SGLang base URL for legacy-ZMQ outer-http draft/verify mode.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-direct-worker",
+        action="store_true",
+        help=(
+            "Opt-in: send legacy-ZMQ outer-http student draft /generate requests directly to a sticky "
+            "rollout SGLang worker discovered from the router, bypassing one router hop. Falls back to "
+            "router /generate on discovery or request failure."
+        ),
     )
     return parser

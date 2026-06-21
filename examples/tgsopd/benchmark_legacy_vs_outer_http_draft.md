@@ -4,7 +4,7 @@
 
 ## 结论
 
-默认 SGLang + `legacy-zmq` outer-http draft32 + sticky routing + lifecycle opt-ins 是当前四卡拓扑下的 TGSOPD fast path。相比 legacy strict per-token，当前观测到约 `5.67×`～`5.88×` step-time 加速。
+默认 SGLang + `legacy-zmq` outer-http draft32 + sticky routing 是当前四卡拓扑下的 TGSOPD fast path。下表 fast path 结果使用 benchmark preset 显式启用 lifecycle fast path；正式训练默认不启用这些 lifecycle opt-ins，以稳定优先。相比 legacy strict per-token，当前观测到约 `5.67×`～`5.88×` step-time 加速。
 
 | Mode                        | Step time excl. step0 | Train wait excl. step0 | Tail-4 step time | Tail-4 train wait |
 | --------------------------- | --------------------: | ---------------------: | ---------------: | ----------------: |
@@ -31,7 +31,7 @@ MAX_RESP_LENGTH=256
 NUM_ROLLOUT=6
 ```
 
-该拓扑用于对比 legacy strict 与 outer-http draft32，不在 smoke preset 内隐式开启 draft verify；具体模式由 benchmark 命令显式设置。
+该拓扑用于对比 legacy strict 与 outer-http draft32；`benchmark` preset 会启用 outer-http draft32、sticky routing，并显式启用三项 lifecycle fast path，以便复现历史速度对比。正式 `train` profile 不默认启用 lifecycle fast path。
 
 ## Baseline：legacy ZMQ strict per-token
 
@@ -73,6 +73,7 @@ TGSOPD_ZMQ_DRAFT_MODE=outer-http
 TGSOPD_ZMQ_DRAFT_LEN=32
 TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY=1
 SGLANG_ROUTER_POLICY=consistent_hashing
+# benchmark lifecycle fast path（正式训练默认不启用）
 TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY=0
 TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY=1
 TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY=0
@@ -102,6 +103,7 @@ Draft tail-4 指标：
 
 - `outer-http draft32` 仍属于 `legacy-zmq` 拓扑，不依赖 native actor-local student engine。
 - 该路径通过 chunked student draft + teacher forced replay/top-K verify 减少 per-token ZMQ 往返，同时使用 `consistent_hashing` 提升 student draft chunk 的 sticky routing 稳定性。
+- outer-http draft path 默认使用保守 stateful adaptive draft length，初始值为 draft32，默认边界为 24–48；如需复现固定 draft32，可设置 `TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN=32 TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN=32`。
 - 当前推荐默认禁用 ids-only forced replay fast path：`TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY=1`。本次 fast path 指标来自完整 `input_top_logprobs` fallback 语义。
 - legacy strict per-token 应继续保留用于语义对照和兼容性验证，但四卡 benchmark 中明显不健康，不应作为性能主线。
 

@@ -35,26 +35,25 @@ bash examples/tgsopd/start_all.sh
 推荐配置：
 
 ```bash
-SMOKE=1 \
+TGSOPD_RUN_PROFILE=train \
 TGSOPD_MODE=legacy-zmq \
 TGSOPD_ZMQ_DRAFT_VERIFY=1 \
 TGSOPD_ZMQ_DRAFT_MODE=outer-http \
 TGSOPD_ZMQ_DRAFT_LEN=32 \
 SGLANG_ROUTER_POLICY=consistent_hashing \
-TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY=0 \
-TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY=1 \
-TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY=0 \
 bash examples/tgsopd/start_all.sh
 ```
+
+正式训练默认稳定优先：不默认跳过 `wake_up` 阶段 `clear_memory()`，也不默认把 process group destroy 后等待时间压到 0。三项 lifecycle fast path 只建议在 benchmark / 压测中显式启用。
 
 关键点：
 
 - `TGSOPD_ZMQ_DRAFT_MODE` 只支持 `outer-http`。
 - `SGLANG_ROUTER_POLICY=consistent_hashing` 用于提升 chunk 请求 sticky routing 命中率。
-- `TGSOPD_ZMQ_DRAFT_LEN=32` 是当前推荐的固定 draft 长度。
+- `TGSOPD_ZMQ_DRAFT_LEN=32` 是初始 draft 长度；默认启用保守 stateful adaptive 控制器，边界为 `TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN=24`、`TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN=48`、`TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP=4`。如需复现固定 draft32，可设置 `TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN=32 TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN=32`。
 - teacher verifier sidecar 由启动脚本自动拉起；重新启动前会清理 stale verifier，避免旧 verifier 抢 draft pull 导致 step0 timeout。
 
-四卡 benchmark 对比见 [legacy ZMQ strict vs outer-http draft32](benchmark_legacy_vs_outer_http_draft.md)。当前结论是：默认 SGLang + outer-http draft32 + sticky routing + lifecycle opt-ins 相比 legacy strict per-token 约 `5.67×`～`5.88×` 更快。
+四卡 benchmark 对比见 [legacy ZMQ strict vs outer-http draft32](benchmark_legacy_vs_outer_http_draft.md)。当前结论是：默认 SGLang + outer-http draft32 + sticky routing 在 benchmark lifecycle fast path 下，相比 legacy strict per-token 约 `5.67×`～`5.88×` 更快。
 
 ## 一键启动
 
@@ -85,7 +84,7 @@ SGLANG_ATTENTION_BACKEND=flashinfer bash examples/tgsopd/start_all.sh
 TGSOPD_RUN_PROFILE=benchmark TGSOPD_ZMQ_DRAFT_VERIFY=0 bash examples/tgsopd/start_all.sh
 ```
 
-`TGSOPD_RUN_PROFILE=train` 和 `benchmark` 默认会收敛到当前 fast path：`legacy-zmq` + `outer-http draft32` + `consistent_hashing` + lifecycle opt-ins。也就是说通常不需要再手写 `TGSOPD_ZMQ_DRAFT_VERIFY=1`、`TGSOPD_ZMQ_DRAFT_MODE=outer-http`、`TGSOPD_ZMQ_DRAFT_LEN=32` 或三项 lifecycle 变量。
+`TGSOPD_RUN_PROFILE=train` 和 `benchmark` 默认都会收敛到当前 draft fast path：`legacy-zmq` + `outer-http draft32` + `consistent_hashing`。区别是正式训练默认稳定优先，不默认启用三项 lifecycle fast path；`benchmark` preset 会显式启用 lifecycle fast path，用于复现历史性能对比。
 
 当前 outer-http draft/verify custom generation 只覆盖训练 rollout 路径，依赖训练 sample 的 draft chunk metadata、teacher verifier sidecar 与 ZMQ coordinator 合约；evaluation 侧没有这套 metadata/sidecar contract。因此 fast path profile 默认 `SKIP_ALL_EVAL=1`，不传 `eval-interval` / `eval-prompt-data`，避免误入 eval 后报 `ZMQ draft/verify TGSOPD custom generation does not support evaluation`。如需正式 eval，应先实现 eval fallback 或单独跑非 draft/verify eval。
 
@@ -104,7 +103,7 @@ TGSOPD_RUN_PROFILE=smoke SGLANG_ATTENTION_BACKEND=fa3 bash examples/tgsopd/start
 TGSOPD_RUN_PROFILE=smoke MAX_RESP_LENGTH=128 bash examples/tgsopd/start_all.sh
 ```
 
-四卡 backend benchmark 使用 `TGSOPD_RUN_PROFILE=benchmark`；benchmark preset 已内置 outer-http draft32、sticky routing 和 lifecycle opt-ins，常用时只需覆盖步数和后端：
+四卡 backend benchmark 使用 `TGSOPD_RUN_PROFILE=benchmark`；benchmark preset 已内置 outer-http draft32、sticky routing 和 lifecycle fast path，常用时只需覆盖步数和后端：
 
 ```bash
 TGSOPD_RUN_PROFILE=benchmark \
@@ -215,7 +214,9 @@ SMOKE=1 TGSOPD_MODE=legacy-zmq bash examples/tgsopd/start_all.sh
 
 ## Lifecycle/offload opt-ins
 
-outer-http draft32 当前推荐叠加以下 opt-in 来减少 process group lifecycle 开销：
+正式训练默认稳定优先，不默认设置以下三项 lifecycle fast path。也就是说默认会在 `wake_up()` 执行 `clear_memory()`，并沿用 process group destroy 的代码默认等待，降低 Ray actor / NCCL socket 生命周期抖动风险。
+
+如果只是在 benchmark / 压测中复现最快路径，可显式启用：
 
 ```bash
 TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY=0
@@ -223,4 +224,4 @@ TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY=1
 TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY=0
 ```
 
-这些 opt-in 只应在 `use_tgsopd && tgsopd_mode == legacy-zmq` 下生效，不改变普通训练默认行为。`delay=0` 表示仍执行 destroy，只跳过额外 post-destroy sleep；不要跳过 update 阶段的 destroy 本身。
+这些 opt-in 只应在 `use_tgsopd && tgsopd_mode == legacy-zmq` 下生效，不改变普通训练默认行为。`delay=0` 表示仍执行 destroy，只跳过额外 post-destroy sleep；不要跳过 update 阶段的 destroy 本身。若正式长 response 训练出现 Ray `ActorUnavailableError`、`Socket closed` 或大量 stale worker RPC，优先确认没有在外部环境中显式设置这三项变量。

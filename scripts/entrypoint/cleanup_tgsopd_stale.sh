@@ -366,7 +366,6 @@ _relax_cleanup_tgsopd_sidecars() {
     _relax_cleanup_force_free_teacher_port "${teacher_port}"
     pkill -9 -f "sglang.launch_server.*${teacher_port}" 2>/dev/null || true
     pkill -9 -f "sglang.launch_server.*--port[[:space:]]*${teacher_port}" 2>/dev/null || true
-    pkill -9 sglang 2>/dev/null || true
     sleep 2
 
     if ! _relax_cleanup_wait_port_free "${teacher_host}" "${teacher_port}" 15; then

@@ -25,6 +25,14 @@ def _draft_verify_args_branch(text: str) -> str:
     return text[start:end]
 
 
+def _shell_function_block(text: str, name: str) -> str:
+    start = text.index(f"{name}()")
+    next_function = text.find("\nrelax_tgsopd_", start + len(name))
+    if next_function == -1:
+        return text[start:]
+    return text[start:next_function]
+
+
 def test_zmq_draft_teacher_verifier_auto_launch_is_legacy_only():
     text = RUN_SCRIPT.read_text()
     marker = "relax.algorithms.tgsopd.zmq_draft_teacher_verify"
@@ -111,14 +119,57 @@ def test_benchmark_profile_uses_four_gpu_topology_for_legacy_and_outer_http_comp
     assert 'export TGSOPD_ZMQ_DRAFT_LEN="${TGSOPD_ZMQ_DRAFT_LEN:-32}"' in text
     assert 'export TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY="${TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY:-1}"' in text
     assert 'export SGLANG_ROUTER_POLICY="${SGLANG_ROUTER_POLICY:-consistent_hashing}"' in text
+    assert 'export TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN="${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN:-24}"' in text
+    assert 'export TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN="${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN:-48}"' in text
+    assert 'export TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP="${TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP:-4}"' in text
+
+
+def test_fast_path_defaults_do_not_include_lifecycle_fast_path_defaults():
+    text = SMOKE_PRESET.read_text()
+    fast_path_defaults = _shell_function_block(text, "relax_tgsopd_apply_fast_path_defaults")
+
+    assert 'export TGSOPD_ZMQ_DRAFT_VERIFY="${TGSOPD_ZMQ_DRAFT_VERIFY:-1}"' in fast_path_defaults
+    assert 'export TGSOPD_ZMQ_DRAFT_MODE="${TGSOPD_ZMQ_DRAFT_MODE:-outer-http}"' in fast_path_defaults
+    assert 'export SGLANG_ROUTER_POLICY="${SGLANG_ROUTER_POLICY:-consistent_hashing}"' in fast_path_defaults
+    assert "TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY" not in fast_path_defaults
+    assert "TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY" not in fast_path_defaults
+    assert "TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY" not in fast_path_defaults
+
+
+def test_train_profile_does_not_default_lifecycle_fast_path():
+    text = SMOKE_PRESET.read_text()
+    train_profile = _shell_function_block(text, "relax_tgsopd_apply_train_profile")
+
+    assert "relax_tgsopd_apply_fast_path_defaults" in train_profile
+    assert "relax_tgsopd_apply_lifecycle_fast_path_defaults" not in train_profile
+
+
+def test_benchmark_profile_explicitly_enables_lifecycle_fast_path():
+    text = SMOKE_PRESET.read_text()
+    marker = 'elif [ "${_smoke_profile}" = "benchmark" ]; then'
+    start = text.index(marker)
+    end = text.index("export SWANLAB_RUN_SUFFIX", start)
+    benchmark = text[start:end]
+
+    assert "relax_tgsopd_apply_fast_path_defaults" in benchmark
+    assert "relax_tgsopd_apply_lifecycle_fast_path_defaults" in benchmark
+
+
+def test_lifecycle_fast_path_defaults_are_available_for_benchmark():
+    text = SMOKE_PRESET.read_text()
+    lifecycle_defaults = _shell_function_block(text, "relax_tgsopd_apply_lifecycle_fast_path_defaults")
+
     assert (
         'export TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY="${TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY:-0}"'
-        in text
+        in lifecycle_defaults
     )
-    assert 'export TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY="${TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY:-1}"' in text
+    assert (
+        'export TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY="${TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY:-1}"'
+        in lifecycle_defaults
+    )
     assert (
         'export TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY="${TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY:-0}"'
-        in text
+        in lifecycle_defaults
     )
 
 
@@ -179,6 +230,23 @@ def test_legacy_zmq_draft_verify_defaults_to_consistent_hashing_router_policy():
     assert '--sglang-router-policy "${SGLANG_ROUTER_POLICY}"' in branch
 
 
+def test_zmq_draft_direct_worker_env_is_forwarded_to_train_cli():
+    text = RUN_SCRIPT.read_text()
+    branch = _draft_verify_args_branch(text)
+
+    assert 'if [ "${TGSOPD_ZMQ_DRAFT_DIRECT_WORKER:-0}" = "1" ]; then' in branch
+    assert "TGSOPD_ARGS+=(--tgsopd-zmq-draft-direct-worker)" in branch
+
+
+def test_zmq_draft_accepted_per_call_policy_env_is_forwarded_to_train_cli():
+    text = RUN_SCRIPT.read_text()
+    branch = _draft_verify_args_branch(text)
+
+    assert '[ -n "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-adaptive-policy "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY}")' in branch
+    assert '[ -n "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-target-accepted-per-call "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL}")' in branch
+    assert '[ -n "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-latency-backoff-ms "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS}")' in branch
+
+
 def test_teacher_sglang_pythonpath_is_isolated_from_ray_runtime():
     text = RUN_SCRIPT.read_text()
     source_marker = 'source "${RELAX_DIR}/scripts/entrypoint/local.sh"'
@@ -211,3 +279,18 @@ def test_zmq_draft_teacher_verifier_supports_optional_ids_only_consistency_check
     assert 'if [ "${TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY:-0}" = "1" ]; then' in text
     assert "TGSOPD_ZMQ_DRAFT_TEACHER_EXTRA_ARGS+=(--disable-ids-only)" in text
     assert '"${TGSOPD_ZMQ_DRAFT_TEACHER_EXTRA_ARGS[@]}"' in text
+
+
+def test_run_script_registers_exit_cleanup_for_auto_launched_sidecars():
+    text = RUN_SCRIPT.read_text()
+    cleanup_start = text.index("_relax_tgsopd_cleanup_auto_sidecars()")
+    launch_start = text.index("# Step 1: 启动 TGSOPD 协调器")
+    cleanup_block = text[cleanup_start:launch_start]
+
+    assert cleanup_start < launch_start
+    assert 'trap _relax_tgsopd_cleanup_auto_sidecars EXIT INT TERM' in cleanup_block
+    assert 'kill "${TEACHER_DRAFT_VERIFIER_PID}"' in cleanup_block
+    assert 'kill "${TEACHER_PID}"' in cleanup_block
+    assert 'kill "${COORD_PID}"' in cleanup_block
+    assert '_relax_cleanup_force_free_teacher_port "${TEACHER_PORT}"' in cleanup_block
+    assert '[ -n "${KEEP_EXTERNAL_PROCESSES:-}" ] && return 0' in cleanup_block
