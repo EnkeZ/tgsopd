@@ -34,7 +34,10 @@ from relax.algorithms.tgsopd.zmq_draft_teacher_verify import (
 )
 from relax.algorithms.tgsopd import zmq_draft_verify_generate
 from relax.algorithms.tgsopd.arguments import add_tgsopd_arguments
+from relax.algorithms.tgsopd.stateful_session import TgsopdStatefulSessionClient
 from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
+    StudentDraftGenerateRoute,
+    build_and_submit_student_draft,
     build_student_draft_headers,
     build_student_draft_payload,
     build_student_draft_rid,
@@ -51,6 +54,7 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     record_zmq_draft_latency,
     resolve_student_draft_generate_route,
     resolve_student_draft_generate_url,
+    resolve_student_draft_stateful_session,
     resolve_zmq_adaptive_draft_policy,
     resolve_zmq_adaptive_draft_strategy,
     select_recovery_token,
@@ -930,6 +934,307 @@ async def test_resolve_student_draft_generate_route_falls_back_to_router_on_empt
     assert route.mode == "router_fallback"
     assert route.fallback_reason == "empty_workers"
     assert stats["student_direct_worker_empty_discovery"] == 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_student_draft_stateful_session_default_off_skips_probe_create():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        return {}
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+    )
+
+    client = await resolve_student_draft_stateful_session(Namespace(), route, "req-1", fake_post, stats)
+
+    assert client is None
+    assert calls == []
+    assert stats["student_stateful_session_requested"] is False
+    assert stats["student_stateful_session_enabled"] is False
+    assert stats["student_stateful_session_probe_attempts"] == 0
+    assert stats["student_stateful_session_create_attempts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_resolve_student_draft_stateful_session_requires_direct_worker_route():
+    async def fake_post(url, payload, headers=None):
+        raise AssertionError("stateful resolver should not probe non-direct-worker routes")
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    route = StudentDraftGenerateRoute(url="http://router:30000/generate", mode="router")
+
+    client = await resolve_student_draft_stateful_session(
+        Namespace(tgsopd_zmq_draft_stateful_session=True),
+        route,
+        "req-1",
+        fake_post,
+        stats,
+    )
+
+    assert client is None
+    assert stats["student_stateful_session_requested"] is True
+    assert stats["student_stateful_session_enabled"] is False
+    assert stats["student_stateful_session_mode"] == "direct_worker_required"
+    assert stats["student_stateful_session_fallback_reason"] == "direct_worker_required"
+
+
+@pytest.mark.asyncio
+async def test_resolve_student_draft_stateful_session_records_probe_unavailable():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        return {"available": False, "mode": "phase1_disabled", "reasons": ["missing_api", "disabled"]}
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+    )
+
+    client = await resolve_student_draft_stateful_session(
+        Namespace(tgsopd_zmq_draft_stateful_session=True),
+        route,
+        "req-1",
+        fake_post,
+        stats,
+    )
+
+    assert client is None
+    assert calls == [("http://worker-a:30000/tgsopd/direct_worker/probe", {}, None)]
+    assert stats["student_stateful_session_probe_attempts"] == 1
+    assert stats["student_stateful_session_create_attempts"] == 0
+    assert stats["student_stateful_session_mode"] == "phase1_disabled"
+    assert stats["student_stateful_session_fallback_reason"] == "missing_api,disabled"
+
+
+@pytest.mark.asyncio
+async def test_resolve_student_draft_stateful_session_creates_client_after_available_probe():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        if url.endswith("/tgsopd/direct_worker/probe"):
+            return {"available": True, "mode": "phase1_session", "reasons": []}
+        if url.endswith("/tgsopd_session_create"):
+            return {"success": True, "session_id": payload["session_id"], "mode": "phase1_session"}
+        raise AssertionError(f"unexpected url {url}")
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000/",
+    )
+
+    client = await resolve_student_draft_stateful_session(
+        Namespace(tgsopd_zmq_draft_stateful_session=True),
+        route,
+        "req-1",
+        fake_post,
+        stats,
+    )
+
+    assert client == TgsopdStatefulSessionClient(
+        worker_url="http://worker-a:30000",
+        session_id="req-1",
+        mode="phase1_session",
+    )
+    assert calls == [
+        ("http://worker-a:30000/tgsopd/direct_worker/probe", {}, None),
+        ("http://worker-a:30000/tgsopd_session_create", {"session_id": "req-1", "fallback_to_generate": True}, None),
+    ]
+    assert stats["student_stateful_session_enabled"] is True
+    assert stats["student_stateful_session_mode"] == "phase1_session"
+    assert stats["student_stateful_session_probe_attempts"] == 1
+    assert stats["student_stateful_session_create_attempts"] == 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_student_draft_stateful_session_records_probe_exception():
+    async def fake_post(url, payload, headers=None):
+        raise TimeoutError("probe timed out")
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+    )
+
+    client = await resolve_student_draft_stateful_session(
+        Namespace(tgsopd_zmq_draft_stateful_session=True),
+        route,
+        "req-1",
+        fake_post,
+        stats,
+    )
+
+    assert client is None
+    assert stats["student_stateful_session_probe_attempts"] == 1
+    assert stats["student_stateful_session_probe_errors"] == 1
+    assert stats["student_stateful_session_create_errors"] == 0
+    assert stats["student_stateful_session_fallback_reason"] == "TimeoutError"
+
+
+@pytest.mark.asyncio
+async def test_resolve_student_draft_stateful_session_records_create_exception():
+    async def fake_post(url, payload, headers=None):
+        if url.endswith("/tgsopd/direct_worker/probe"):
+            return {"available": True, "mode": "phase1_session", "reasons": []}
+        raise RuntimeError("create failed")
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+    )
+
+    client = await resolve_student_draft_stateful_session(
+        Namespace(tgsopd_zmq_draft_stateful_session=True),
+        route,
+        "req-1",
+        fake_post,
+        stats,
+    )
+
+    assert client is None
+    assert stats["student_stateful_session_probe_attempts"] == 1
+    assert stats["student_stateful_session_create_attempts"] == 1
+    assert stats["student_stateful_session_create_errors"] == 1
+    assert stats["student_stateful_session_fallback_reason"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_build_and_submit_student_draft_uses_stateful_session_generate_without_stateless_post():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        if url.endswith("/generate"):
+            raise AssertionError("stateful success path should not call stateless /generate")
+        return {
+            "success": True,
+            "output": {
+                "output_ids": [11, 12],
+                "meta_info": {"output_token_logprobs": [(-0.1, 11), (-0.2, 12)]},
+            },
+        }
+
+    class _Channel:
+        def __init__(self):
+            self.submitted = []
+
+        def submit_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            self.submitted.append((req_id, start_step, list(draft_token_ids), list(prefix_ids)))
+            return "handle-1"
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+    )
+    client = TgsopdStatefulSessionClient("http://worker-a:30000", "req-1", "phase1_session")
+    ch = _Channel()
+
+    result = await build_and_submit_student_draft(
+        args=Namespace(tgsopd_step_timeout_ms=10000),
+        post_fn=fake_post,
+        ch=ch,
+        stats=stats,
+        student_url=route.url,
+        router_student_url="http://router:30000/generate",
+        student_route=route,
+        student_headers={"X-SMG-Routing-Key": "req-1"},
+        req_id="req-1",
+        start_step=0,
+        prefix_ids=[1, 2],
+        current_draft_len=2,
+        sampling_params={"temperature": 0.7, "top_p": 1.0, "top_k": -1},
+        stateful_session=client,
+    )
+
+    assert calls == [
+        (
+            "http://worker-a:30000/tgsopd_session_generate",
+            {
+                "session_id": "req-1",
+                "input_ids": [1, 2],
+                "sampling_params": {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+                "fallback_to_generate": True,
+            },
+            {"X-SMG-Routing-Key": "req-1"},
+        )
+    ]
+    assert result["candidate_token_ids"] == [11, 12]
+    assert result["candidate_logprobs"] == [-0.1, -0.2]
+    assert result["handle"] == "handle-1"
+    assert ch.submitted == [("req-1", 0, [11, 12], [1, 2])]
+    assert stats["student_stateful_session_generate_chunks"] == 1
+    assert stats["student_stateful_session_generate_errors"] == 0
+    assert stats["student_stateful_session_fallback_chunks"] == 0
+
+
+@pytest.mark.asyncio
+async def test_build_and_submit_student_draft_falls_back_to_stateless_generate_on_session_error():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        if url.endswith("/tgsopd_session_generate"):
+            raise RuntimeError("session unavailable")
+        if url.endswith("/generate"):
+            return {"output_ids": [21], "meta_info": {"output_token_logprobs": [(-0.3, 21)]}}
+        raise AssertionError(f"unexpected url {url}")
+
+    class _Channel:
+        def submit_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            return "handle-2"
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+    )
+    client = TgsopdStatefulSessionClient("http://worker-a:30000", "req-1", "phase1_session")
+
+    result = await build_and_submit_student_draft(
+        args=Namespace(tgsopd_step_timeout_ms=10000),
+        post_fn=fake_post,
+        ch=_Channel(),
+        stats=stats,
+        student_url=route.url,
+        router_student_url="http://router:30000/generate",
+        student_route=route,
+        student_headers=None,
+        req_id="req-1",
+        start_step=0,
+        prefix_ids=[1, 2],
+        current_draft_len=2,
+        sampling_params={"temperature": 0.7, "top_p": 1.0, "top_k": -1},
+        stateful_session=client,
+    )
+
+    assert [call[0] for call in calls] == [
+        "http://worker-a:30000/tgsopd_session_generate",
+        "http://worker-a:30000/generate",
+    ]
+    assert result["candidate_token_ids"] == [21]
+    assert stats["student_stateful_session_generate_errors"] == 1
+    assert stats["student_stateful_session_fallback_chunks"] == 1
+    assert stats["student_stateful_session_fallback_reason"] == "RuntimeError"
+    assert stats["student_direct_worker_post_errors"] == 0
+    assert stats["student_direct_worker_fallback_posts"] == 0
 
 
 def test_build_student_draft_headers_uses_session_id_for_consistent_hashing():

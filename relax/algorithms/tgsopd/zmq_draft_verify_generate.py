@@ -12,6 +12,15 @@ from argparse import Namespace
 from dataclasses import dataclass
 from typing import Any
 
+from relax.algorithms.tgsopd.stateful_session import (
+    TgsopdStatefulSessionClient,
+    close_tgsopd_stateful_session,
+    create_tgsopd_stateful_session,
+    generate_tgsopd_stateful_session,
+    is_student_draft_stateful_session_enabled,
+    probe_tgsopd_stateful_session,
+    reset_tgsopd_stateful_session,
+)
 from relax.algorithms.tgsopd.zmq_draft_student_coalescer import (
     get_student_draft_coalescer,
     is_student_draft_coalescer_enabled,
@@ -148,6 +157,25 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "student_direct_worker_post_errors": 0,
         "student_direct_worker_fallback_posts": 0,
         "student_direct_worker_count": 0,
+        "student_stateful_session_requested": False,
+        "student_stateful_session_enabled": False,
+        "student_stateful_session_mode": "off",
+        "student_stateful_session_probe_attempts": 0,
+        "student_stateful_session_probe_errors": 0,
+        "student_stateful_session_create_attempts": 0,
+        "student_stateful_session_create_errors": 0,
+        "student_stateful_session_generate_chunks": 0,
+        "student_stateful_session_generate_errors": 0,
+        "student_stateful_session_reset_attempts": 0,
+        "student_stateful_session_reset_errors": 0,
+        "student_stateful_session_close_attempts": 0,
+        "student_stateful_session_close_errors": 0,
+        "student_stateful_session_fallback_chunks": 0,
+        "student_stateful_session_fallback_reason": "",
+        "student_stateful_session_probe_ms_sum": 0.0,
+        "student_stateful_session_create_ms_sum": 0.0,
+        "student_stateful_session_generate_ms_sum": 0.0,
+        "student_stateful_session_generate_ms_max": 0.0,
         "student_coalescer_enabled": False,
         "student_coalescer_mode": "direct",
         "student_coalescer_queue_ms_sum": 0.0,
@@ -394,6 +422,52 @@ def record_student_coalescer_result(stats: dict[str, Any], result: Any) -> None:
     )
     physical_http_calls = float(getattr(result, "physical_http_calls", 1.0) or 0.0)
     stats["student_coalescer_physical_http_calls"] += physical_http_calls
+
+
+async def resolve_student_draft_stateful_session(
+    args: Namespace,
+    route: StudentDraftGenerateRoute | None,
+    req_id: str,
+    post_fn: Any,
+    stats: dict[str, Any],
+) -> TgsopdStatefulSessionClient | None:
+    stats["student_stateful_session_requested"] = is_student_draft_stateful_session_enabled(args)
+    if not stats["student_stateful_session_requested"]:
+        return None
+    if route is None or route.mode != "direct_worker" or not route.worker_url:
+        stats["student_stateful_session_enabled"] = False
+        stats["student_stateful_session_mode"] = "direct_worker_required"
+        stats["student_stateful_session_fallback_reason"] = "direct_worker_required"
+        return None
+
+    worker_url = route.worker_url.rstrip("/")
+    try:
+        probe_start = time.perf_counter()
+        stats["student_stateful_session_probe_attempts"] += 1
+        available, mode, reasons = await probe_tgsopd_stateful_session(worker_url, post_fn)
+        stats["student_stateful_session_probe_ms_sum"] += (time.perf_counter() - probe_start) * 1000.0
+        if not available:
+            stats["student_stateful_session_mode"] = mode
+            stats["student_stateful_session_fallback_reason"] = ",".join(reasons) or "probe_unavailable"
+            return None
+
+        create_start = time.perf_counter()
+        stats["student_stateful_session_create_attempts"] += 1
+        client = await create_tgsopd_stateful_session(worker_url, post_fn, session_id=req_id)
+        stats["student_stateful_session_create_ms_sum"] += (time.perf_counter() - create_start) * 1000.0
+        stats["student_stateful_session_enabled"] = True
+        stats["student_stateful_session_mode"] = client.mode
+        return client
+    except Exception as exc:
+        if stats["student_stateful_session_create_attempts"]:
+            stats["student_stateful_session_create_errors"] += 1
+        else:
+            stats["student_stateful_session_probe_errors"] += 1
+        stats["student_stateful_session_enabled"] = False
+        stats["student_stateful_session_mode"] = "fallback_stateless"
+        stats["student_stateful_session_fallback_reason"] = type(exc).__name__
+        logger.warning("[TGSOPD][zmq-draft] stateful session setup failed for req=%s: %s", req_id, exc)
+        return None
 
 
 async def post_student_draft_generate(
@@ -730,6 +804,7 @@ async def build_and_submit_student_draft(
     prefix_ids: list[int],
     current_draft_len: int,
     sampling_params: dict[str, Any],
+    stateful_session: TgsopdStatefulSessionClient | None = None,
     submit_to_teacher: bool = True,
     rid_attempt: int = 0,
 ) -> dict[str, Any]:
@@ -744,19 +819,55 @@ async def build_and_submit_student_draft(
     record_student_request_metadata(stats, student_headers, draft_rid)
     record_student_route(stats, student_route)
     student_start = time.perf_counter()
-    student_response = await post_student_draft_generate(
-        args,
-        post_fn,
-        stats,
-        student_url,
-        draft_payload,
-        student_headers,
-        req_id,
-        start_step,
-        int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
-        fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
-        route_mode=student_route.mode,
-    )
+    if stateful_session is not None:
+        try:
+            session_start = time.perf_counter()
+            student_response = await generate_tgsopd_stateful_session(
+                stateful_session,
+                post_fn,
+                prefix_ids=prefix_ids,
+                current_draft_len=current_draft_len,
+                sampling_params=sampling_params,
+                headers=student_headers,
+            )
+            session_ms = (time.perf_counter() - session_start) * 1000.0
+            stats["student_stateful_session_generate_chunks"] += 1
+            stats["student_stateful_session_generate_ms_sum"] += session_ms
+            stats["student_stateful_session_generate_ms_max"] = max(
+                float(stats.get("student_stateful_session_generate_ms_max", 0.0) or 0.0), session_ms
+            )
+        except Exception as exc:
+            stats["student_stateful_session_generate_errors"] += 1
+            stats["student_stateful_session_fallback_chunks"] += 1
+            stats["student_stateful_session_fallback_reason"] = type(exc).__name__
+            logger.warning("[TGSOPD][zmq-draft] stateful session generate failed for req=%s: %s", req_id, exc)
+            student_response = await post_student_draft_generate(
+                args,
+                post_fn,
+                stats,
+                student_url,
+                draft_payload,
+                student_headers,
+                req_id,
+                start_step,
+                int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
+                fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
+                route_mode=student_route.mode,
+            )
+    else:
+        student_response = await post_student_draft_generate(
+            args,
+            post_fn,
+            stats,
+            student_url,
+            draft_payload,
+            student_headers,
+            req_id,
+            start_step,
+            int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
+            fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
+            route_mode=student_route.mode,
+        )
     student_http_ms = (time.perf_counter() - student_start) * 1000.0
     parse_start = time.perf_counter()
     candidate_token_ids = [int(x) for x in student_response.get("output_ids", [])[:current_draft_len]]
@@ -865,6 +976,7 @@ async def generate_zmq_draft_verify_tgsopd(
     stats["pipeline_prefetch_mode"] = "optimistic_full_draft" if one_step_prefetch_enabled else "off"
     student_route = await resolve_student_draft_generate_route(args, req_id, get, stats=stats)
     student_url = student_route.url
+    stateful_session = await resolve_student_draft_stateful_session(args, student_route, req_id, post, stats)
     adaptive_state: dict[str, Any] = {}
 
     ch = StudentChannel(
@@ -983,6 +1095,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     prefix_ids=chunk_prefix,
                     current_draft_len=current_draft_len,
                     sampling_params=sampling_params,
+                    stateful_session=stateful_session,
                     rid_attempt=discarded_prefetch_attempts.get(start_step, 0),
                 )
             candidate_token_ids = draft_request["candidate_token_ids"]
@@ -1022,6 +1135,7 @@ async def generate_zmq_draft_verify_tgsopd(
                             prefix_ids=list(prefix_ids) + list(candidate_token_ids),
                             current_draft_len=next_draft_len,
                             sampling_params=sampling_params,
+                            stateful_session=stateful_session,
                             submit_to_teacher=False,
                             rid_attempt=discarded_prefetch_attempts.get(optimistic_start_step, 0),
                         )
@@ -1094,6 +1208,17 @@ async def generate_zmq_draft_verify_tgsopd(
                 break
 
             if accept_len < len(candidate_token_ids) and len(generated_ids) < max_new_tokens:
+                if stateful_session is not None:
+                    try:
+                        stats["student_stateful_session_reset_attempts"] += 1
+                        reset_ok = await reset_tgsopd_stateful_session(stateful_session, post)
+                        if not reset_ok:
+                            stats["student_stateful_session_reset_errors"] += 1
+                    except Exception as exc:
+                        stats["student_stateful_session_reset_errors"] += 1
+                        logger.warning(
+                            "[TGSOPD][zmq-draft] stateful session reset failed for req=%s: %s", req_id, exc
+                        )
                 if prefetch_task is not None and not prefetch_task.done():
                     if prefetch_start_step is not None:
                         discarded_prefetch_attempts[int(prefetch_start_step)] = (
@@ -1145,6 +1270,15 @@ async def generate_zmq_draft_verify_tgsopd(
                 )
             stats["pipeline_prefetch_cancelled_chunks"] += 1
             await cancel_prefetch_task(prefetch_task)
+        if stateful_session is not None:
+            try:
+                stats["student_stateful_session_close_attempts"] += 1
+                close_ok = await close_tgsopd_stateful_session(stateful_session, post)
+                if not close_ok:
+                    stats["student_stateful_session_close_errors"] += 1
+            except Exception as exc:
+                stats["student_stateful_session_close_errors"] += 1
+                logger.warning("[TGSOPD][zmq-draft] stateful session close failed for req=%s: %s", req_id, exc)
         try:
             ch.notify_eos(req_id)
         finally:
@@ -1171,6 +1305,12 @@ async def generate_zmq_draft_verify_tgsopd(
         "direct_post_errors=%s direct_fallback_posts=%s direct_worker_count=%s "
         "coalesce_enabled=%s coalesce_mode=%s coalesce_q_ms=%.2f coalesce_batch_avg=%.2f "
         "coalesce_batch_max=%s physical_http_calls=%s coalesce_errors=%s "
+        "stateful_session_requested=%s stateful_session_enabled=%s stateful_session_mode=%s "
+        "stateful_probe_attempts=%s stateful_probe_errors=%s stateful_create_attempts=%s stateful_create_errors=%s "
+        "stateful_generate_chunks=%s stateful_generate_errors=%s stateful_fallback_chunks=%s "
+        "stateful_reset_attempts=%s stateful_reset_errors=%s stateful_close_attempts=%s stateful_close_errors=%s "
+        "stateful_probe_ms=%.2f stateful_create_ms=%.2f stateful_generate_ms=%.2f stateful_generate_ms_max=%.2f "
+        "stateful_fallback_reason=%s "
         "accept_ratio=%.3f rejected_ratio=%.3f avg_accept=%.2f accepted_per_call=%.2f recovery=%s recovery_chunks=%s full_accept=%s "
         "student_ms=%.2f student_http_ms=%.2f student_http_ms_per_chunk=%.2f "
         "pipeline_overlap_ms=%.2f pipeline_overlap_ms_max=%.2f pipeline_teacher_wait_ms=%.2f "
@@ -1222,6 +1362,25 @@ async def generate_zmq_draft_verify_tgsopd(
         stats["student_coalescer_flush_size_max"],
         stats["student_coalescer_physical_http_calls"],
         stats["student_coalescer_errors"],
+        stats["student_stateful_session_requested"],
+        stats["student_stateful_session_enabled"],
+        stats["student_stateful_session_mode"],
+        stats["student_stateful_session_probe_attempts"],
+        stats["student_stateful_session_probe_errors"],
+        stats["student_stateful_session_create_attempts"],
+        stats["student_stateful_session_create_errors"],
+        stats["student_stateful_session_generate_chunks"],
+        stats["student_stateful_session_generate_errors"],
+        stats["student_stateful_session_fallback_chunks"],
+        stats["student_stateful_session_reset_attempts"],
+        stats["student_stateful_session_reset_errors"],
+        stats["student_stateful_session_close_attempts"],
+        stats["student_stateful_session_close_errors"],
+        stats["student_stateful_session_probe_ms_sum"],
+        stats["student_stateful_session_create_ms_sum"],
+        stats["student_stateful_session_generate_ms_sum"],
+        stats["student_stateful_session_generate_ms_max"],
+        stats["student_stateful_session_fallback_reason"],
         stats["acceptance_ratio"],
         stats["rejected_ratio"],
         stats["avg_accept_len"],
