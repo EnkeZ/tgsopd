@@ -12,6 +12,12 @@ from argparse import Namespace
 from dataclasses import dataclass
 from typing import Any
 
+from relax.algorithms.tgsopd.critical_path_trace import (
+    TgsopdSampleTrace,
+    finalize_sample_trace,
+    new_sample_trace,
+    record_chunk_trace,
+)
 from relax.algorithms.tgsopd.stateful_session import (
     TgsopdStatefulSessionClient,
     close_tgsopd_stateful_session,
@@ -629,6 +635,20 @@ def finalize_zmq_draft_stats(stats: dict[str, Any]) -> None:
     )
 
 
+def finalize_tgsopd_critical_path_trace(
+    sample: Sample,
+    stats: dict[str, Any],
+    trace: TgsopdSampleTrace,
+    *,
+    completed_at_ms: float,
+) -> None:
+    summary = finalize_sample_trace(trace, completed_at_ms=completed_at_ms)
+    sample.metadata["tgsopd_critical_path"] = summary
+    stats["critical_path_sample_completion_ms"] = float(summary.get("sample_completion_ms", 0.0) or 0.0)
+    stats["critical_path_tail_active_le_2_ms"] = float(summary.get("tail_active_le_2_ms", 0.0) or 0.0)
+    stats["critical_path_slowest_worker_url_hash"] = str(summary.get("slowest_worker_url_hash", "") or "")
+
+
 def update_adaptive_draft_len(
     current_draft_len: int,
     *,
@@ -986,6 +1006,13 @@ async def generate_zmq_draft_verify_tgsopd(
     )
     ch.connect()
     start = time.perf_counter()
+    trace_started_at_ms = start * 1000.0
+    sample_index = int((getattr(sample, "metadata", {}) or {}).get("rollout_sample_index", -1))
+    critical_path_trace = new_sample_trace(
+        req_id=req_id,
+        sample_index=sample_index,
+        started_at_ms=trace_started_at_ms,
+    )
     prefetch_task = None
     prefetch_start_step = None
     prefetched = None
@@ -993,6 +1020,8 @@ async def generate_zmq_draft_verify_tgsopd(
     try:
         while len(generated_ids) < max_new_tokens:
             start_step = len(generated_ids)
+            chunk_id = int(stats.get("chunks", 0) or 0)
+            chunk_start_ms = time.perf_counter() * 1000.0
             if prefetch_task is not None:
                 expected_prefetch_start_step = prefetch_start_step
                 if prefetch_task.done():
@@ -1051,8 +1080,16 @@ async def generate_zmq_draft_verify_tgsopd(
             remaining = max_new_tokens - len(generated_ids)
             current_draft_len = min(adaptive_draft_len, remaining)
             chunk_prefix = list(prefix_ids)
-            if prefetched is not None and prefetched.get("start_step") == start_step and prefetched.get("prefix_ids") == chunk_prefix:
+            if (
+                prefetched is not None
+                and prefetched.get("start_step") == start_step
+                and prefetched.get("prefix_ids") == chunk_prefix
+            ):
                 draft_request = prefetched
+                student_submit_start_ms = chunk_start_ms
+                student_submit_end_ms = chunk_start_ms + float(
+                    draft_request.get("student_draft_ms", 0.0) or 0.0
+                )
                 prefetched = None
                 if draft_request.get("handle") is None and draft_request["candidate_token_ids"]:
                     draft_request["handle"] = ch.submit_draft(
@@ -1081,6 +1118,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     prefetch_task = None
                     prefetch_start_step = None
                     prefetched = None
+                student_submit_start_ms = time.perf_counter() * 1000.0
                 draft_request = await build_and_submit_student_draft(
                     args=args,
                     post_fn=post,
@@ -1098,6 +1136,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     stateful_session=stateful_session,
                     rid_attempt=discarded_prefetch_attempts.get(start_step, 0),
                 )
+                student_submit_end_ms = time.perf_counter() * 1000.0
             candidate_token_ids = draft_request["candidate_token_ids"]
             candidate_logprobs = draft_request["candidate_logprobs"]
             student_http_ms = draft_request["student_http_ms"]
@@ -1142,6 +1181,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     )
 
             teacher_start = time.perf_counter()
+            teacher_wait_start_ms = teacher_start * 1000.0
             try:
                 if draft_request.get("draft_error") is not None:
                     raise draft_request["draft_error"]
@@ -1166,6 +1206,7 @@ async def generate_zmq_draft_verify_tgsopd(
                 sample.status = Sample.Status.TRUNCATED
                 break
             teacher_replay_ms = (time.perf_counter() - teacher_start) * 1000.0
+            teacher_wait_end_ms = time.perf_counter() * 1000.0
             topk_rows = draft_topk.top_k_ids_rows
             while len(topk_rows) < len(candidate_token_ids):
                 topk_rows.append([])
@@ -1230,10 +1271,12 @@ async def generate_zmq_draft_verify_tgsopd(
                     prefetch_start_step = None
                 recovery_topk = topk_rows[accept_len]
                 recovery_start = time.perf_counter()
+                recovery_start_ms = recovery_start * 1000.0
                 rec_token = select_recovery_token(recovery_topk, eos_token_id)
+                recovery_end_ms = time.perf_counter() * 1000.0
                 record_zmq_draft_latency(
                     stats,
-                    recovery_ms=(time.perf_counter() - recovery_start) * 1000.0,
+                    recovery_ms=recovery_end_ms - recovery_start_ms,
                 )
                 generated_ids.append(rec_token)
                 prefix_ids.append(rec_token)
@@ -1241,6 +1284,35 @@ async def generate_zmq_draft_verify_tgsopd(
                 student_logprobs.append(0.0)
                 if eos_token_id is not None and rec_token == eos_token_id:
                     break
+            else:
+                recovery_start_ms = None
+                recovery_end_ms = None
+
+            record_chunk_trace(
+                critical_path_trace,
+                chunk_id=chunk_id,
+                start_step=start_step,
+                worker_url=student_route.worker_url or student_route.url,
+                route_mode=student_route.mode,
+                draft_len=current_draft_len,
+                drafted_tokens=len(candidate_token_ids),
+                accepted_tokens=accept_len,
+                recovered=recovered,
+                chunk_start_ms=chunk_start_ms,
+                student_http_start_ms=student_submit_start_ms,
+                student_http_end_ms=student_submit_end_ms,
+                teacher_wait_start_ms=teacher_wait_start_ms,
+                teacher_wait_end_ms=teacher_wait_end_ms,
+                recovery_start_ms=recovery_start_ms,
+                recovery_end_ms=recovery_end_ms,
+                chunk_end_ms=time.perf_counter() * 1000.0,
+                active_samples_at_start=int(
+                    (getattr(sample, "metadata", {}) or {}).get("tgsopd_active_samples", 0) or 0
+                ),
+                active_samples_at_end=int(
+                    (getattr(sample, "metadata", {}) or {}).get("tgsopd_active_samples", 0) or 0
+                ),
+            )
 
             next_adaptive_draft_len = update_adaptive_draft_len_with_state(
                 adaptive_draft_len,
@@ -1295,6 +1367,12 @@ async def generate_zmq_draft_verify_tgsopd(
     stats["tok_per_s"] = len(generated_ids) / elapsed if elapsed > 0 else 0.0
     stats["draft_len_final"] = adaptive_draft_len
     record_adaptive_draft_state(stats, adaptive_state)
+    finalize_tgsopd_critical_path_trace(
+        sample,
+        stats,
+        critical_path_trace,
+        completed_at_ms=time.perf_counter() * 1000.0,
+    )
     finalize_zmq_draft_stats(stats)
     sample.metadata["tgsopd_zmq_draft_verify"] = dict(stats)
     logger.info(
