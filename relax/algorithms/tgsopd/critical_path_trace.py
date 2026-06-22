@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import math
 from dataclasses import dataclass, field
@@ -142,6 +143,28 @@ def summarize_group_tail(sample_summaries: list[dict[str, Any]]) -> dict[str, An
             float(item.get("teacher_wait_ms_sum", 0.0) or 0.0) for item in sample_summaries
         ),
     }
+
+
+async def run_group_generation_tasks_ordered(tasks: list[asyncio.Task]) -> list[Any]:
+    indexed_tasks = {task: index for index, task in enumerate(tasks)}
+    results: list[Any | None] = [None] * len(tasks)
+    pending = set(tasks)
+    completion_rank = 0
+    while pending:
+        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+        active_before_completion = len(pending) + len(done)
+        for task in done:
+            index = indexed_tasks[task]
+            sample = await task
+            metadata = getattr(sample, "metadata", None)
+            if metadata is None:
+                metadata = {}
+                sample.metadata = metadata
+            metadata["tgsopd_group_completion_rank"] = completion_rank
+            metadata["tgsopd_active_samples"] = active_before_completion
+            results[index] = sample
+            completion_rank += 1
+    return [sample for sample in results if sample is not None]
 
 
 def aggregate_tgsopd_tail_metrics(samples: list[Any]) -> dict[str, float | int]:

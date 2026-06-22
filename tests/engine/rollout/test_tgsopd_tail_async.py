@@ -1,6 +1,14 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from relax.algorithms.tgsopd.critical_path_trace import aggregate_rollout_timing, aggregate_tgsopd_tail_metrics
+import asyncio
+
+import pytest
+
+from relax.algorithms.tgsopd.critical_path_trace import (
+    aggregate_rollout_timing,
+    aggregate_tgsopd_tail_metrics,
+    run_group_generation_tasks_ordered,
+)
 
 
 class SampleStub:
@@ -99,3 +107,27 @@ def test_aggregate_rollout_timing_keeps_timing_metrics_without_tgsopd_metadata()
     assert metrics["perf_detail/rollout/get_samples_time/total"] == 4.0
     assert metrics["perf_detail/rollout/get_samples_time/mean"] == 2.0
     assert not any(key.startswith("tgsopd_tail/") for key in metrics)
+
+
+@pytest.mark.asyncio
+async def test_run_group_generation_tasks_ordered_preserves_input_order_and_records_completion_order():
+    completion_order = []
+
+    async def make_sample(index, delay):
+        await asyncio.sleep(delay)
+        sample = SampleStub({"name": f"sample-{index}"})
+        completion_order.append(index)
+        return sample
+
+    tasks = [
+        asyncio.create_task(make_sample(0, 0.03)),
+        asyncio.create_task(make_sample(1, 0.01)),
+        asyncio.create_task(make_sample(2, 0.02)),
+    ]
+
+    results = await run_group_generation_tasks_ordered(tasks)
+
+    assert [sample.metadata["name"] for sample in results] == ["sample-0", "sample-1", "sample-2"]
+    assert completion_order == [1, 2, 0]
+    assert [sample.metadata["tgsopd_group_completion_rank"] for sample in results] == [2, 0, 1]
+    assert [sample.metadata["tgsopd_active_samples"] for sample in results] == [1, 3, 2]

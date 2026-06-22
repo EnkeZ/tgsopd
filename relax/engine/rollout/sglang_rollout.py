@@ -18,7 +18,11 @@ import torch
 from packaging.version import parse
 from tqdm import tqdm
 
-from relax.algorithms.tgsopd.critical_path_trace import aggregate_rollout_timing, aggregate_tgsopd_tail_metrics
+from relax.algorithms.tgsopd.critical_path_trace import (
+    aggregate_rollout_timing,
+    aggregate_tgsopd_tail_metrics,
+    run_group_generation_tasks_ordered,
+)
 from relax.distributed.ray.rollout import _log_rollout_data
 from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter
 from relax.engine.rewards import async_rm, batched_async_rm
@@ -526,6 +530,10 @@ def _aggregate_rollout_timing(all_samples: list[Sample], get_samples_times: list
     return aggregate_rollout_timing(all_samples, get_samples_times)
 
 
+async def _run_group_generation_tasks_ordered(tasks: list[asyncio.Task]) -> list[Sample]:
+    return await run_group_generation_tasks_ordered(tasks)
+
+
 async def generate_and_rm_group(
     args: Namespace, group: list[Sample], sampling_params: dict[str, Any], evaluation: bool = False
 ) -> list[Sample]:
@@ -561,7 +569,7 @@ async def generate_and_rm_group(
             asyncio.create_task(generate_and_rm(args, sample, current_sampling_params, evaluation=evaluation))
         )
 
-    group = await asyncio.gather(*tasks)
+    group = await _run_group_generation_tasks_ordered(tasks)
 
     # eval should still compute group reward even if abort was triggered by a concurrent rollout
     if (not state.aborted or evaluation) and args.group_rm:
