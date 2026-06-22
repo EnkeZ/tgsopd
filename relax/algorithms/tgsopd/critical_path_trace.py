@@ -1,0 +1,139 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+"""Critical path trace helpers for TGSOPD rollout tail analysis."""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass
+class TgsopdChunkTrace:
+    chunk_id: int
+    start_step: int
+    worker_url: str
+    route_mode: str
+    draft_len: int
+    drafted_tokens: int
+    accepted_tokens: int
+    recovered: bool
+    chunk_start_ms: float
+    student_http_start_ms: float
+    student_http_end_ms: float
+    teacher_wait_start_ms: float
+    teacher_wait_end_ms: float
+    recovery_start_ms: float | None
+    recovery_end_ms: float | None
+    chunk_end_ms: float
+    active_samples_at_start: int
+    active_samples_at_end: int
+
+    def to_dict(self) -> dict[str, Any]:
+        student_http_ms = max(0.0, self.student_http_end_ms - self.student_http_start_ms)
+        teacher_wait_ms = max(0.0, self.teacher_wait_end_ms - self.teacher_wait_start_ms)
+        recovery_ms = 0.0
+        if self.recovery_start_ms is not None and self.recovery_end_ms is not None:
+            recovery_ms = max(0.0, self.recovery_end_ms - self.recovery_start_ms)
+        return {
+            "chunk_id": int(self.chunk_id),
+            "start_step": int(self.start_step),
+            "worker_url": self.worker_url,
+            "route_mode": self.route_mode,
+            "draft_len": int(self.draft_len),
+            "drafted_tokens": int(self.drafted_tokens),
+            "accepted_tokens": int(self.accepted_tokens),
+            "recovered": bool(self.recovered),
+            "chunk_elapsed_ms": max(0.0, self.chunk_end_ms - self.chunk_start_ms),
+            "student_http_ms": student_http_ms,
+            "teacher_wait_ms": teacher_wait_ms,
+            "recovery_ms": recovery_ms,
+            "active_samples_at_start": int(self.active_samples_at_start),
+            "active_samples_at_end": int(self.active_samples_at_end),
+        }
+
+
+@dataclass
+class TgsopdSampleTrace:
+    req_id: str
+    sample_index: int
+    started_at_ms: float
+    chunks: list[TgsopdChunkTrace] = field(default_factory=list)
+
+
+def new_sample_trace(*, req_id: str, sample_index: int, started_at_ms: float) -> TgsopdSampleTrace:
+    return TgsopdSampleTrace(req_id=str(req_id), sample_index=int(sample_index), started_at_ms=float(started_at_ms))
+
+
+def record_chunk_trace(trace: TgsopdSampleTrace, **kwargs: Any) -> None:
+    trace.chunks.append(TgsopdChunkTrace(**kwargs))
+
+
+def _worker_hash(worker_url: str) -> str:
+    if not worker_url:
+        return ""
+    return hashlib.sha1(worker_url.encode("utf-8")).hexdigest()[:8]
+
+
+def _tail_active_le_2_ms(chunks: list[dict[str, Any]]) -> float:
+    total = 0.0
+    for chunk in chunks:
+        if int(chunk.get("active_samples_at_start", 0) or 0) <= 2 or int(chunk.get("active_samples_at_end", 0) or 0) <= 2:
+            total += float(chunk.get("chunk_elapsed_ms", 0.0) or 0.0)
+    return total
+
+
+def finalize_sample_trace(trace: TgsopdSampleTrace, *, completed_at_ms: float) -> dict[str, Any]:
+    chunk_dicts = [chunk.to_dict() for chunk in trace.chunks]
+    slowest_chunk = max(chunk_dicts, key=lambda item: float(item.get("chunk_elapsed_ms", 0.0) or 0.0), default={})
+    return {
+        "req_id": trace.req_id,
+        "sample_index": trace.sample_index,
+        "chunks": len(chunk_dicts),
+        "recovery_chunks": sum(1 for chunk in chunk_dicts if chunk.get("recovered")),
+        "sample_completion_ms": max(0.0, float(completed_at_ms) - trace.started_at_ms),
+        "student_http_ms_sum": sum(float(chunk.get("student_http_ms", 0.0) or 0.0) for chunk in chunk_dicts),
+        "teacher_wait_ms_sum": sum(float(chunk.get("teacher_wait_ms", 0.0) or 0.0) for chunk in chunk_dicts),
+        "recovery_ms_sum": sum(float(chunk.get("recovery_ms", 0.0) or 0.0) for chunk in chunk_dicts),
+        "tail_active_le_2_ms": _tail_active_le_2_ms(chunk_dicts),
+        "slowest_worker_url": str(slowest_chunk.get("worker_url", "") or ""),
+        "slowest_worker_url_hash": _worker_hash(str(slowest_chunk.get("worker_url", "") or "")),
+        "chunk_traces": chunk_dicts,
+    }
+
+
+def _nearest_rank(values: list[float], quantile: float) -> float:
+    if not values:
+        return 0.0
+    sorted_values = sorted(float(value) for value in values)
+    index = max(0, min(len(sorted_values) - 1, int((len(sorted_values) - 1) * quantile + 0.999999)))
+    return sorted_values[index]
+
+
+def summarize_group_tail(sample_summaries: list[dict[str, Any]]) -> dict[str, Any]:
+    if not sample_summaries:
+        return {}
+    completion_ms = [float(item.get("sample_completion_ms", 0.0) or 0.0) for item in sample_summaries]
+    slowest = max(sample_summaries, key=lambda item: float(item.get("sample_completion_ms", 0.0) or 0.0))
+    median = _nearest_rank(completion_ms, 0.5)
+    max_done = max(completion_ms)
+    return {
+        "tgsopd_tail/sample_count": len(sample_summaries),
+        "tgsopd_tail/sample_done_ms/median": median,
+        "tgsopd_tail/sample_done_ms/p90": _nearest_rank(completion_ms, 0.9),
+        "tgsopd_tail/sample_done_ms/max": max_done,
+        "tgsopd_tail/last_minus_median_ms": max(0.0, max_done - median),
+        "tgsopd_tail/tail_active_le_2_ms/max": max(
+            float(item.get("tail_active_le_2_ms", 0.0) or 0.0) for item in sample_summaries
+        ),
+        "tgsopd_tail/slowest_sample_index": int(slowest.get("sample_index", -1)),
+        "tgsopd_tail/slowest_sample_chunks": int(slowest.get("chunks", 0) or 0),
+        "tgsopd_tail/slowest_sample_recovery_chunks": int(slowest.get("recovery_chunks", 0) or 0),
+        "tgsopd_tail/slowest_worker_url_hash": _worker_hash(str(slowest.get("slowest_worker_url", "") or "")),
+        "tgsopd_tail/student_http_ms_sum/max": max(
+            float(item.get("student_http_ms_sum", 0.0) or 0.0) for item in sample_summaries
+        ),
+        "tgsopd_tail/teacher_wait_ms_sum/max": max(
+            float(item.get("teacher_wait_ms_sum", 0.0) or 0.0) for item in sample_summaries
+        ),
+    }
