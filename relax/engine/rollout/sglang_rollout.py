@@ -518,13 +518,20 @@ def _collect_timing_from_samples(samples: list[Sample]) -> dict[str, list[float]
     return collected
 
 
-def _aggregate_tgsopd_tail_metrics(samples: list[Sample]) -> dict[str, float | int | str]:
+def _aggregate_tgsopd_tail_metrics(samples: list[Sample]) -> dict[str, float | int]:
     sample_summaries = []
     for sample in samples:
-        summary = sample.metadata.get("tgsopd_critical_path")
+        metadata = getattr(sample, "metadata", None)
+        if not isinstance(metadata, dict):
+            continue
+        summary = metadata.get("tgsopd_critical_path")
         if isinstance(summary, dict):
             sample_summaries.append(summary)
-    return summarize_group_tail(sample_summaries)
+    return {
+        key: value
+        for key, value in summarize_group_tail(sample_summaries).items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
 
 
 def _aggregate_rollout_timing(all_samples: list[Sample], get_samples_times: list[float]) -> dict[str, float]:
