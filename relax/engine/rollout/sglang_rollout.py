@@ -18,7 +18,7 @@ import torch
 from packaging.version import parse
 from tqdm import tqdm
 
-from relax.algorithms.tgsopd.critical_path_trace import summarize_group_tail
+from relax.algorithms.tgsopd.critical_path_trace import aggregate_rollout_timing, aggregate_tgsopd_tail_metrics
 from relax.distributed.ray.rollout import _log_rollout_data
 from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter
 from relax.engine.rewards import async_rm, batched_async_rm
@@ -519,38 +519,11 @@ def _collect_timing_from_samples(samples: list[Sample]) -> dict[str, list[float]
 
 
 def _aggregate_tgsopd_tail_metrics(samples: list[Sample]) -> dict[str, float | int]:
-    sample_summaries = []
-    for sample in samples:
-        metadata = getattr(sample, "metadata", None)
-        if not isinstance(metadata, dict):
-            continue
-        summary = metadata.get("tgsopd_critical_path")
-        if isinstance(summary, dict):
-            sample_summaries.append(summary)
-    return {
-        key: value
-        for key, value in summarize_group_tail(sample_summaries).items()
-        if isinstance(value, (int, float)) and not isinstance(value, bool)
-    }
+    return aggregate_tgsopd_tail_metrics(samples)
 
 
-def _aggregate_rollout_timing(all_samples: list[Sample], get_samples_times: list[float]) -> dict[str, float]:
-    timing_data = _collect_timing_from_samples(all_samples)
-    metrics: dict[str, float] = {}
-
-    for phase in ("image_processor", "mm_encode", "generate", "post_generate"):
-        values = timing_data.get(phase, [])
-        if not values:
-            continue
-        metrics[f"perf_detail/rollout/{phase}_time/mean"] = sum(values) / len(values)
-        metrics[f"perf_detail/rollout/{phase}_time/max"] = max(values)
-
-    if get_samples_times:
-        metrics["perf_detail/rollout/get_samples_time/total"] = sum(get_samples_times)
-        metrics["perf_detail/rollout/get_samples_time/mean"] = sum(get_samples_times) / len(get_samples_times)
-
-    metrics.update(_aggregate_tgsopd_tail_metrics(all_samples))
-    return metrics
+def _aggregate_rollout_timing(all_samples: list[Sample], get_samples_times: list[float]) -> dict[str, float | int]:
+    return aggregate_rollout_timing(all_samples, get_samples_times)
 
 
 async def generate_and_rm_group(

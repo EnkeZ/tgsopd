@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
-from relax.engine.rollout.sglang_rollout import _aggregate_rollout_timing, _aggregate_tgsopd_tail_metrics
+from relax.algorithms.tgsopd.critical_path_trace import aggregate_rollout_timing, aggregate_tgsopd_tail_metrics
 
 
 class SampleStub:
@@ -46,7 +46,7 @@ def test_aggregate_tgsopd_tail_metrics_reads_sample_metadata():
         ),
     ]
 
-    metrics = _aggregate_tgsopd_tail_metrics(samples)
+    metrics = aggregate_tgsopd_tail_metrics(samples)
 
     assert metrics["tgsopd_tail/sample_count"] == 2
     assert metrics["tgsopd_tail/sample_done_ms/max"] == 450.0
@@ -59,7 +59,7 @@ def test_aggregate_tgsopd_tail_metrics_reads_sample_metadata():
 def test_aggregate_tgsopd_tail_metrics_skips_malformed_metadata():
     samples = [NoMetadataSampleStub(), SampleStub(None), SampleStub([]), SampleStub("metadata")]
 
-    assert _aggregate_tgsopd_tail_metrics(samples) == {}
+    assert aggregate_tgsopd_tail_metrics(samples) == {}
 
 
 def test_aggregate_tgsopd_tail_metrics_only_returns_numeric_values():
@@ -77,7 +77,7 @@ def test_aggregate_tgsopd_tail_metrics_only_returns_numeric_values():
         )
     ]
 
-    metrics = _aggregate_tgsopd_tail_metrics(samples)
+    metrics = aggregate_tgsopd_tail_metrics(samples)
 
     assert "tgsopd_tail/slowest_worker_url_hash" not in metrics
     assert metrics
@@ -90,7 +90,7 @@ def test_aggregate_rollout_timing_keeps_timing_metrics_without_tgsopd_metadata()
         SampleStub({"_timing": {"generate": 6.0, "post_generate": 8.0}}),
     ]
 
-    metrics = _aggregate_rollout_timing(samples, [1.0, 3.0])
+    metrics = aggregate_rollout_timing(samples, [1.0, 3.0])
 
     assert metrics["perf_detail/rollout/generate_time/mean"] == 4.0
     assert metrics["perf_detail/rollout/generate_time/max"] == 6.0

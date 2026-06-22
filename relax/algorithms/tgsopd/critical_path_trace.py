@@ -142,3 +142,52 @@ def summarize_group_tail(sample_summaries: list[dict[str, Any]]) -> dict[str, An
             float(item.get("teacher_wait_ms_sum", 0.0) or 0.0) for item in sample_summaries
         ),
     }
+
+
+def aggregate_tgsopd_tail_metrics(samples: list[Any]) -> dict[str, float | int]:
+    sample_summaries = []
+    for sample in samples:
+        metadata = getattr(sample, "metadata", None)
+        if not isinstance(metadata, dict):
+            continue
+        summary = metadata.get("tgsopd_critical_path")
+        if isinstance(summary, dict):
+            sample_summaries.append(summary)
+    return {
+        key: value
+        for key, value in summarize_group_tail(sample_summaries).items()
+        if isinstance(value, (int, float)) and not isinstance(value, bool)
+    }
+
+
+def _collect_timing_from_samples(samples: list[Any]) -> dict[str, list[float]]:
+    collected: dict[str, list[float]] = {}
+    for sample in samples:
+        metadata = getattr(sample, "metadata", None)
+        if not isinstance(metadata, dict):
+            continue
+        timing = metadata.get("_timing")
+        if not isinstance(timing, dict):
+            continue
+        for key, value in timing.items():
+            collected.setdefault(key, []).append(value)
+    return collected
+
+
+def aggregate_rollout_timing(all_samples: list[Any], get_samples_times: list[float]) -> dict[str, float | int]:
+    timing_data = _collect_timing_from_samples(all_samples)
+    metrics: dict[str, float | int] = {}
+
+    for phase in ("image_processor", "mm_encode", "generate", "post_generate"):
+        values = timing_data.get(phase, [])
+        if not values:
+            continue
+        metrics[f"perf_detail/rollout/{phase}_time/mean"] = sum(values) / len(values)
+        metrics[f"perf_detail/rollout/{phase}_time/max"] = max(values)
+
+    if get_samples_times:
+        metrics["perf_detail/rollout/get_samples_time/total"] = sum(get_samples_times)
+        metrics["perf_detail/rollout/get_samples_time/mean"] = sum(get_samples_times) / len(get_samples_times)
+
+    metrics.update(aggregate_tgsopd_tail_metrics(all_samples))
+    return metrics
