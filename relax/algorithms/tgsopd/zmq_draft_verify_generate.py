@@ -650,6 +650,10 @@ def finalize_tgsopd_critical_path_trace(
     stats["critical_path_sample_completion_ms"] = float(summary.get("sample_completion_ms", 0.0) or 0.0)
     stats["critical_path_tail_active_le_2_ms"] = float(summary.get("tail_active_le_2_ms", 0.0) or 0.0)
     stats["critical_path_slowest_worker_url_hash"] = str(summary.get("slowest_worker_url_hash", "") or "")
+    stats["critical_path_chunks"] = int(summary.get("chunks", 0) or 0)
+    stats["critical_path_recovery_chunks"] = int(summary.get("recovery_chunks", 0) or 0)
+    stats["critical_path_student_http_ms_sum"] = float(summary.get("student_http_ms_sum", 0.0) or 0.0)
+    stats["critical_path_teacher_wait_ms_sum"] = float(summary.get("teacher_wait_ms_sum", 0.0) or 0.0)
 
 
 def update_adaptive_draft_len(
@@ -1426,7 +1430,9 @@ async def generate_zmq_draft_verify_tgsopd(
         "teacher_fallback_input_top_logprobs_present=%s teacher_input_top_rows=%s "
         "teacher_input_top_last_row_len_max=%s teacher_output_top_logprobs_present=%s "
         "draft_adj=%s effective_adj=%s adj_inc=%s adj_dec=%s adj_cooldown=%s adj_clamped=%s cooldown=%s "
-        "low_streak_max=%s high_streak_max=%s tok_per_s=%.2f",
+        "low_streak_max=%s high_streak_max=%s critical_path_done_ms=%.2f critical_path_tail_le2_ms=%.2f "
+        "critical_path_chunks=%s critical_path_recovery_chunks=%s critical_path_student_http_ms=%.2f "
+        "critical_path_teacher_wait_ms=%.2f tok_per_s=%.2f",
         len(generated_ids),
         draft_len,
         stats["draft_len_min"],
@@ -1540,6 +1546,12 @@ async def generate_zmq_draft_verify_tgsopd(
         stats["draft_len_adjustment_cooldown_chunks"],
         stats["draft_len_low_accept_streak_max"],
         stats["draft_len_high_accept_streak_max"],
+        stats.get("critical_path_sample_completion_ms", 0.0),
+        stats.get("critical_path_tail_active_le_2_ms", 0.0),
+        stats.get("critical_path_chunks", 0),
+        stats.get("critical_path_recovery_chunks", 0),
+        stats.get("critical_path_student_http_ms_sum", 0.0),
+        stats.get("critical_path_teacher_wait_ms_sum", 0.0),
         len(generated_ids) / elapsed if elapsed > 0 else 0.0,
     )
     return sample

@@ -64,6 +64,40 @@ def test_finalize_tgsopd_critical_path_trace_initializes_missing_metadata():
     assert stats["critical_path_sample_completion_ms"] == 5.0
 
 
+def test_finalize_tgsopd_critical_path_trace_exposes_compact_log_scalars():
+    sample = type("SampleStub", (), {"metadata": {}})()
+    stats = {}
+    trace = new_sample_trace(req_id="req-tail", sample_index=5, started_at_ms=0.0)
+    record_chunk_trace(
+        trace,
+        chunk_id=0,
+        start_step=0,
+        worker_url="http://worker-tail:30000",
+        route_mode="direct_worker",
+        draft_len=24,
+        drafted_tokens=24,
+        accepted_tokens=8,
+        recovered=True,
+        chunk_start_ms=0.0,
+        student_http_start_ms=0.0,
+        student_http_end_ms=210.0,
+        teacher_wait_start_ms=210.0,
+        teacher_wait_end_ms=310.0,
+        recovery_start_ms=310.0,
+        recovery_end_ms=312.0,
+        chunk_end_ms=330.0,
+        active_samples_at_start=2,
+        active_samples_at_end=1,
+    )
+
+    finalize_tgsopd_critical_path_trace(sample, stats, trace, completed_at_ms=330.0)
+
+    assert stats["critical_path_chunks"] == 1
+    assert stats["critical_path_recovery_chunks"] == 1
+    assert stats["critical_path_student_http_ms_sum"] == 210.0
+    assert stats["critical_path_teacher_wait_ms_sum"] == 100.0
+
+
 def test_read_tgsopd_active_samples_prefers_live_shared_state():
     sample = Sample(metadata={"tgsopd_active_samples": 5, "_tgsopd_group_active_state": {"active_samples": 2}})
 
