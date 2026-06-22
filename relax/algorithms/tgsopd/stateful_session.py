@@ -80,3 +80,62 @@ def unwrap_tgsopd_session_generate_response(response: dict[str, Any]) -> dict[st
     if not isinstance(output, dict):
         raise RuntimeError("TGSOPD session generate returned no output")
     return output
+
+
+async def probe_tgsopd_stateful_session(worker_url: str, post_fn: Any) -> tuple[bool, str, list[str]]:
+    response = await post_fn(f"{worker_url.rstrip('/')}/tgsopd/direct_worker/probe", {}, headers=None)
+    available = bool(response.get("available", False))
+    mode = str(response.get("mode", "unavailable") or "unavailable")
+    reasons = [str(x) for x in (response.get("reasons") or [])]
+    return available, mode, reasons
+
+
+async def create_tgsopd_stateful_session(
+    worker_url: str,
+    post_fn: Any,
+    *,
+    session_id: str,
+) -> TgsopdStatefulSessionClient:
+    base_url = worker_url.rstrip("/")
+    response = await post_fn(
+        f"{base_url}/tgsopd_session_create",
+        {"session_id": str(session_id), "fallback_to_generate": True},
+        headers=None,
+    )
+    if not bool(response.get("success", False)):
+        reasons = response.get("reasons") or []
+        message = response.get("message") or "TGSOPD session create failed"
+        raise RuntimeError(f"{message}: {','.join(str(x) for x in reasons)}")
+    created_session_id = str(response.get("session_id") or session_id)
+    mode = str(response.get("mode", "phase1_fallback_only") or "phase1_fallback_only")
+    return TgsopdStatefulSessionClient(worker_url=base_url, session_id=created_session_id, mode=mode)
+
+
+async def generate_tgsopd_stateful_session(
+    client: TgsopdStatefulSessionClient,
+    post_fn: Any,
+    *,
+    prefix_ids: list[int],
+    current_draft_len: int,
+    sampling_params: dict[str, Any],
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    payload = build_tgsopd_session_generate_payload(
+        session_id=client.session_id,
+        prefix_ids=prefix_ids,
+        current_draft_len=current_draft_len,
+        sampling_params=sampling_params,
+        fallback_to_generate=True,
+    )
+    response = await post_fn(client.generate_url, payload, headers=headers)
+    return unwrap_tgsopd_session_generate_response(response)
+
+
+async def reset_tgsopd_stateful_session(client: TgsopdStatefulSessionClient, post_fn: Any) -> bool:
+    response = await post_fn(client.reset_url, {"session_id": client.session_id}, headers=None)
+    return bool(response.get("success", False))
+
+
+async def close_tgsopd_stateful_session(client: TgsopdStatefulSessionClient, post_fn: Any) -> bool:
+    response = await post_fn(client.close_url, {"session_id": client.session_id}, headers=None)
+    return bool(response.get("success", False))
