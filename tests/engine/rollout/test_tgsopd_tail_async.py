@@ -131,3 +131,32 @@ async def test_run_group_generation_tasks_ordered_preserves_input_order_and_reco
     assert completion_order == [1, 2, 0]
     assert [sample.metadata["tgsopd_group_completion_rank"] for sample in results] == [2, 0, 1]
     assert [sample.metadata["tgsopd_active_samples"] for sample in results] == [1, 3, 2]
+
+
+@pytest.mark.asyncio
+async def test_run_group_generation_tasks_ordered_uses_stable_order_for_already_completed_tasks():
+    async def make_sample(index):
+        return SampleStub({"name": f"sample-{index}"})
+
+    tasks = [asyncio.create_task(make_sample(index)) for index in range(3)]
+    await asyncio.sleep(0)
+
+    results = await run_group_generation_tasks_ordered(tasks)
+
+    assert [sample.metadata["name"] for sample in results] == ["sample-0", "sample-1", "sample-2"]
+    assert [sample.metadata["tgsopd_group_completion_rank"] for sample in results] == [0, 1, 2]
+    assert [sample.metadata["tgsopd_active_samples"] for sample in results] == [3, 2, 1]
+
+
+@pytest.mark.asyncio
+async def test_run_group_generation_tasks_ordered_initializes_missing_metadata():
+    async def make_sample(index):
+        if index == 0:
+            return NoMetadataSampleStub()
+        return SampleStub(None)
+
+    tasks = [asyncio.create_task(make_sample(index)) for index in range(2)]
+    results = await run_group_generation_tasks_ordered(tasks)
+
+    assert [sample.metadata["tgsopd_group_completion_rank"] for sample in results] == [0, 1]
+    assert [sample.metadata["tgsopd_active_samples"] for sample in results] == [2, 1]

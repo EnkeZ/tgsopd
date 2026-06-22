@@ -151,9 +151,12 @@ async def run_group_generation_tasks_ordered(tasks: list[asyncio.Task]) -> list[
     pending = set(tasks)
     completion_rank = 0
     while pending:
-        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-        active_before_completion = len(pending) + len(done)
-        for task in done:
+        done = [task for task in pending if task.done()]
+        if not done:
+            done_set, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            done = list(done_set)
+        for task in sorted(done, key=indexed_tasks.__getitem__):
+            pending.remove(task)
             index = indexed_tasks[task]
             sample = await task
             metadata = getattr(sample, "metadata", None)
@@ -161,7 +164,7 @@ async def run_group_generation_tasks_ordered(tasks: list[asyncio.Task]) -> list[
                 metadata = {}
                 sample.metadata = metadata
             metadata["tgsopd_group_completion_rank"] = completion_rank
-            metadata["tgsopd_active_samples"] = active_before_completion
+            metadata["tgsopd_active_samples"] = len(tasks) - completion_rank
             results[index] = sample
             completion_rank += 1
     return [sample for sample in results if sample is not None]
