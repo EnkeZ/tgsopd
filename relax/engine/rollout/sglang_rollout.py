@@ -18,6 +18,7 @@ import torch
 from packaging.version import parse
 from tqdm import tqdm
 
+from relax.algorithms.tgsopd.critical_path_trace import summarize_group_tail
 from relax.distributed.ray.rollout import _log_rollout_data
 from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter
 from relax.engine.rewards import async_rm, batched_async_rm
@@ -517,6 +518,15 @@ def _collect_timing_from_samples(samples: list[Sample]) -> dict[str, list[float]
     return collected
 
 
+def _aggregate_tgsopd_tail_metrics(samples: list[Sample]) -> dict[str, float | int | str]:
+    sample_summaries = []
+    for sample in samples:
+        summary = sample.metadata.get("tgsopd_critical_path")
+        if isinstance(summary, dict):
+            sample_summaries.append(summary)
+    return summarize_group_tail(sample_summaries)
+
+
 def _aggregate_rollout_timing(all_samples: list[Sample], get_samples_times: list[float]) -> dict[str, float]:
     timing_data = _collect_timing_from_samples(all_samples)
     metrics: dict[str, float] = {}
@@ -532,6 +542,7 @@ def _aggregate_rollout_timing(all_samples: list[Sample], get_samples_times: list
         metrics["perf_detail/rollout/get_samples_time/total"] = sum(get_samples_times)
         metrics["perf_detail/rollout/get_samples_time/mean"] = sum(get_samples_times) / len(get_samples_times)
 
+    metrics.update(_aggregate_tgsopd_tail_metrics(all_samples))
     return metrics
 
 
