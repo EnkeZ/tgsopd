@@ -266,6 +266,14 @@ def test_start_all_exports_stateful_session_env_and_prints_sanity_line():
     ) in text
 
 
+def test_smoke_profile_applies_zmq_draft_fast_path_defaults():
+    text = SMOKE_PRESET.read_text()
+    block = _shell_function_block(text, "relax_tgsopd_apply_smoke_preset")
+
+    assert "relax_tgsopd_apply_fast_path_defaults" in block
+    assert block.index("relax_tgsopd_apply_fast_path_defaults") < block.index("# 核心拓扑")
+
+
 def test_zmq_draft_accepted_per_call_policy_env_is_forwarded_to_train_cli():
     text = RUN_SCRIPT.read_text()
     branch = _draft_verify_args_branch(text)

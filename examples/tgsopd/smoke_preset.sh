@@ -102,6 +102,11 @@ relax_tgsopd_apply_smoke_preset() {
     export SKIP_ALL_EVAL=1
     export SKIP_EVAL_BEFORE_TRAIN=1
 
+    # Smoke/benchmark profiles exercise the legacy-zmq outer-http fast path by default.
+    # Apply before topology forcing so CLI/env overrides for fast-path flags (for example
+    # TGSOPD_ZMQ_DRAFT_VERIFY=0 or TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION=1) are preserved.
+    relax_tgsopd_apply_fast_path_defaults
+
     # 核心拓扑：始终强制（1 学生 GPU + 1 教师 GPU，避免 3 卡 + rbs=63）
     export NUM_GPUS=2
     export STUDENT_GPUS=1
