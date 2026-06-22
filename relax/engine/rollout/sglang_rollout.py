@@ -21,6 +21,7 @@ from tqdm import tqdm
 from relax.algorithms.tgsopd.critical_path_trace import (
     aggregate_rollout_timing,
     aggregate_tgsopd_tail_metrics,
+    attach_tgsopd_group_active_state,
     run_group_generation_tasks_ordered,
 )
 from relax.distributed.ray.rollout import _log_rollout_data
@@ -558,6 +559,8 @@ async def generate_and_rm_group(
         for sample in group:
             sample._pre_encoded_mm = encoded_mm
             sample._pre_encoded_mm_elapsed = t_enc
+
+    attach_tgsopd_group_active_state(group, active_samples=len(group))
 
     tasks = []
     for idx, sample in enumerate(group):

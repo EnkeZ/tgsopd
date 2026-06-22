@@ -16,6 +16,7 @@ from relax.algorithms.tgsopd.critical_path_trace import (
     TgsopdSampleTrace,
     finalize_sample_trace,
     new_sample_trace,
+    read_tgsopd_active_samples,
     record_chunk_trace,
 )
 from relax.algorithms.tgsopd.stateful_session import (
@@ -1277,12 +1278,8 @@ async def generate_zmq_draft_verify_tgsopd(
                     recovery_start_ms=recovery_start_ms,
                     recovery_end_ms=recovery_end_ms,
                     chunk_end_ms=time.perf_counter() * 1000.0,
-                    active_samples_at_start=int(
-                        (getattr(sample, "metadata", {}) or {}).get("tgsopd_active_samples", 0) or 0
-                    ),
-                    active_samples_at_end=int(
-                        (getattr(sample, "metadata", {}) or {}).get("tgsopd_active_samples", 0) or 0
-                    ),
+                    active_samples_at_start=read_tgsopd_active_samples(sample),
+                    active_samples_at_end=read_tgsopd_active_samples(sample),
                 )
                 chunk_trace_recorded = True
 

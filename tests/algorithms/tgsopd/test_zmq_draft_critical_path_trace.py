@@ -6,7 +6,7 @@ from argparse import Namespace
 
 import pytest
 
-from relax.algorithms.tgsopd.critical_path_trace import new_sample_trace, record_chunk_trace
+from relax.algorithms.tgsopd.critical_path_trace import new_sample_trace, read_tgsopd_active_samples, record_chunk_trace
 from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     finalize_tgsopd_critical_path_trace,
     generate_zmq_draft_verify_tgsopd,
@@ -62,6 +62,18 @@ def test_finalize_tgsopd_critical_path_trace_initializes_missing_metadata():
     assert isinstance(sample.metadata, dict)
     assert sample.metadata["tgsopd_critical_path"]["req_id"] == "req-none"
     assert stats["critical_path_sample_completion_ms"] == 5.0
+
+
+def test_read_tgsopd_active_samples_prefers_live_shared_state():
+    sample = Sample(metadata={"tgsopd_active_samples": 5, "_tgsopd_group_active_state": {"active_samples": 2}})
+
+    assert read_tgsopd_active_samples(sample) == 2
+
+
+def test_read_tgsopd_active_samples_falls_back_to_scalar_metadata():
+    sample = Sample(metadata={"tgsopd_active_samples": 4})
+
+    assert read_tgsopd_active_samples(sample) == 4
 
 
 @pytest.mark.asyncio

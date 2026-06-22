@@ -107,6 +107,35 @@ def finalize_sample_trace(trace: TgsopdSampleTrace, *, completed_at_ms: float) -
     }
 
 
+def _coerce_active_samples(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def attach_tgsopd_group_active_state(samples: list[Any], *, active_samples: int) -> dict[str, int]:
+    state = {"active_samples": int(active_samples)}
+    for sample in samples:
+        metadata = getattr(sample, "metadata", None)
+        if not isinstance(metadata, dict):
+            metadata = {}
+            sample.metadata = metadata
+        metadata["_tgsopd_group_active_state"] = state
+        metadata["tgsopd_active_samples"] = int(active_samples)
+    return state
+
+
+def read_tgsopd_active_samples(sample: Any) -> int:
+    metadata = getattr(sample, "metadata", None)
+    if not isinstance(metadata, dict):
+        return 0
+    active_state = metadata.get("_tgsopd_group_active_state")
+    if isinstance(active_state, dict) and "active_samples" in active_state:
+        return _coerce_active_samples(active_state.get("active_samples"))
+    return _coerce_active_samples(metadata.get("tgsopd_active_samples", 0))
+
+
 def _nearest_rank(values: list[float], quantile: float) -> float:
     if not values:
         return 0.0
@@ -147,27 +176,41 @@ def summarize_group_tail(sample_summaries: list[dict[str, Any]]) -> dict[str, An
 
 async def run_group_generation_tasks_ordered(tasks: list[asyncio.Task]) -> list[Any]:
     indexed_tasks = {task: index for index, task in enumerate(tasks)}
-    results: list[Any | None] = [None] * len(tasks)
+    results: list[Any] = [None] * len(tasks)
     pending = set(tasks)
     completion_rank = 0
-    while pending:
-        done = [task for task in pending if task.done()]
-        if not done:
-            done_set, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            done = list(done_set)
-        for task in sorted(done, key=indexed_tasks.__getitem__):
-            pending.remove(task)
-            index = indexed_tasks[task]
-            sample = await task
-            metadata = getattr(sample, "metadata", None)
-            if metadata is None:
-                metadata = {}
-                sample.metadata = metadata
-            metadata["tgsopd_group_completion_rank"] = completion_rank
-            metadata["tgsopd_active_samples"] = len(tasks) - completion_rank
-            results[index] = sample
-            completion_rank += 1
-    return [sample for sample in results if sample is not None]
+    active_state: dict[str, int] | None = None
+    try:
+        while pending:
+            done = [task for task in pending if task.done()]
+            if not done:
+                done_set, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+                done = list(done_set)
+            for task in sorted(done, key=indexed_tasks.__getitem__):
+                pending.remove(task)
+                index = indexed_tasks[task]
+                sample = await task
+                if sample is not None:
+                    metadata = getattr(sample, "metadata", None)
+                    if metadata is None:
+                        metadata = {}
+                        sample.metadata = metadata
+                    if isinstance(metadata, dict):
+                        candidate_state = metadata.get("_tgsopd_group_active_state")
+                        if isinstance(candidate_state, dict):
+                            active_state = candidate_state
+                        metadata["tgsopd_group_completion_rank"] = completion_rank
+                        metadata["tgsopd_active_samples"] = len(tasks) - completion_rank
+                completion_rank += 1
+                if active_state is not None:
+                    active_state["active_samples"] = len(tasks) - completion_rank
+                results[index] = sample
+    except asyncio.CancelledError:
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        raise
+    return results
 
 
 def aggregate_tgsopd_tail_metrics(samples: list[Any]) -> dict[str, float | int]:

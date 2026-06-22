@@ -7,6 +7,7 @@ import pytest
 from relax.algorithms.tgsopd.critical_path_trace import (
     aggregate_rollout_timing,
     aggregate_tgsopd_tail_metrics,
+    attach_tgsopd_group_active_state,
     run_group_generation_tasks_ordered,
 )
 
@@ -112,18 +113,20 @@ def test_aggregate_rollout_timing_keeps_timing_metrics_without_tgsopd_metadata()
 @pytest.mark.asyncio
 async def test_run_group_generation_tasks_ordered_preserves_input_order_and_records_completion_order():
     completion_order = []
+    release_events = [asyncio.Event() for _ in range(3)]
 
-    async def make_sample(index, delay):
-        await asyncio.sleep(delay)
+    async def make_sample(index):
+        await release_events[index].wait()
         sample = SampleStub({"name": f"sample-{index}"})
         completion_order.append(index)
         return sample
 
-    tasks = [
-        asyncio.create_task(make_sample(0, 0.03)),
-        asyncio.create_task(make_sample(1, 0.01)),
-        asyncio.create_task(make_sample(2, 0.02)),
-    ]
+    tasks = [asyncio.create_task(make_sample(index)) for index in range(3)]
+    release_events[1].set()
+    await asyncio.sleep(0)
+    release_events[2].set()
+    await asyncio.sleep(0)
+    release_events[0].set()
 
     results = await run_group_generation_tasks_ordered(tasks)
 
@@ -160,3 +163,76 @@ async def test_run_group_generation_tasks_ordered_initializes_missing_metadata()
 
     assert [sample.metadata["tgsopd_group_completion_rank"] for sample in results] == [0, 1]
     assert [sample.metadata["tgsopd_active_samples"] for sample in results] == [2, 1]
+
+
+@pytest.mark.asyncio
+async def test_run_group_generation_tasks_ordered_preserves_none_results():
+    async def make_result(index):
+        if index == 1:
+            return None
+        return SampleStub({"name": f"sample-{index}"})
+
+    tasks = [asyncio.create_task(make_result(index)) for index in range(3)]
+
+    results = await run_group_generation_tasks_ordered(tasks)
+
+    assert len(results) == 3
+    assert results[0].metadata["name"] == "sample-0"
+    assert results[1] is None
+    assert results[2].metadata["name"] == "sample-2"
+
+
+@pytest.mark.asyncio
+async def test_run_group_generation_tasks_ordered_cancels_pending_children_on_cancellation():
+    started = asyncio.Event()
+    cancelled = asyncio.Event()
+
+    async def blocked_sample():
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    child = asyncio.create_task(blocked_sample())
+    parent = asyncio.create_task(run_group_generation_tasks_ordered([child]))
+    await started.wait()
+
+    parent.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await parent
+
+    assert child.cancelled()
+    assert cancelled.is_set()
+
+
+@pytest.mark.asyncio
+async def test_run_group_generation_tasks_ordered_updates_shared_active_state_for_running_samples():
+    first_done = asyncio.Event()
+    release_second = asyncio.Event()
+    first_sample_stub = SampleStub({"name": "sample-0"})
+    second_sample_stub = SampleStub({"name": "sample-1"})
+    shared_state = attach_tgsopd_group_active_state([first_sample_stub, second_sample_stub], active_samples=2)
+    observed_active = []
+
+    async def first_sample():
+        return first_sample_stub
+
+    async def second_sample():
+        await first_done.wait()
+        observed_active.append(shared_state["active_samples"])
+        release_second.set()
+        return second_sample_stub
+
+    tasks = [asyncio.create_task(first_sample()), asyncio.create_task(second_sample())]
+
+    monitor = asyncio.create_task(run_group_generation_tasks_ordered(tasks))
+    while not tasks[0].done():
+        await asyncio.sleep(0)
+    first_done.set()
+    await release_second.wait()
+    results = await monitor
+
+    assert observed_active == [1]
+    assert results[1].metadata["tgsopd_active_samples"] == 1
