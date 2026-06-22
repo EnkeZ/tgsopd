@@ -168,4 +168,9 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
             "router /generate on discovery or request failure."
         ),
     )
+    group.add_argument(
+        "--tgsopd-zmq-draft-one-step-prefetch",
+        action="store_true",
+        help="Opt-in: prefetch the next student draft after a full-accept chunk in legacy-ZMQ outer-http mode.",
+    )
     return parser

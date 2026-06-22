@@ -101,6 +101,16 @@ class DraftTopKPayload:
     metrics: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass
+class DraftSubmitHandle:
+    """A submitted student draft waiting for teacher top-K rows."""
+
+    req_id: str
+    start_step: int
+    key: Hashable
+    slot: Any
+
+
 def encode_student_step(req_id: str, last_tok: int, step: int) -> bytes:
     return _packb({"t": MSG_STUDENT_STEP, "r": req_id, "l": int(last_tok), "s": int(step)})
 
@@ -618,6 +628,25 @@ class StudentChannel(_DealerChannel):
         reply = self._send_wait(req_id, encode_student_step(req_id, last_tok, step))
         return self._decode_topk_reply(req_id, reply)
 
+    def submit_draft(
+        self,
+        req_id: str,
+        start_step: int,
+        draft_token_ids: Sequence[int],
+        prefix_ids: Optional[Sequence[int]] = None,
+    ) -> DraftSubmitHandle:
+        key = (req_id, MSG_DRAFT_TOPK, int(start_step))
+        slot = self._send_async_with_key(
+            key, req_id, encode_student_draft(req_id, start_step, draft_token_ids, prefix_ids)
+        )
+        return DraftSubmitHandle(req_id=req_id, start_step=int(start_step), key=key, slot=slot)
+
+    def wait_draft(self, handle: DraftSubmitHandle) -> DraftTopKPayload:
+        if isinstance(handle.slot, _PendingSlot) and handle.slot.event.is_set() and handle.slot.reply is not None:
+            return self._decode_draft_topk_reply(handle.req_id, handle.slot.reply)
+        reply = self._wait_slot(handle.key, handle.slot, req_id=handle.req_id)
+        return self._decode_draft_topk_reply(handle.req_id, reply)
+
     def exchange_draft(
         self,
         req_id: str,
@@ -625,14 +654,7 @@ class StudentChannel(_DealerChannel):
         draft_token_ids: Sequence[int],
         prefix_ids: Optional[Sequence[int]] = None,
     ) -> DraftTopKPayload:
-        key = (req_id, MSG_DRAFT_TOPK, int(start_step))
-        slot = self._send_async_with_key(
-            key, req_id, encode_student_draft(req_id, start_step, draft_token_ids, prefix_ids)
-        )
-        if isinstance(slot, _PendingSlot) and slot.event.is_set() and slot.reply is not None:
-            return self._decode_draft_topk_reply(req_id, slot.reply)
-        reply = self._wait_slot(key, slot, req_id=req_id)
-        return self._decode_draft_topk_reply(req_id, reply)
+        return self.wait_draft(self.submit_draft(req_id, start_step, draft_token_ids, prefix_ids))
 
     def batch_exchange(self, items: Sequence[tuple]) -> List[TopKPayload]:
         """items = ``[(req_id, last_tok, step), ...]``。先全部 send，再依次 wait。

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import os
 import time
@@ -155,6 +156,15 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "student_coalescer_flush_size_max": 0,
         "student_coalescer_physical_http_calls": 0,
         "student_coalescer_errors": 0,
+        "pipeline_one_step_prefetch_enabled": False,
+        "pipeline_prefetch_mode": "off",
+        "pipeline_prefetch_submitted_chunks": 0,
+        "pipeline_prefetch_adopted_chunks": 0,
+        "pipeline_prefetch_discarded_chunks": 0,
+        "pipeline_prefetch_cancelled_chunks": 0,
+        "pipeline_prefetch_errors": 0,
+        "pipeline_prefetch_wait_ms_sum": 0.0,
+        "pipeline_prefetch_wait_ms_max": 0.0,
     }
 
 
@@ -334,8 +344,11 @@ def build_student_draft_headers(args: Namespace, sample: Sample, req_id: str) ->
     return {"X-SMG-Routing-Key": str(routing_key)}
 
 
-def build_student_draft_rid(req_id: str, start_step: int) -> str:
-    return f"{req_id}:draft:{int(start_step)}"
+def build_student_draft_rid(req_id: str, start_step: int, attempt: int = 0) -> str:
+    rid = f"{req_id}:draft:{int(start_step)}"
+    if int(attempt) > 0:
+        rid = f"{rid}:retry:{int(attempt)}"
+    return rid
 
 
 def build_student_draft_payload(
@@ -690,6 +703,116 @@ def resolve_zmq_adaptive_draft_strategy(args: Namespace) -> tuple[str, int, floa
     return policy, target_accepted_per_call, latency_backoff_ms
 
 
+async def cancel_prefetch_task(prefetch_task: asyncio.Task | None) -> None:
+    if prefetch_task is None or prefetch_task.done():
+        return
+    prefetch_task.cancel()
+    try:
+        await prefetch_task
+    except asyncio.CancelledError:
+        pass
+    except Exception as exc:
+        logger.warning("[TGSOPD][zmq-draft] one-step prefetch failed while cancelling: %s", exc)
+
+
+async def build_and_submit_student_draft(
+    *,
+    args: Namespace,
+    post_fn: Any,
+    ch: Any,
+    stats: dict[str, Any],
+    student_url: str,
+    router_student_url: str,
+    student_route: StudentDraftGenerateRoute,
+    student_headers: dict[str, str] | None,
+    req_id: str,
+    start_step: int,
+    prefix_ids: list[int],
+    current_draft_len: int,
+    sampling_params: dict[str, Any],
+    submit_to_teacher: bool = True,
+    rid_attempt: int = 0,
+) -> dict[str, Any]:
+    draft_rid = build_student_draft_rid(req_id, start_step, attempt=rid_attempt)
+    draft_payload = build_student_draft_payload(
+        prefix_ids=prefix_ids,
+        current_draft_len=current_draft_len,
+        sampling_params=sampling_params,
+        return_logprob=True,
+        rid=draft_rid,
+    )
+    record_student_request_metadata(stats, student_headers, draft_rid)
+    record_student_route(stats, student_route)
+    student_start = time.perf_counter()
+    student_response = await post_student_draft_generate(
+        args,
+        post_fn,
+        stats,
+        student_url,
+        draft_payload,
+        student_headers,
+        req_id,
+        start_step,
+        int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
+        fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
+        route_mode=student_route.mode,
+    )
+    student_http_ms = (time.perf_counter() - student_start) * 1000.0
+    parse_start = time.perf_counter()
+    candidate_token_ids = [int(x) for x in student_response.get("output_ids", [])[:current_draft_len]]
+    student_parse_ms = (time.perf_counter() - parse_start) * 1000.0
+    logprob_parse_start = time.perf_counter()
+    candidate_logprobs = extract_candidate_logprobs(
+        student_response.get("meta_info", {}) or {},
+        candidate_count=len(candidate_token_ids),
+    )
+    student_logprob_parse_ms = (time.perf_counter() - logprob_parse_start) * 1000.0
+    handle = None
+    draft_topk = None
+    draft_error = None
+    if candidate_token_ids and submit_to_teacher:
+        if hasattr(ch, "submit_draft"):
+            handle = ch.submit_draft(
+                req_id,
+                start_step=start_step,
+                draft_token_ids=candidate_token_ids,
+                prefix_ids=prefix_ids,
+            )
+        else:
+            try:
+                draft_topk = ch.exchange_draft(
+                    req_id,
+                    start_step=start_step,
+                    draft_token_ids=candidate_token_ids,
+                    prefix_ids=prefix_ids,
+                )
+            except TimeoutError as exc:
+                draft_error = exc
+    return {
+        "start_step": int(start_step),
+        "prefix_ids": list(prefix_ids),
+        "current_draft_len": int(current_draft_len),
+        "candidate_token_ids": candidate_token_ids,
+        "candidate_logprobs": candidate_logprobs,
+        "student_http_ms": student_http_ms,
+        "student_parse_ms": student_parse_ms,
+        "student_logprob_parse_ms": student_logprob_parse_ms,
+        "student_draft_ms": student_http_ms + student_parse_ms + student_logprob_parse_ms,
+        "handle": handle,
+        "draft_topk": draft_topk,
+        "draft_error": draft_error,
+    }
+
+
+def is_zmq_draft_one_step_prefetch_enabled(args: Namespace) -> bool:
+    value = getattr(args, "tgsopd_zmq_draft_one_step_prefetch", None)
+    if value is None:
+        return _env_flag("TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH", default=False)
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
 async def generate_zmq_draft_verify_tgsopd(
     args: Namespace,
     sample: Sample,
@@ -737,6 +860,9 @@ async def generate_zmq_draft_verify_tgsopd(
     stats["draft_len_adaptive_policy"] = adaptive_policy
     stats["draft_len_target_accepted_per_call"] = target_accepted_per_call
     stats["draft_len_latency_backoff_ms"] = latency_backoff_ms
+    one_step_prefetch_enabled = is_zmq_draft_one_step_prefetch_enabled(args)
+    stats["pipeline_one_step_prefetch_enabled"] = one_step_prefetch_enabled
+    stats["pipeline_prefetch_mode"] = "optimistic_full_draft" if one_step_prefetch_enabled else "off"
     student_route = await resolve_student_draft_generate_route(args, req_id, get, stats=stats)
     student_url = student_route.url
     adaptive_state: dict[str, Any] = {}
@@ -748,58 +874,167 @@ async def generate_zmq_draft_verify_tgsopd(
     )
     ch.connect()
     start = time.perf_counter()
+    prefetch_task = None
+    prefetch_start_step = None
+    prefetched = None
+    discarded_prefetch_attempts: dict[int, int] = {}
     try:
         while len(generated_ids) < max_new_tokens:
+            start_step = len(generated_ids)
+            if prefetch_task is not None:
+                expected_prefetch_start_step = prefetch_start_step
+                if prefetch_task.done():
+                    prefetch_wait_start = time.perf_counter()
+                    try:
+                        prefetched = prefetch_task.result()
+                    except Exception as exc:
+                        stats["pipeline_prefetch_errors"] += 1
+                        stats["pipeline_prefetch_discarded_chunks"] += 1
+                        logger.warning(
+                            "[TGSOPD][zmq-draft] one-step prefetch failed for req=%s: %s",
+                            req_id,
+                            exc,
+                        )
+                        prefetched = None
+                    finally:
+                        prefetch_task = None
+                        prefetch_start_step = None
+                        prefetch_wait_ms = (time.perf_counter() - prefetch_wait_start) * 1000.0
+                        stats["pipeline_prefetch_wait_ms_sum"] += prefetch_wait_ms
+                        stats["pipeline_prefetch_wait_ms_max"] = max(
+                            float(stats.get("pipeline_prefetch_wait_ms_max", 0.0) or 0.0), prefetch_wait_ms
+                        )
+                elif expected_prefetch_start_step == start_step:
+                    prefetch_wait_start = time.perf_counter()
+                    try:
+                        prefetched = await prefetch_task
+                    except Exception as exc:
+                        stats["pipeline_prefetch_errors"] += 1
+                        stats["pipeline_prefetch_discarded_chunks"] += 1
+                        logger.warning(
+                            "[TGSOPD][zmq-draft] one-step prefetch failed for req=%s: %s",
+                            req_id,
+                            exc,
+                        )
+                        prefetched = None
+                    finally:
+                        prefetch_task = None
+                        prefetch_start_step = None
+                        prefetch_wait_ms = (time.perf_counter() - prefetch_wait_start) * 1000.0
+                        stats["pipeline_prefetch_wait_ms_sum"] += prefetch_wait_ms
+                        stats["pipeline_prefetch_wait_ms_max"] = max(
+                            float(stats.get("pipeline_prefetch_wait_ms_max", 0.0) or 0.0), prefetch_wait_ms
+                        )
+                else:
+                    if expected_prefetch_start_step is not None:
+                        discarded_prefetch_attempts[int(expected_prefetch_start_step)] = (
+                            discarded_prefetch_attempts.get(int(expected_prefetch_start_step), 0) + 1
+                        )
+                    stats["pipeline_prefetch_discarded_chunks"] += 1
+                    stats["pipeline_prefetch_cancelled_chunks"] += 1
+                    await cancel_prefetch_task(prefetch_task)
+                    prefetch_task = None
+                    prefetch_start_step = None
+                    prefetched = None
             remaining = max_new_tokens - len(generated_ids)
             current_draft_len = min(adaptive_draft_len, remaining)
-            start_step = len(generated_ids)
             chunk_prefix = list(prefix_ids)
-            draft_rid = build_student_draft_rid(req_id, start_step)
-            draft_payload = build_student_draft_payload(
-                prefix_ids=chunk_prefix,
-                current_draft_len=current_draft_len,
-                sampling_params=sampling_params,
-                return_logprob=True,
-                rid=draft_rid,
-            )
-            record_student_request_metadata(stats, student_headers, draft_rid)
-            record_student_route(stats, student_route)
-            student_start = time.perf_counter()
-            student_response = await post_student_draft_generate(
-                args,
-                post,
-                stats,
-                student_url,
-                draft_payload,
-                student_headers,
-                req_id,
-                start_step,
-                int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
-                fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
-                route_mode=student_route.mode,
-            )
-            student_http_ms = (time.perf_counter() - student_start) * 1000.0
-            parse_start = time.perf_counter()
-            candidate_token_ids = [int(x) for x in student_response.get("output_ids", [])[:current_draft_len]]
-            student_parse_ms = (time.perf_counter() - parse_start) * 1000.0
+            if prefetched is not None and prefetched.get("start_step") == start_step and prefetched.get("prefix_ids") == chunk_prefix:
+                draft_request = prefetched
+                prefetched = None
+                if draft_request.get("handle") is None and draft_request["candidate_token_ids"]:
+                    draft_request["handle"] = ch.submit_draft(
+                        req_id,
+                        start_step=start_step,
+                        draft_token_ids=draft_request["candidate_token_ids"],
+                        prefix_ids=chunk_prefix,
+                    )
+                stats["pipeline_prefetch_adopted_chunks"] += 1
+            else:
+                if prefetched is not None:
+                    prefetched_start_step = int(prefetched.get("start_step", start_step))
+                    discarded_prefetch_attempts[prefetched_start_step] = (
+                        discarded_prefetch_attempts.get(prefetched_start_step, 0) + 1
+                    )
+                    stats["pipeline_prefetch_discarded_chunks"] += 1
+                    prefetched = None
+                if prefetch_task is not None:
+                    if prefetch_start_step is not None:
+                        discarded_prefetch_attempts[int(prefetch_start_step)] = (
+                            discarded_prefetch_attempts.get(int(prefetch_start_step), 0) + 1
+                        )
+                    stats["pipeline_prefetch_discarded_chunks"] += 1
+                    stats["pipeline_prefetch_cancelled_chunks"] += 1
+                    await cancel_prefetch_task(prefetch_task)
+                    prefetch_task = None
+                    prefetch_start_step = None
+                    prefetched = None
+                draft_request = await build_and_submit_student_draft(
+                    args=args,
+                    post_fn=post,
+                    ch=ch,
+                    stats=stats,
+                    student_url=student_url,
+                    router_student_url=router_student_url,
+                    student_route=student_route,
+                    student_headers=student_headers,
+                    req_id=req_id,
+                    start_step=start_step,
+                    prefix_ids=chunk_prefix,
+                    current_draft_len=current_draft_len,
+                    sampling_params=sampling_params,
+                    rid_attempt=discarded_prefetch_attempts.get(start_step, 0),
+                )
+            candidate_token_ids = draft_request["candidate_token_ids"]
+            candidate_logprobs = draft_request["candidate_logprobs"]
+            student_http_ms = draft_request["student_http_ms"]
+            student_parse_ms = draft_request["student_parse_ms"]
+            student_logprob_parse_ms = draft_request["student_logprob_parse_ms"]
+            student_draft_ms = draft_request["student_draft_ms"]
             if not candidate_token_ids:
                 break
-            logprob_parse_start = time.perf_counter()
-            candidate_logprobs = extract_candidate_logprobs(
-                student_response.get("meta_info", {}) or {},
-                candidate_count=len(candidate_token_ids),
-            )
-            student_logprob_parse_ms = (time.perf_counter() - logprob_parse_start) * 1000.0
-            student_draft_ms = student_http_ms + student_parse_ms + student_logprob_parse_ms
+
+            has_eos_in_candidate = eos_token_id is not None and eos_token_id in candidate_token_ids
+            optimistic_start_step = len(generated_ids) + len(candidate_token_ids)
+            if (
+                one_step_prefetch_enabled
+                and prefetch_task is None
+                and not has_eos_in_candidate
+                and optimistic_start_step < max_new_tokens
+            ):
+                next_remaining = max_new_tokens - optimistic_start_step
+                next_draft_len = min(adaptive_draft_len, next_remaining)
+                if next_draft_len > 0:
+                    stats["pipeline_prefetch_submitted_chunks"] += 1
+                    prefetch_start_step = optimistic_start_step
+                    prefetch_task = asyncio.create_task(
+                        build_and_submit_student_draft(
+                            args=args,
+                            post_fn=post,
+                            ch=ch,
+                            stats=stats,
+                            student_url=student_url,
+                            router_student_url=router_student_url,
+                            student_route=student_route,
+                            student_headers=student_headers,
+                            req_id=req_id,
+                            start_step=optimistic_start_step,
+                            prefix_ids=list(prefix_ids) + list(candidate_token_ids),
+                            current_draft_len=next_draft_len,
+                            sampling_params=sampling_params,
+                            submit_to_teacher=False,
+                            rid_attempt=discarded_prefetch_attempts.get(optimistic_start_step, 0),
+                        )
+                    )
 
             teacher_start = time.perf_counter()
             try:
-                draft_topk = ch.exchange_draft(
-                    req_id,
-                    start_step=start_step,
-                    draft_token_ids=candidate_token_ids,
-                    prefix_ids=chunk_prefix,
-                )
+                if draft_request.get("draft_error") is not None:
+                    raise draft_request["draft_error"]
+                if draft_request.get("draft_topk") is not None:
+                    draft_topk = draft_request["draft_topk"]
+                else:
+                    draft_topk = await asyncio.to_thread(ch.wait_draft, draft_request["handle"])
             except TimeoutError as exc:
                 record_zmq_draft_latency(
                     stats,
@@ -859,6 +1094,15 @@ async def generate_zmq_draft_verify_tgsopd(
                 break
 
             if accept_len < len(candidate_token_ids) and len(generated_ids) < max_new_tokens:
+                if prefetch_task is not None and not prefetch_task.done():
+                    if prefetch_start_step is not None:
+                        discarded_prefetch_attempts[int(prefetch_start_step)] = (
+                            discarded_prefetch_attempts.get(int(prefetch_start_step), 0) + 1
+                        )
+                    stats["pipeline_prefetch_cancelled_chunks"] += 1
+                    await cancel_prefetch_task(prefetch_task)
+                    prefetch_task = None
+                    prefetch_start_step = None
                 recovery_topk = topk_rows[accept_len]
                 recovery_start = time.perf_counter()
                 rec_token = select_recovery_token(recovery_topk, eos_token_id)
@@ -894,6 +1138,13 @@ async def generate_zmq_draft_verify_tgsopd(
                 stats["draft_len_decrease_chunks"] += 1
             adaptive_draft_len = next_adaptive_draft_len
     finally:
+        if prefetch_task is not None and not prefetch_task.done():
+            if prefetch_start_step is not None:
+                discarded_prefetch_attempts[int(prefetch_start_step)] = (
+                    discarded_prefetch_attempts.get(int(prefetch_start_step), 0) + 1
+                )
+            stats["pipeline_prefetch_cancelled_chunks"] += 1
+            await cancel_prefetch_task(prefetch_task)
         try:
             ch.notify_eos(req_id)
         finally:
@@ -925,6 +1176,8 @@ async def generate_zmq_draft_verify_tgsopd(
         "pipeline_overlap_ms=%.2f pipeline_overlap_ms_max=%.2f pipeline_teacher_wait_ms=%.2f "
         "pipeline_teacher_wait_ms_max=%.2f pipeline_student_ms_per_chunk=%.2f "
         "pipeline_prefetch_eligible=%s pipeline_non_full=%s pipeline_eos=%s pipeline_overlap_ratio=%.3f "
+        "one_step_prefetch=%s prefetch_mode=%s prefetch_submitted=%s prefetch_adopted=%s prefetch_discarded=%s "
+        "prefetch_cancelled=%s prefetch_errors=%s prefetch_wait_ms=%.2f prefetch_wait_ms_max=%.2f "
         "student_parse_ms=%.2f student_logprob_parse_ms=%.2f "
         "teacher_ms=%.2f teacher_ms_per_chunk=%.2f teacher_http_ms=%.2f "
         "verifier_queue_ms=%.2f verifier_queue_ms_per_chunk=%.2f "
@@ -988,6 +1241,15 @@ async def generate_zmq_draft_verify_tgsopd(
         stats["pipeline_non_full_accept_chunks"],
         stats["pipeline_eos_after_accept_chunks"],
         stats["pipeline_overlap_opportunity_ratio"],
+        stats["pipeline_one_step_prefetch_enabled"],
+        stats["pipeline_prefetch_mode"],
+        stats["pipeline_prefetch_submitted_chunks"],
+        stats["pipeline_prefetch_adopted_chunks"],
+        stats["pipeline_prefetch_discarded_chunks"],
+        stats["pipeline_prefetch_cancelled_chunks"],
+        stats["pipeline_prefetch_errors"],
+        stats["pipeline_prefetch_wait_ms_sum"],
+        stats["pipeline_prefetch_wait_ms_max"],
         stats["student_parse_ms_sum"],
         stats["student_logprob_parse_ms_sum"],
         stats["teacher_replay_ms_sum"],

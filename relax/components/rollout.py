@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import asyncio
+import concurrent.futures
 import json
 import time
 import uuid
@@ -290,6 +291,32 @@ class ModelListResponse(BaseModel):
 # ===================== Helper Functions =====================
 
 
+async def _await_ray_ref_without_cancelling_remote(ref: Any) -> Any:
+    loop = asyncio.get_running_loop()
+    if isinstance(ref, ray.ObjectRef):
+        awaitable = loop.run_in_executor(None, ray.get, ref)
+    else:
+        awaitable = getattr(ref, "future", None)
+        if callable(awaitable):
+            awaitable = awaitable()
+        elif awaitable is None:
+            awaitable = ref
+        if isinstance(awaitable, concurrent.futures.Future):
+            awaitable = loop.run_in_executor(None, awaitable.result)
+
+    cancel_logged = False
+    while True:
+        try:
+            return await asyncio.shield(awaitable)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None:
+                while current.cancelling():
+                    current.uncancel()
+            if not cancel_logged:
+                cancel_logged = True
+
+
 def satisfy_staleness(partition_list: Optional[List[str]], current_rollout_id: int, max_staleness: int) -> bool:
     """Check if the current rollout remains within the allowed staleness.
 
@@ -360,7 +387,7 @@ class Rollout(Base):
 
     async def run(self) -> None:
         if self._run_task is not None and not self._run_task.done():
-            await self._run_task
+            await asyncio.shield(self._run_task)
             return
         if self.config.rollout_global_dataset:
             try:
@@ -369,7 +396,7 @@ class Rollout(Base):
                 self._logger.exception(f"Failed to load global dataset: {e}")
 
         self._run_task = asyncio.ensure_future(self._async_run())
-        await self._run_task
+        await asyncio.shield(self._run_task)
 
     def get_rollout_manager(self) -> Any:
         return self.rollout_manager
@@ -377,7 +404,7 @@ class Rollout(Base):
     async def _async_run(self) -> None:
         try:
             if self.config.eval_interval is not None and self.step == 0 and not self.config.skip_eval_before_train:
-                await self.rollout_manager.eval.remote(rollout_id=0)
+                await _await_ray_ref_without_cancelling_remote(self.rollout_manager.eval.remote(rollout_id=0))
             while True:
                 local_step = self.step
 
@@ -411,9 +438,11 @@ class Rollout(Base):
 
                 self._logger.info(f"Start rollout {local_step}/{self.config.num_rollout}")
                 try:
-                    await self.rollout_manager.generate.remote(rollout_id=local_step)
+                    await _await_ray_ref_without_cancelling_remote(
+                        self.rollout_manager.generate.remote(rollout_id=local_step)
+                    )
                     if self.config.offload_rollout:
-                        await self.rollout_manager.offload.remote()
+                        await _await_ray_ref_without_cancelling_remote(self.rollout_manager.offload.remote())
                 except Exception as e:
                     error_msg = f"Rollout generation failed at step {local_step}: {type(e).__name__}: {str(e)}"
                     self._logger.exception(error_msg)

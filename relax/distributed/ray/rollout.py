@@ -5,6 +5,7 @@
 import asyncio
 import dataclasses
 import enum
+import functools
 import logging
 import multiprocessing
 import os
@@ -54,6 +55,27 @@ logging.getLogger("httpx").setLevel(logging.WARNING)
 logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 logger = get_logger(__name__)
+
+
+async def _await_to_thread_without_cancelling_work(fn, *args, **kwargs):
+    loop = asyncio.get_running_loop()
+    if kwargs:
+        bound_fn = functools.partial(fn, *args, **kwargs)
+        future = loop.run_in_executor(None, bound_fn)
+    else:
+        future = loop.run_in_executor(None, fn, *args)
+    cancel_logged = False
+    while True:
+        try:
+            return await asyncio.shield(future)
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if current is not None:
+                while current.cancelling():
+                    current.uncancel()
+            if not cancel_logged:
+                logger.warning("Caller cancelled while threaded rollout work is still running; waiting for it to finish")
+                cancel_logged = True
 
 
 @dataclasses.dataclass
@@ -921,7 +943,7 @@ class RolloutManager(ReloadableMixin):
         self.health_monitoring_resume()
         if self.args.ci_test and self.args.use_fault_tolerance and rollout_id >= 2:
             self._try_ci_fault_injection()
-        await asyncio.to_thread(
+        await _await_to_thread_without_cancelling_work(
             call_rollout_fn,
             self.generate_rollout,
             self.args,

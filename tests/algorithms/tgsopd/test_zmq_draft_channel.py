@@ -1,7 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import asyncio
 import copy
-from argparse import Namespace
+import time
+from argparse import ArgumentParser, Namespace
 
 import pytest
 
@@ -12,6 +14,7 @@ from relax.algorithms.tgsopd.channel import (
     MSG_STUDENT_DRAFT,
     MSG_TEACHER_DRAFT,
     MSG_TOP_K,
+    DraftSubmitHandle,
     DraftTopKPayload,
     StudentChannel,
     TeacherChannel,
@@ -30,6 +33,7 @@ from relax.algorithms.tgsopd.zmq_draft_teacher_verify import (
     pull_student_draft_with_retry,
 )
 from relax.algorithms.tgsopd import zmq_draft_verify_generate
+from relax.algorithms.tgsopd.arguments import add_tgsopd_arguments
 from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     build_student_draft_headers,
     build_student_draft_payload,
@@ -204,6 +208,93 @@ def test_teacher_channel_routes_abort_to_step_keyed_forced_slots():
     assert channel._pending == {("req-2", MSG_FORCED, 1): slot_other}
     assert channel._decode_forced_reply("req-1", slot0.reply) == (-1, True)
     assert channel._decode_forced_reply("req-1", slot1.reply) == (-1, True)
+
+
+def test_student_channel_submit_draft_sends_without_waiting():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker")
+    captured = {}
+
+    def fake_send_async_with_key(key, req_id, payload):
+        captured["key"] = key
+        captured["req_id"] = req_id
+        captured["payload"] = decode_msg(payload)
+        return object()
+
+    def fail_wait_slot(*args, **kwargs):
+        raise AssertionError("submit_draft should not wait for teacher reply")
+
+    channel._send_async_with_key = fake_send_async_with_key
+    channel._wait_slot = fail_wait_slot
+
+    handle = channel.submit_draft("req-1", 4, [11, 21], prefix_ids=[1, 2, 3])
+
+    assert handle.req_id == "req-1"
+    assert handle.start_step == 4
+    assert handle.key == ("req-1", MSG_DRAFT_TOPK, 4)
+    assert captured["key"] == ("req-1", MSG_DRAFT_TOPK, 4)
+    assert captured["req_id"] == "req-1"
+    assert captured["payload"] == {
+        "t": MSG_STUDENT_DRAFT,
+        "r": "req-1",
+        "s": 4,
+        "d": [11, 21],
+        "x": [1, 2, 3],
+    }
+
+
+def test_student_channel_wait_draft_decodes_submitted_handle():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker")
+    handle = DraftSubmitHandle(req_id="req-1", start_step=4, key=("req-1", MSG_DRAFT_TOPK, 4), slot=object())
+    captured = {}
+
+    def fake_wait_slot(key, slot, req_id=None):
+        captured["wait_key"] = key
+        captured["wait_slot"] = slot
+        captured["wait_req_id"] = req_id
+        return {
+            "t": MSG_DRAFT_TOPK,
+            "r": "req-1",
+            "s": 4,
+            "i": [[11, 12], [21, 22]],
+            "p": [[-0.1, -0.2], [-0.3, -0.4]],
+        }
+
+    channel._wait_slot = fake_wait_slot
+
+    result = channel.wait_draft(handle)
+
+    assert captured["wait_key"] == ("req-1", MSG_DRAFT_TOPK, 4)
+    assert captured["wait_slot"] is handle.slot
+    assert captured["wait_req_id"] == "req-1"
+    assert result == DraftTopKPayload(
+        top_k_ids_rows=[[11, 12], [21, 22]],
+        top_k_log_probs_rows=[[-0.1, -0.2], [-0.3, -0.4]],
+        metrics={},
+    )
+
+
+def test_student_channel_exchange_draft_uses_submit_wait_wrapper():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker")
+    submitted = object()
+    expected = DraftTopKPayload(top_k_ids_rows=[[1]], top_k_log_probs_rows=[[-0.1]], metrics={})
+    captured = {}
+
+    def fake_submit_draft(req_id, start_step, draft_token_ids, prefix_ids=None):
+        captured["submit"] = (req_id, start_step, list(draft_token_ids), list(prefix_ids or []))
+        return submitted
+
+    def fake_wait_draft(handle):
+        captured["wait"] = handle
+        return expected
+
+    channel.submit_draft = fake_submit_draft
+    channel.wait_draft = fake_wait_draft
+
+    result = channel.exchange_draft("req-1", 4, [11, 21], prefix_ids=[1, 2, 3])
+
+    assert captured["submit"] == ("req-1", 4, [11, 21], [1, 2, 3])
+    assert captured["wait"] is submitted
+    assert result is expected
 
 
 def test_student_channel_exchange_draft_waits_on_draft_topk_route_key():
@@ -1464,6 +1555,16 @@ def test_resolve_zmq_adaptive_draft_strategy_reads_accepted_per_call_config():
     assert resolve_zmq_adaptive_draft_strategy(_Args()) == ("accepted_per_call", 32, 1200.0)
 
 
+def test_tgsopd_one_step_prefetch_argument_defaults_off_and_can_enable():
+    parser = add_tgsopd_arguments(ArgumentParser())
+
+    default_args = parser.parse_args([])
+    enabled_args = parser.parse_args(["--tgsopd-zmq-draft-one-step-prefetch"])
+
+    assert default_args.tgsopd_zmq_draft_one_step_prefetch is False
+    assert enabled_args.tgsopd_zmq_draft_one_step_prefetch is True
+
+
 @pytest.mark.asyncio
 async def test_zmq_draft_verify_uses_consistent_hashing_header_for_student_draft(monkeypatch):
     class _Tokenizer:
@@ -1532,6 +1633,523 @@ async def test_zmq_draft_verify_uses_consistent_hashing_header_for_student_draft
     stats = result.metadata["tgsopd_zmq_draft_verify"]
     assert stats["student_rid_chunks"] == 1
     assert stats["student_sticky_header_chunks"] == 1
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_one_step_prefetch_starts_during_teacher_wait(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    events = []
+
+    class _OptimisticPrefetchStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            self.submitted = []
+
+        def connect(self):
+            pass
+
+        def submit_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            events.append(("submit_draft", start_step, list(draft_token_ids), list(prefix_ids)))
+            self.submitted.append((start_step, list(draft_token_ids), list(prefix_ids)))
+            return type("_Handle", (), {"req_id": req_id, "start_step": start_step})()
+
+        def wait_draft(self, handle):
+            events.append(("wait_start", handle.start_step))
+            if handle.start_step == 0:
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    if any(event[0] == "student_http_start" and event[1] == 1 for event in events):
+                        break
+                    time.sleep(0.01)
+                assert any(
+                    event[0] == "student_http_start" and event[1] == 1 for event in events
+                ), "optimistic prefetch should start next student HTTP before teacher wait returns"
+                assert not any(
+                    event[0] == "submit_draft" and event[1] == 1 for event in events
+                ), "optimistic prefetch must not submit next draft to teacher before current verify passes"
+            events.append(("wait_end", handle.start_step))
+            token_id = 10 if handle.start_step == 0 else 20
+            return DraftTopKPayload(top_k_ids_rows=[[token_id, token_id + 100]], top_k_log_probs_rows=[[-0.1]], metrics={})
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            raise AssertionError("one-step prefetch should split submit_draft and wait_draft")
+
+        def notify_eos(self, req_id):
+            pass
+
+        def close(self):
+            pass
+
+    channel_holder = {}
+
+    def make_channel(endpoint, worker_id, timeout_ms):
+        channel = _OptimisticPrefetchStudentChannel(endpoint, worker_id, timeout_ms)
+        channel_holder["channel"] = channel
+        return channel
+
+    async def fake_post(url, payload, headers=None):
+        start_step = int(str(payload["rid"]).rsplit(":", 1)[-1])
+        events.append(("student_http_start", start_step, list(payload["input_ids"])))
+        await asyncio.sleep(0)
+        output_id = 10 if start_step == 0 else 20
+        events.append(("student_http_end", start_step))
+        return {"output_ids": [output_id], "meta_info": {"output_token_logprobs": [(-0.1, output_id)]}}
+
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", make_channel)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+
+    sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
+    result = await generate_zmq_draft_verify_tgsopd(
+        Namespace(
+            load="/tmp/model",
+            model_path=None,
+            sglang_router_ip="127.0.0.1",
+            sglang_router_port=30000,
+            sglang_router_policy="consistent_hashing",
+            tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+            tgsopd_zmq_draft_len=1,
+            tgsopd_step_timeout_ms=10000,
+            tgsopd_zmq_draft_one_step_prefetch=True,
+        ),
+        sample,
+        {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert result.tokens == [1, 2, 10, 20]
+    assert channel_holder["channel"].submitted == [
+        (0, [10], [1, 2]),
+        (1, [20], [1, 2, 10]),
+    ]
+    assert events.index(("student_http_start", 1, [1, 2, 10])) < events.index(("wait_end", 0))
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["pipeline_one_step_prefetch_enabled"] is True
+    assert stats["pipeline_prefetch_submitted_chunks"] == 1
+    assert stats["pipeline_prefetch_adopted_chunks"] == 1
+    assert stats["pipeline_prefetch_discarded_chunks"] == 0
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_one_step_prefetch_waits_pending_match_and_adopts(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    class _AcceptAllStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            self.submitted = []
+
+        def connect(self):
+            pass
+
+        def submit_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            self.submitted.append((start_step, list(draft_token_ids), list(prefix_ids)))
+            return type("_Handle", (), {"req_id": req_id, "start_step": start_step})()
+
+        def wait_draft(self, handle):
+            token_id = 10 if handle.start_step == 0 else 20
+            return DraftTopKPayload(top_k_ids_rows=[[token_id, token_id + 100]], top_k_log_probs_rows=[[-0.1]], metrics={})
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            raise AssertionError("one-step prefetch should split submit_draft and wait_draft")
+
+        def notify_eos(self, req_id):
+            pass
+
+        def close(self):
+            pass
+
+    channel_holder = {}
+
+    def make_channel(endpoint, worker_id, timeout_ms):
+        channel = _AcceptAllStudentChannel(endpoint, worker_id, timeout_ms)
+        channel_holder["channel"] = channel
+        return channel
+
+    calls = []
+    prefetch_started = asyncio.Event()
+    allow_prefetch_finish = asyncio.Event()
+    prefetch_completed = asyncio.Event()
+
+    async def fake_post(url, payload, headers=None):
+        calls.append(copy.deepcopy(payload))
+        input_ids = payload["input_ids"]
+        if input_ids == [1, 2]:
+            return {"output_ids": [10], "meta_info": {"output_token_logprobs": [(-0.1, 10)]}}
+        if input_ids == [1, 2, 10]:
+            prefetch_started.set()
+            await allow_prefetch_finish.wait()
+            prefetch_completed.set()
+            return {"output_ids": [20], "meta_info": {"output_token_logprobs": [(-0.1, 20)]}}
+        raise AssertionError(f"unexpected input_ids: {input_ids}")
+
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", make_channel)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+
+    async def release_prefetch_after_it_starts():
+        await prefetch_started.wait()
+        await asyncio.sleep(0.02)
+        allow_prefetch_finish.set()
+
+    release_task = asyncio.create_task(release_prefetch_after_it_starts())
+    try:
+        sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
+        result = await generate_zmq_draft_verify_tgsopd(
+            Namespace(
+                load="/tmp/model",
+                model_path=None,
+                sglang_router_ip="127.0.0.1",
+                sglang_router_port=30000,
+                sglang_router_policy="consistent_hashing",
+                tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+                tgsopd_zmq_draft_len=1,
+                tgsopd_step_timeout_ms=10000,
+                tgsopd_zmq_draft_one_step_prefetch=True,
+            ),
+            sample,
+            {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+        )
+    finally:
+        allow_prefetch_finish.set()
+        await release_task
+
+    assert result.tokens == [1, 2, 10, 20]
+    assert prefetch_completed.is_set()
+    assert [payload["input_ids"] for payload in calls] == [[1, 2], [1, 2, 10]]
+    assert channel_holder["channel"].submitted == [
+        (0, [10], [1, 2]),
+        (1, [20], [1, 2, 10]),
+    ]
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["pipeline_prefetch_submitted_chunks"] == 1
+    assert stats["pipeline_prefetch_adopted_chunks"] == 1
+    assert stats["pipeline_prefetch_discarded_chunks"] == 0
+    assert stats["pipeline_prefetch_cancelled_chunks"] == 0
+    assert stats["pipeline_prefetch_wait_ms_sum"] > 0.0
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_one_step_prefetch_adopts_full_accept_next_draft(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    class _PrefetchStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            self.submitted = []
+            self.waited = []
+
+        def connect(self):
+            pass
+
+        def submit_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            self.submitted.append(
+                {
+                    "req_id": req_id,
+                    "start_step": start_step,
+                    "draft_token_ids": list(draft_token_ids),
+                    "prefix_ids": list(prefix_ids),
+                }
+            )
+            return type("_Handle", (), {"req_id": req_id, "start_step": start_step})()
+
+        def wait_draft(self, handle):
+            self.waited.append(handle.start_step)
+            token_id = 10 if handle.start_step == 0 else 20
+            return DraftTopKPayload(top_k_ids_rows=[[token_id, token_id + 100]], top_k_log_probs_rows=[[-0.1]], metrics={})
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            raise AssertionError("one-step prefetch should split submit_draft and wait_draft")
+
+        def notify_eos(self, req_id):
+            pass
+
+        def close(self):
+            pass
+
+    channel_holder = {}
+
+    def make_channel(endpoint, worker_id, timeout_ms):
+        channel = _PrefetchStudentChannel(endpoint, worker_id, timeout_ms)
+        channel_holder["channel"] = channel
+        return channel
+
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append({"url": url, "payload": copy.deepcopy(payload), "headers": copy.deepcopy(headers)})
+        output_id = 10 if len(calls) == 1 else 20
+        return {"output_ids": [output_id], "meta_info": {"output_token_logprobs": [(-0.1, output_id)]}}
+
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", make_channel)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+
+    sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
+    result = await generate_zmq_draft_verify_tgsopd(
+        Namespace(
+            load="/tmp/model",
+            model_path=None,
+            sglang_router_ip="127.0.0.1",
+            sglang_router_port=30000,
+            sglang_router_policy="consistent_hashing",
+            tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+            tgsopd_zmq_draft_len=1,
+            tgsopd_step_timeout_ms=10000,
+            tgsopd_zmq_draft_one_step_prefetch=True,
+        ),
+        sample,
+        {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert result.tokens == [1, 2, 10, 20]
+    assert [call["payload"]["input_ids"] for call in calls] == [[1, 2], [1, 2, 10]]
+    assert [call["payload"]["rid"] for call in calls] == ["req-1:draft:0", "req-1:draft:1"]
+    assert channel_holder["channel"].submitted == [
+        {"req_id": "req-1", "start_step": 0, "draft_token_ids": [10], "prefix_ids": [1, 2]},
+        {"req_id": "req-1", "start_step": 1, "draft_token_ids": [20], "prefix_ids": [1, 2, 10]},
+    ]
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["pipeline_one_step_prefetch_enabled"] is True
+    assert stats["pipeline_prefetch_submitted_chunks"] == 1
+    assert stats["pipeline_prefetch_adopted_chunks"] == 1
+    assert stats["pipeline_prefetch_discarded_chunks"] == 0
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_optimistic_prefetch_discards_after_rejection(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    class _RejectFirstStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            self.submitted = []
+
+        def connect(self):
+            pass
+
+        def submit_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            self.submitted.append((start_step, list(draft_token_ids), list(prefix_ids)))
+            return type("_Handle", (), {"req_id": req_id, "start_step": start_step})()
+
+        def wait_draft(self, handle):
+            if handle.start_step == 0:
+                return DraftTopKPayload(top_k_ids_rows=[[99, 100]], top_k_log_probs_rows=[[-0.1, -0.2]], metrics={})
+            return DraftTopKPayload(top_k_ids_rows=[[30, 130]], top_k_log_probs_rows=[[-0.1, -0.2]], metrics={})
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            raise AssertionError("draft path should use submit_draft + wait_draft")
+
+        def notify_eos(self, req_id):
+            pass
+
+        def close(self):
+            pass
+
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append(copy.deepcopy(payload))
+        input_ids = payload["input_ids"]
+        if input_ids == [1, 2]:
+            return {"output_ids": [10], "meta_info": {"output_token_logprobs": [(-0.1, 10)]}}
+        if input_ids == [1, 2, 10]:
+            return {"output_ids": [20], "meta_info": {"output_token_logprobs": [(-0.1, 20)]}}
+        if input_ids == [1, 2, 99]:
+            return {"output_ids": [30], "meta_info": {"output_token_logprobs": [(-0.1, 30)]}}
+        raise AssertionError(f"unexpected input_ids: {input_ids}")
+
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _RejectFirstStudentChannel)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+
+    sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
+    result = await generate_zmq_draft_verify_tgsopd(
+        Namespace(
+            load="/tmp/model",
+            model_path=None,
+            sglang_router_ip="127.0.0.1",
+            sglang_router_port=30000,
+            sglang_router_policy="consistent_hashing",
+            tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+            tgsopd_zmq_draft_len=1,
+            tgsopd_step_timeout_ms=10000,
+            tgsopd_zmq_draft_one_step_prefetch=True,
+        ),
+        sample,
+        {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert result.tokens == [1, 2, 99, 30]
+    assert [payload["input_ids"] for payload in calls] == [[1, 2], [1, 2, 10], [1, 2, 99]]
+    assert calls[1]["rid"] != calls[2]["rid"]
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["pipeline_prefetch_submitted_chunks"] == 1
+    assert stats["pipeline_prefetch_adopted_chunks"] == 0
+    assert stats["pipeline_prefetch_discarded_chunks"] == 1
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_optimistic_prefetch_cancels_pending_after_rejection(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    class _RejectFirstStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            pass
+
+        def connect(self):
+            pass
+
+        def submit_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            return type("_Handle", (), {"req_id": req_id, "start_step": start_step})()
+
+        def wait_draft(self, handle):
+            if handle.start_step == 0:
+                return DraftTopKPayload(top_k_ids_rows=[[99, 100]], top_k_log_probs_rows=[[-0.1, -0.2]], metrics={})
+            return DraftTopKPayload(top_k_ids_rows=[[30, 130]], top_k_log_probs_rows=[[-0.1, -0.2]], metrics={})
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            raise AssertionError("draft path should use submit_draft + wait_draft")
+
+        def notify_eos(self, req_id):
+            pass
+
+        def close(self):
+            pass
+
+    calls = []
+    prefetch_started = asyncio.Event()
+    prefetch_cancelled = asyncio.Event()
+
+    async def fake_post(url, payload, headers=None):
+        calls.append(copy.deepcopy(payload))
+        input_ids = payload["input_ids"]
+        if input_ids == [1, 2]:
+            return {"output_ids": [10], "meta_info": {"output_token_logprobs": [(-0.1, 10)]}}
+        if input_ids == [1, 2, 10]:
+            prefetch_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                prefetch_cancelled.set()
+                raise
+        if input_ids == [1, 2, 99]:
+            return {"output_ids": [30], "meta_info": {"output_token_logprobs": [(-0.1, 30)]}}
+        raise AssertionError(f"unexpected input_ids: {input_ids}")
+
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _RejectFirstStudentChannel)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+
+    sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
+    result = await asyncio.wait_for(
+        generate_zmq_draft_verify_tgsopd(
+            Namespace(
+                load="/tmp/model",
+                model_path=None,
+                sglang_router_ip="127.0.0.1",
+                sglang_router_port=30000,
+                sglang_router_policy="consistent_hashing",
+                tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+                tgsopd_zmq_draft_len=1,
+                tgsopd_step_timeout_ms=10000,
+                tgsopd_zmq_draft_one_step_prefetch=True,
+            ),
+            sample,
+            {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+        ),
+        timeout=1.0,
+    )
+
+    assert result.tokens == [1, 2, 99, 30]
+    assert prefetch_started.is_set()
+    assert prefetch_cancelled.is_set()
+    assert [payload["input_ids"] for payload in calls] == [[1, 2], [1, 2, 10], [1, 2, 99]]
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["pipeline_prefetch_submitted_chunks"] == 1
+    assert stats["pipeline_prefetch_adopted_chunks"] == 0
+    assert stats["pipeline_prefetch_cancelled_chunks"] == 1
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_optimistic_prefetch_error_falls_back_to_normal_draft(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    class _AcceptAllStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            pass
+
+        def connect(self):
+            pass
+
+        def submit_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            return type(
+                "_Handle",
+                (),
+                {"req_id": req_id, "start_step": start_step, "draft_token_ids": list(draft_token_ids)},
+            )()
+
+        def wait_draft(self, handle):
+            token_id = handle.draft_token_ids[0]
+            return DraftTopKPayload(top_k_ids_rows=[[token_id, token_id + 100]], top_k_log_probs_rows=[[-0.1, -0.2]], metrics={})
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            raise AssertionError("draft path should use submit_draft + wait_draft")
+
+        def notify_eos(self, req_id):
+            pass
+
+        def close(self):
+            pass
+
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append(copy.deepcopy(payload))
+        input_ids = payload["input_ids"]
+        if input_ids == [1, 2]:
+            return {"output_ids": [10], "meta_info": {"output_token_logprobs": [(-0.1, 10)]}}
+        if input_ids == [1, 2, 10] and len(calls) == 2:
+            raise RuntimeError("speculative student request failed")
+        if input_ids == [1, 2, 10]:
+            return {"output_ids": [20], "meta_info": {"output_token_logprobs": [(-0.1, 20)]}}
+        raise AssertionError(f"unexpected input_ids: {input_ids}")
+
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AcceptAllStudentChannel)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+
+    sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
+    result = await generate_zmq_draft_verify_tgsopd(
+        Namespace(
+            load="/tmp/model",
+            model_path=None,
+            sglang_router_ip="127.0.0.1",
+            sglang_router_port=30000,
+            sglang_router_policy="consistent_hashing",
+            tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+            tgsopd_zmq_draft_len=1,
+            tgsopd_step_timeout_ms=10000,
+            tgsopd_zmq_draft_one_step_prefetch=True,
+        ),
+        sample,
+        {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert result.tokens == [1, 2, 10, 20]
+    assert [payload["input_ids"] for payload in calls] == [[1, 2], [1, 2, 10], [1, 2, 10]]
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["pipeline_prefetch_adopted_chunks"] == 0
+    assert stats["pipeline_prefetch_discarded_chunks"] == 1
+    assert stats["pipeline_prefetch_errors"] == 1
 
 
 @pytest.mark.asyncio

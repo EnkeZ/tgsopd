@@ -445,7 +445,10 @@ class SGLangEngine(RayActor):
         return response.json()
 
     def health_generate(self, timeout: float = 5.0) -> bool:
-        """Run /health_generate on the underlying SGLang HTTP server.
+        """Run a read-only health check on the underlying SGLang HTTP server.
+
+        Runtime health monitoring must not enqueue a synthetic generation request:
+        long active rollouts can be disrupted by concurrent /health_generate calls.
 
         Args:
             timeout: Timeout for the health request in seconds.
@@ -461,7 +464,7 @@ class SGLangEngine(RayActor):
             return True
 
         response = requests.get(
-            f"http://{self.server_host}:{self.server_port}/health_generate",
+            f"http://{self.server_host}:{self.server_port}/health",
             timeout=timeout,
         )
         response.raise_for_status()

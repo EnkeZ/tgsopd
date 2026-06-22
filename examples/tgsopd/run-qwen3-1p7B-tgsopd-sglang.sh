@@ -403,6 +403,9 @@ if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ]; then
     if [ "${TGSOPD_ZMQ_DRAFT_DIRECT_WORKER:-0}" = "1" ]; then
         TGSOPD_ARGS+=(--tgsopd-zmq-draft-direct-worker)
     fi
+    if [ "${TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH:-0}" = "1" ]; then
+        TGSOPD_ARGS+=(--tgsopd-zmq-draft-one-step-prefetch)
+    fi
     TGSOPD_ARGS+=(--tgsopd-zmq-draft-teacher-url "http://${TEACHER_HOST}:${TEACHER_PORT}")
     CUSTOM_GENERATE_FUNCTION_PATH="relax.algorithms.tgsopd.zmq_draft_verify_generate.generate_zmq_draft_verify_tgsopd"
     echo "[TGSOPD] legacy-zmq draft-verify topology: outer-http uses rollout SGLang router /generate + teacher verifier"

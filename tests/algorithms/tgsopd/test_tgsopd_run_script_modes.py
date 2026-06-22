@@ -238,6 +238,14 @@ def test_zmq_draft_direct_worker_env_is_forwarded_to_train_cli():
     assert "TGSOPD_ARGS+=(--tgsopd-zmq-draft-direct-worker)" in branch
 
 
+def test_zmq_draft_one_step_prefetch_env_is_forwarded_to_train_cli():
+    text = RUN_SCRIPT.read_text()
+    branch = _draft_verify_args_branch(text)
+
+    assert 'if [ "${TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH:-0}" = "1" ]; then' in branch
+    assert "TGSOPD_ARGS+=(--tgsopd-zmq-draft-one-step-prefetch)" in branch
+
+
 def test_zmq_draft_accepted_per_call_policy_env_is_forwarded_to_train_cli():
     text = RUN_SCRIPT.read_text()
     branch = _draft_verify_args_branch(text)
