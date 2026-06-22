@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -78,7 +79,10 @@ def _worker_hash(worker_url: str) -> str:
 def _tail_active_le_2_ms(chunks: list[dict[str, Any]]) -> float:
     total = 0.0
     for chunk in chunks:
-        if int(chunk.get("active_samples_at_start", 0) or 0) <= 2 or int(chunk.get("active_samples_at_end", 0) or 0) <= 2:
+        # Chunk-granularity tail time while no more than two samples remain active.
+        active_at_start = int(chunk.get("active_samples_at_start", 0) or 0)
+        active_at_end = int(chunk.get("active_samples_at_end", 0) or 0)
+        if active_at_start <= 2 or active_at_end <= 2:
             total += float(chunk.get("chunk_elapsed_ms", 0.0) or 0.0)
     return total
 
@@ -106,7 +110,8 @@ def _nearest_rank(values: list[float], quantile: float) -> float:
     if not values:
         return 0.0
     sorted_values = sorted(float(value) for value in values)
-    index = max(0, min(len(sorted_values) - 1, int((len(sorted_values) - 1) * quantile + 0.999999)))
+    index = math.ceil(len(sorted_values) * quantile) - 1
+    index = max(0, min(len(sorted_values) - 1, index))
     return sorted_values[index]
 
 

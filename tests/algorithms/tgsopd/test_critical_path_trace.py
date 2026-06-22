@@ -71,6 +71,29 @@ def test_record_chunk_trace_computes_stage_durations_and_sample_summary():
     assert summary["chunk_traces"][1]["recovery_ms"] == 0.0
 
 
+def test_summarize_group_tail_uses_nearest_rank_percentiles_for_larger_groups():
+    sample_summaries = [
+        {
+            "sample_index": index,
+            "sample_completion_ms": float((index + 1) * 10),
+            "chunks": 1,
+            "recovery_chunks": 0,
+            "tail_active_le_2_ms": 0.0,
+            "student_http_ms_sum": 0.0,
+            "teacher_wait_ms_sum": 0.0,
+            "slowest_worker_url": "",
+        }
+        for index in range(10)
+    ]
+
+    summary = summarize_group_tail(sample_summaries)
+
+    assert summary["tgsopd_tail/sample_done_ms/median"] == 50.0
+    assert summary["tgsopd_tail/sample_done_ms/p90"] == 90.0
+    assert summary["tgsopd_tail/sample_done_ms/max"] == 100.0
+    assert summary["tgsopd_tail/last_minus_median_ms"] == 50.0
+
+
 def test_summarize_group_tail_reports_percentiles_and_slowest_sample():
     sample_summaries = [
         {
