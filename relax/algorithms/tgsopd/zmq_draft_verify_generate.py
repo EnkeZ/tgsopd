@@ -643,6 +643,8 @@ def finalize_tgsopd_critical_path_trace(
     completed_at_ms: float,
 ) -> None:
     summary = finalize_sample_trace(trace, completed_at_ms=completed_at_ms)
+    if not isinstance(getattr(sample, "metadata", None), dict):
+        sample.metadata = {}
     sample.metadata["tgsopd_critical_path"] = summary
     stats["critical_path_sample_completion_ms"] = float(summary.get("sample_completion_ms", 0.0) or 0.0)
     stats["critical_path_tail_active_le_2_ms"] = float(summary.get("tail_active_le_2_ms", 0.0) or 0.0)
@@ -839,6 +841,7 @@ async def build_and_submit_student_draft(
     record_student_request_metadata(stats, student_headers, draft_rid)
     record_student_route(stats, student_route)
     student_start = time.perf_counter()
+    student_submit_start_ms = student_start * 1000.0
     if stateful_session is not None:
         try:
             session_start = time.perf_counter()
@@ -888,7 +891,8 @@ async def build_and_submit_student_draft(
             fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
             route_mode=student_route.mode,
         )
-    student_http_ms = (time.perf_counter() - student_start) * 1000.0
+    student_submit_end_ms = time.perf_counter() * 1000.0
+    student_http_ms = student_submit_end_ms - student_submit_start_ms
     parse_start = time.perf_counter()
     candidate_token_ids = [int(x) for x in student_response.get("output_ids", [])[:current_draft_len]]
     student_parse_ms = (time.perf_counter() - parse_start) * 1000.0
@@ -929,6 +933,8 @@ async def build_and_submit_student_draft(
         "student_parse_ms": student_parse_ms,
         "student_logprob_parse_ms": student_logprob_parse_ms,
         "student_draft_ms": student_http_ms + student_parse_ms + student_logprob_parse_ms,
+        "_tgsopd_student_submit_start_ms": student_submit_start_ms,
+        "_tgsopd_student_submit_end_ms": student_submit_end_ms,
         "handle": handle,
         "draft_topk": draft_topk,
         "draft_error": draft_error,
@@ -1086,9 +1092,15 @@ async def generate_zmq_draft_verify_tgsopd(
                 and prefetched.get("prefix_ids") == chunk_prefix
             ):
                 draft_request = prefetched
-                student_submit_start_ms = chunk_start_ms
-                student_submit_end_ms = chunk_start_ms + float(
-                    draft_request.get("student_draft_ms", 0.0) or 0.0
+                student_submit_start_ms = float(
+                    draft_request.get("_tgsopd_student_submit_start_ms", chunk_start_ms) or chunk_start_ms
+                )
+                student_submit_end_ms = float(
+                    draft_request.get(
+                        "_tgsopd_student_submit_end_ms",
+                        student_submit_start_ms + float(draft_request.get("student_draft_ms", 0.0) or 0.0),
+                    )
+                    or student_submit_start_ms
                 )
                 prefetched = None
                 if draft_request.get("handle") is None and draft_request["candidate_token_ids"]:
@@ -1239,6 +1251,41 @@ async def generate_zmq_draft_verify_tgsopd(
             teacher_topk_token_ids.extend(topk_rows[:accept_len])
             prefix_ids.extend(accepted)
 
+            recovery_start_ms = None
+            recovery_end_ms = None
+            chunk_trace_recorded = False
+
+            def _record_current_chunk_trace() -> None:
+                nonlocal chunk_trace_recorded
+                if chunk_trace_recorded:
+                    return
+                record_chunk_trace(
+                    critical_path_trace,
+                    chunk_id=chunk_id,
+                    start_step=start_step,
+                    worker_url=student_route.worker_url or student_route.url,
+                    route_mode=student_route.mode,
+                    draft_len=current_draft_len,
+                    drafted_tokens=len(candidate_token_ids),
+                    accepted_tokens=accept_len,
+                    recovered=recovered,
+                    chunk_start_ms=chunk_start_ms,
+                    student_http_start_ms=student_submit_start_ms,
+                    student_http_end_ms=student_submit_end_ms,
+                    teacher_wait_start_ms=teacher_wait_start_ms,
+                    teacher_wait_end_ms=teacher_wait_end_ms,
+                    recovery_start_ms=recovery_start_ms,
+                    recovery_end_ms=recovery_end_ms,
+                    chunk_end_ms=time.perf_counter() * 1000.0,
+                    active_samples_at_start=int(
+                        (getattr(sample, "metadata", {}) or {}).get("tgsopd_active_samples", 0) or 0
+                    ),
+                    active_samples_at_end=int(
+                        (getattr(sample, "metadata", {}) or {}).get("tgsopd_active_samples", 0) or 0
+                    ),
+                )
+                chunk_trace_recorded = True
+
             if eos_token_id is not None and eos_token_id in accepted:
                 eos_pos = accepted.index(eos_token_id) + 1
                 generated_ids = generated_ids[: len(generated_ids) - len(accepted) + eos_pos]
@@ -1246,6 +1293,7 @@ async def generate_zmq_draft_verify_tgsopd(
                 teacher_topk_token_ids = teacher_topk_token_ids[
                     : len(teacher_topk_token_ids) - len(accepted) + eos_pos
                 ]
+                _record_current_chunk_trace()
                 break
 
             if accept_len < len(candidate_token_ids) and len(generated_ids) < max_new_tokens:
@@ -1283,36 +1331,10 @@ async def generate_zmq_draft_verify_tgsopd(
                 teacher_topk_token_ids.append(recovery_topk)
                 student_logprobs.append(0.0)
                 if eos_token_id is not None and rec_token == eos_token_id:
+                    _record_current_chunk_trace()
                     break
-            else:
-                recovery_start_ms = None
-                recovery_end_ms = None
 
-            record_chunk_trace(
-                critical_path_trace,
-                chunk_id=chunk_id,
-                start_step=start_step,
-                worker_url=student_route.worker_url or student_route.url,
-                route_mode=student_route.mode,
-                draft_len=current_draft_len,
-                drafted_tokens=len(candidate_token_ids),
-                accepted_tokens=accept_len,
-                recovered=recovered,
-                chunk_start_ms=chunk_start_ms,
-                student_http_start_ms=student_submit_start_ms,
-                student_http_end_ms=student_submit_end_ms,
-                teacher_wait_start_ms=teacher_wait_start_ms,
-                teacher_wait_end_ms=teacher_wait_end_ms,
-                recovery_start_ms=recovery_start_ms,
-                recovery_end_ms=recovery_end_ms,
-                chunk_end_ms=time.perf_counter() * 1000.0,
-                active_samples_at_start=int(
-                    (getattr(sample, "metadata", {}) or {}).get("tgsopd_active_samples", 0) or 0
-                ),
-                active_samples_at_end=int(
-                    (getattr(sample, "metadata", {}) or {}).get("tgsopd_active_samples", 0) or 0
-                ),
-            )
+            _record_current_chunk_trace()
 
             next_adaptive_draft_len = update_adaptive_draft_len_with_state(
                 adaptive_draft_len,
