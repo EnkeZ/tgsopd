@@ -29,6 +29,11 @@ if [ -n "${TEACHER_SGLANG_PYTHONPATH}" ] && [ ! -d "${TEACHER_SGLANG_PYTHONPATH}
     TEACHER_SGLANG_PYTHONPATH=""
 fi
 
+STUDENT_SGLANG_PYTHONPATH="${STUDENT_SGLANG_PYTHONPATH:-${SGLANG_TGSOPD_PY:-}}"
+if [ -n "${STUDENT_SGLANG_PYTHONPATH}" ] && [ ! -d "${STUDENT_SGLANG_PYTHONPATH}" ]; then
+    STUDENT_SGLANG_PYTHONPATH=""
+fi
+
 _relax_filter_pythonpath_entry() {
     local drop="$1"
     local result=""
@@ -42,6 +47,19 @@ _relax_filter_pythonpath_entry() {
         result="${result:+${result}:}${part}"
     done
     export PYTHONPATH="${result}"
+}
+
+_relax_runtime_env_set_pythonpath() {
+    RUNTIME_ENV_JSON="$(RUNTIME_ENV_JSON="${RUNTIME_ENV_JSON}" PYTHONPATH="${PYTHONPATH:-}" python3 - <<'PY'
+import json
+import os
+
+runtime_env = json.loads(os.environ["RUNTIME_ENV_JSON"])
+runtime_env.setdefault("env_vars", {})["PYTHONPATH"] = os.environ.get("PYTHONPATH", "")
+print(json.dumps(runtime_env, separators=(",", ":")))
+PY
+)"
+    export RUNTIME_ENV_JSON
 }
 
 if [ -n "${TEACHER_SGLANG_PYTHONPATH}" ]; then
@@ -100,6 +118,14 @@ elif [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ]; then
     export PYTHONPATH="$(relax_megatron_pythonpath "${RELAX}" "${MEGATRON}")"
     export MODEL_CONFIG_DIR="${RELAX_DIR}/scripts/models"
     export RELAX_ENTRYPOINT_MODE="external"
+fi
+
+if [ -n "${STUDENT_SGLANG_PYTHONPATH}" ]; then
+    _relax_filter_pythonpath_entry "${STUDENT_SGLANG_PYTHONPATH}"
+    export PYTHONPATH="${STUDENT_SGLANG_PYTHONPATH}:${PYTHONPATH:-}"
+    if [ -n "${RUNTIME_ENV_JSON:-}" ]; then
+        _relax_runtime_env_set_pythonpath
+    fi
 fi
 
 : "${RUNTIME_ENV_JSON:={\"env_vars\": {\"FLASHINFER_DISABLE_VERSION_CHECK\": \"${FLASHINFER_DISABLE_VERSION_CHECK:-0}\"}}}"

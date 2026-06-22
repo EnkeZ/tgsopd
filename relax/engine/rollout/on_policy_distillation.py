@@ -112,6 +112,23 @@ def _fallback_teacher_topk_token_ids(response_length: int, top_k: int) -> list[l
     return [[-1] * top_k for _ in range(response_length)]
 
 
+def _raise_teacher_fetch_error(args, sample: Sample, response_length: int, reason: str, exc: Exception | None = None):
+    """Fail fast when OPD teacher log-probs are unavailable.
+
+    OPD training semantics require teacher log-probs. Replacing them with
+    rollout log-probs silently removes or distorts the OPD signal, so formal
+    training must stop instead of continuing with polluted data.
+    """
+    message = (
+        f"OPD teacher fetch failed for sample_index={getattr(sample, 'index', None)}, "
+        f"response_length={response_length}, url={_get_teacher_url(args)}, reason={reason}"
+    )
+    if exc is not None:
+        message = f"{message}, error={type(exc).__name__}: {str(exc)[:512]}"
+    logger.error(message)
+    raise RuntimeError(message) from exc
+
+
 def _get_teacher_url(args) -> str:
     """Resolve OPD teacher URL from args with backward-compatible fallback.
 
@@ -222,57 +239,32 @@ async def fetch_teacher_log_probs(args, sample: Sample, session: aiohttp.ClientS
     try:
         teacher_resp = await _post_teacher_request_with_diagnostics(args, payload, session=session)
     except Exception as exc:
-        # Do not crash the whole rollout on teacher API failure.
-        # Avoid ABORTED status here because aborted samples enter a different
-        # buffering path that may impact rollout progress under sustained errors.
-        sample.teacher_log_probs = _fallback_teacher_log_probs(sample, response_length)
-        sample.teacher_topk_token_ids = _fallback_teacher_topk_token_ids(response_length, opd_top_k)
-        if sample.metadata is None:
-            sample.metadata = {}
-        sample.metadata["opd_teacher_error"] = f"{type(exc).__name__}: {str(exc)[:512]}"
-        sample.metadata["opd_teacher_fallback"] = "rollout_log_probs"
-        logger.error(
-            "OPD teacher fetch failed for sample_index=%s, response_length=%s, url=%s, error=%s. "
-            "Falling back to rollout log-probs.",
-            getattr(sample, "index", None),
+        _raise_teacher_fetch_error(
+            args,
+            sample,
             response_length,
-            _get_teacher_url(args),
-            f"{type(exc).__name__}: {str(exc)[:256]}",
+            "teacher request raised an exception",
+            exc,
         )
-        return
 
     # Extract teacher log-probs from the sglang response and trim to response length
     token_logprobs = teacher_resp.get("meta_info", {}).get("input_token_logprobs", None)
     if not token_logprobs:
-        sample.teacher_log_probs = _fallback_teacher_log_probs(sample, response_length)
-        sample.teacher_topk_token_ids = _fallback_teacher_topk_token_ids(response_length, opd_top_k)
-        if sample.metadata is None:
-            sample.metadata = {}
-        sample.metadata["opd_teacher_error"] = "Missing meta_info.input_token_logprobs in teacher response"
-        sample.metadata["opd_teacher_fallback"] = "rollout_log_probs"
-        logger.error(
-            "Invalid OPD teacher response for sample_index=%s: missing input_token_logprobs. Falling back to rollout log-probs.",
-            getattr(sample, "index", None),
+        _raise_teacher_fetch_error(
+            args,
+            sample,
+            response_length,
+            "missing input_token_logprobs in teacher response",
         )
-        return
 
     all_log_probs = torch.tensor([item[0] for item in token_logprobs[1:]], dtype=torch.float32)
     if all_log_probs.numel() < response_length:
-        sample.teacher_log_probs = _fallback_teacher_log_probs(sample, response_length)
-        sample.teacher_topk_token_ids = _fallback_teacher_topk_token_ids(response_length, opd_top_k)
-        if sample.metadata is None:
-            sample.metadata = {}
-        sample.metadata["opd_teacher_error"] = (
-            f"Teacher log-prob length mismatch: got {all_log_probs.numel()}, expected >= {response_length}"
-        )
-        sample.metadata["opd_teacher_fallback"] = "rollout_log_probs"
-        logger.error(
-            "Teacher log-prob length mismatch for sample_index=%s: got=%s, expected>=%s. Falling back to rollout log-probs.",
-            getattr(sample, "index", None),
-            all_log_probs.numel(),
+        _raise_teacher_fetch_error(
+            args,
+            sample,
             response_length,
+            f"Teacher log-prob length mismatch: got {all_log_probs.numel()}, expected >= {response_length}",
         )
-        return
 
     teacher_log_probs = all_log_probs[-response_length:]
     sample.teacher_log_probs = teacher_log_probs.tolist()

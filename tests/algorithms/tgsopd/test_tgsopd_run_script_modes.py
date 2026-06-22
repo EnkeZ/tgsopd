@@ -306,6 +306,23 @@ def test_teacher_sglang_pythonpath_is_isolated_from_ray_runtime():
     assert "${TEACHER_SGLANG_PYTHONPATH}" not in verifier_launch_env
 
 
+def test_student_sglang_pythonpath_is_restored_after_entrypoint_rewrites_pythonpath():
+    text = RUN_SCRIPT.read_text()
+
+    assert 'STUDENT_SGLANG_PYTHONPATH="${STUDENT_SGLANG_PYTHONPATH:-${SGLANG_TGSOPD_PY:-}}"' in text
+    assert 'export PYTHONPATH="${STUDENT_SGLANG_PYTHONPATH}:${PYTHONPATH:-}"' in text
+    assert "_relax_runtime_env_set_pythonpath" in text
+
+    source_marker = 'source "${RELAX_DIR}/scripts/entrypoint/local.sh"'
+    source_index = text.index(source_marker)
+    restore_index = text.index('export PYTHONPATH="${STUDENT_SGLANG_PYTHONPATH}:${PYTHONPATH:-}"', source_index)
+    runtime_update_index = text.index("_relax_runtime_env_set_pythonpath", restore_index)
+    runtime_marker = ': "${RUNTIME_ENV_JSON:='
+    runtime_index = text.index(runtime_marker)
+
+    assert source_index < restore_index < runtime_update_index < runtime_index
+
+
 def test_zmq_draft_teacher_verifier_supports_optional_ids_only_consistency_check():
     text = RUN_SCRIPT.read_text()
     marker = "TGSOPD_ZMQ_DRAFT_IDS_ONLY_CONSISTENCY_CHECK"
