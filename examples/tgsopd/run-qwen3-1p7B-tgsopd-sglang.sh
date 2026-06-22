@@ -403,6 +403,9 @@ if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ]; then
     if [ "${TGSOPD_ZMQ_DRAFT_DIRECT_WORKER:-0}" = "1" ]; then
         TGSOPD_ARGS+=(--tgsopd-zmq-draft-direct-worker)
     fi
+    if [ "${TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION:-0}" = "1" ]; then
+        TGSOPD_ARGS+=(--tgsopd-zmq-draft-stateful-session)
+    fi
     if [ "${TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH:-0}" = "1" ]; then
         TGSOPD_ARGS+=(--tgsopd-zmq-draft-one-step-prefetch)
     fi

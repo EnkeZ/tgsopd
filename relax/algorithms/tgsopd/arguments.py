@@ -169,6 +169,14 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         ),
     )
     group.add_argument(
+        "--tgsopd-zmq-draft-stateful-session",
+        action="store_true",
+        help=(
+            "Opt-in: use the SGLang TGSOPD Phase 1 stateful session API for student draft calls "
+            "after probing a sticky direct worker. Falls back to stateless direct-worker /generate on any failure."
+        ),
+    )
+    group.add_argument(
         "--tgsopd-zmq-draft-one-step-prefetch",
         action="store_true",
         help="Opt-in: prefetch the next student draft after a full-accept chunk in legacy-ZMQ outer-http mode.",

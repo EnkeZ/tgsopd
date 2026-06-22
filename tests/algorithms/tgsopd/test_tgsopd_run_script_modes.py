@@ -5,6 +5,7 @@ from pathlib import Path
 
 RUN_SCRIPT = Path(__file__).parents[3] / "examples" / "tgsopd" / "run-qwen3-1p7B-tgsopd-sglang.sh"
 SMOKE_PRESET = Path(__file__).parents[3] / "examples" / "tgsopd" / "smoke_preset.sh"
+START_ALL = Path(__file__).parents[3] / "examples" / "tgsopd" / "start_all.sh"
 
 
 def _legacy_coordinator_branch(text: str) -> str:
@@ -130,6 +131,7 @@ def test_fast_path_defaults_do_not_include_lifecycle_fast_path_defaults():
 
     assert 'export TGSOPD_ZMQ_DRAFT_VERIFY="${TGSOPD_ZMQ_DRAFT_VERIFY:-1}"' in fast_path_defaults
     assert 'export TGSOPD_ZMQ_DRAFT_MODE="${TGSOPD_ZMQ_DRAFT_MODE:-outer-http}"' in fast_path_defaults
+    assert 'export TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION="${TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION:-0}"' in fast_path_defaults
     assert 'export SGLANG_ROUTER_POLICY="${SGLANG_ROUTER_POLICY:-consistent_hashing}"' in fast_path_defaults
     assert "TGSOPD_ZMQ_SLEEP_DESTROY_PROCESS_GROUPS_DELAY" not in fast_path_defaults
     assert "TGSOPD_ZMQ_SKIP_WAKE_UP_CLEAR_MEMORY" not in fast_path_defaults
@@ -238,12 +240,30 @@ def test_zmq_draft_direct_worker_env_is_forwarded_to_train_cli():
     assert "TGSOPD_ARGS+=(--tgsopd-zmq-draft-direct-worker)" in branch
 
 
+def test_zmq_draft_stateful_session_env_is_forwarded_to_train_cli():
+    text = RUN_SCRIPT.read_text()
+    branch = _draft_verify_args_branch(text)
+
+    assert 'if [ "${TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION:-0}" = "1" ]; then' in branch
+    assert "TGSOPD_ARGS+=(--tgsopd-zmq-draft-stateful-session)" in branch
+
+
 def test_zmq_draft_one_step_prefetch_env_is_forwarded_to_train_cli():
     text = RUN_SCRIPT.read_text()
     branch = _draft_verify_args_branch(text)
 
     assert 'if [ "${TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH:-0}" = "1" ]; then' in branch
     assert "TGSOPD_ARGS+=(--tgsopd-zmq-draft-one-step-prefetch)" in branch
+
+
+def test_start_all_exports_stateful_session_env_and_prints_sanity_line():
+    text = START_ALL.read_text()
+
+    assert "stateful_session=${TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION:-0}" in text
+    assert (
+        "export TGSOPD_ZMQ_DRAFT_DIRECT_WORKER TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION "
+        "TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY"
+    ) in text
 
 
 def test_zmq_draft_accepted_per_call_policy_env_is_forwarded_to_train_cli():

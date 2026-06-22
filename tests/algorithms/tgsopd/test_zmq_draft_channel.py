@@ -2750,6 +2750,7 @@ def test_teacher_channel_routes_forced_replies_by_step_without_superseding_same_
             "--tgsopd-zmq-draft-latency-backoff-ms",
             "800",
             "--tgsopd-zmq-draft-direct-worker",
+            "--tgsopd-zmq-draft-stateful-session",
         ]
     )
 
@@ -2763,9 +2764,11 @@ def test_teacher_channel_routes_forced_replies_by_step_without_superseding_same_
     assert args.tgsopd_zmq_draft_target_accepted_per_call == 28
     assert args.tgsopd_zmq_draft_latency_backoff_ms == 800
     assert args.tgsopd_zmq_draft_direct_worker is True
+    assert args.tgsopd_zmq_draft_stateful_session is True
 
     default_args = parser.parse_args([])
     assert default_args.tgsopd_zmq_draft_adaptive_policy == "accept_ratio"
     assert default_args.tgsopd_zmq_draft_target_accepted_per_call == 28
     assert default_args.tgsopd_zmq_draft_latency_backoff_ms == 800
     assert default_args.tgsopd_zmq_draft_direct_worker is False
+    assert default_args.tgsopd_zmq_draft_stateful_session is False
