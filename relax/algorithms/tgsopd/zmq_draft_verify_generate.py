@@ -649,6 +649,11 @@ def finalize_tgsopd_critical_path_trace(
     sample.metadata["tgsopd_critical_path"] = summary
     stats["critical_path_sample_completion_ms"] = float(summary.get("sample_completion_ms", 0.0) or 0.0)
     stats["critical_path_tail_active_le_2_ms"] = float(summary.get("tail_active_le_2_ms", 0.0) or 0.0)
+    stats["critical_path_active_start_min"] = int(summary.get("active_start_min", 0) or 0)
+    stats["critical_path_active_start_max"] = int(summary.get("active_start_max", 0) or 0)
+    stats["critical_path_active_end_min"] = int(summary.get("active_end_min", 0) or 0)
+    stats["critical_path_active_end_max"] = int(summary.get("active_end_max", 0) or 0)
+    stats["critical_path_tail_le2_chunks"] = int(summary.get("tail_active_le_2_chunks", 0) or 0)
     stats["critical_path_slowest_worker_url_hash"] = str(summary.get("slowest_worker_url_hash", "") or "")
     stats["critical_path_chunks"] = int(summary.get("chunks", 0) or 0)
     stats["critical_path_recovery_chunks"] = int(summary.get("recovery_chunks", 0) or 0)
@@ -1033,6 +1038,7 @@ async def generate_zmq_draft_verify_tgsopd(
             start_step = len(generated_ids)
             chunk_id = int(stats.get("chunks", 0) or 0)
             chunk_start_ms = time.perf_counter() * 1000.0
+            active_samples_at_chunk_start = read_tgsopd_active_samples(sample)
             if prefetch_task is not None:
                 expected_prefetch_start_step = prefetch_start_step
                 if prefetch_task.done():
@@ -1282,7 +1288,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     recovery_start_ms=recovery_start_ms,
                     recovery_end_ms=recovery_end_ms,
                     chunk_end_ms=time.perf_counter() * 1000.0,
-                    active_samples_at_start=read_tgsopd_active_samples(sample),
+                    active_samples_at_start=active_samples_at_chunk_start,
                     active_samples_at_end=read_tgsopd_active_samples(sample),
                 )
                 chunk_trace_recorded = True
@@ -1431,6 +1437,8 @@ async def generate_zmq_draft_verify_tgsopd(
         "teacher_input_top_last_row_len_max=%s teacher_output_top_logprobs_present=%s "
         "draft_adj=%s effective_adj=%s adj_inc=%s adj_dec=%s adj_cooldown=%s adj_clamped=%s cooldown=%s "
         "low_streak_max=%s high_streak_max=%s critical_path_done_ms=%.2f critical_path_tail_le2_ms=%.2f "
+        "critical_path_active_start_min=%s critical_path_active_start_max=%s "
+        "critical_path_active_end_min=%s critical_path_active_end_max=%s critical_path_tail_le2_chunks=%s "
         "critical_path_chunks=%s critical_path_recovery_chunks=%s critical_path_student_http_ms=%.2f "
         "critical_path_teacher_wait_ms=%.2f tok_per_s=%.2f",
         len(generated_ids),
@@ -1548,6 +1556,11 @@ async def generate_zmq_draft_verify_tgsopd(
         stats["draft_len_high_accept_streak_max"],
         stats.get("critical_path_sample_completion_ms", 0.0),
         stats.get("critical_path_tail_active_le_2_ms", 0.0),
+        stats.get("critical_path_active_start_min", 0),
+        stats.get("critical_path_active_start_max", 0),
+        stats.get("critical_path_active_end_min", 0),
+        stats.get("critical_path_active_end_max", 0),
+        stats.get("critical_path_tail_le2_chunks", 0),
         stats.get("critical_path_chunks", 0),
         stats.get("critical_path_recovery_chunks", 0),
         stats.get("critical_path_student_http_ms_sum", 0.0),

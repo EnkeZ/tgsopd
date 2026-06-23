@@ -9,6 +9,7 @@ from relax.algorithms.tgsopd.critical_path_trace import (
     aggregate_tgsopd_tail_metrics,
     attach_tgsopd_group_active_state,
     run_group_generation_tasks_ordered,
+    should_disable_async_completion_trace,
 )
 
 
@@ -236,3 +237,9 @@ async def test_run_group_generation_tasks_ordered_updates_shared_active_state_fo
 
     assert observed_active == [1]
     assert results[1].metadata["tgsopd_active_samples"] == 1
+
+
+def test_should_disable_async_completion_trace_reads_env_switch():
+    assert should_disable_async_completion_trace({}) is False
+    assert should_disable_async_completion_trace({"TGSOPD_DISABLE_ASYNC_COMPLETION_TRACE": "0"}) is False
+    assert should_disable_async_completion_trace({"TGSOPD_DISABLE_ASYNC_COMPLETION_TRACE": "1"}) is True

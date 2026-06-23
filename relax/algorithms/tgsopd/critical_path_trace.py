@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import math
+import os
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -77,20 +78,62 @@ def _worker_hash(worker_url: str) -> str:
     return hashlib.sha1(worker_url.encode("utf-8")).hexdigest()[:8]
 
 
+def _coerce_active_value(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def _tail_active_le_2_ms(chunks: list[dict[str, Any]]) -> float:
     total = 0.0
     for chunk in chunks:
         # Chunk-granularity tail time while no more than two samples remain active.
-        active_at_start = int(chunk.get("active_samples_at_start", 0) or 0)
-        active_at_end = int(chunk.get("active_samples_at_end", 0) or 0)
-        if active_at_start <= 2 or active_at_end <= 2:
+        active_at_start = _coerce_active_value(chunk.get("active_samples_at_start", 0))
+        active_at_end = _coerce_active_value(chunk.get("active_samples_at_end", 0))
+        if (active_at_start is not None and active_at_start <= 2) or (
+            active_at_end is not None and active_at_end <= 2
+        ):
             total += float(chunk.get("chunk_elapsed_ms", 0.0) or 0.0)
     return total
+
+
+def _tail_active_le_2_chunks(chunks: list[dict[str, Any]]) -> int:
+    count = 0
+    for chunk in chunks:
+        active_at_start = _coerce_active_value(chunk.get("active_samples_at_start", 0))
+        active_at_end = _coerce_active_value(chunk.get("active_samples_at_end", 0))
+        if (active_at_start is not None and active_at_start <= 2) or (
+            active_at_end is not None and active_at_end <= 2
+        ):
+            count += 1
+    return count
+
+
+def _active_min_max(chunks: list[dict[str, Any]], key: str) -> tuple[int, int]:
+    values = []
+    for chunk in chunks:
+        value = _coerce_active_value(chunk.get(key, 0))
+        if value is not None:
+            values.append(value)
+    if not values:
+        return 0, 0
+    return min(values), max(values)
+
+
+def should_disable_async_completion_trace(env: dict[str, str] | None = None) -> bool:
+    if env is None:
+        env = os.environ
+    return env.get("TGSOPD_DISABLE_ASYNC_COMPLETION_TRACE") == "1"
 
 
 def finalize_sample_trace(trace: TgsopdSampleTrace, *, completed_at_ms: float) -> dict[str, Any]:
     chunk_dicts = [chunk.to_dict() for chunk in trace.chunks]
     slowest_chunk = max(chunk_dicts, key=lambda item: float(item.get("chunk_elapsed_ms", 0.0) or 0.0), default={})
+    active_start_min, active_start_max = _active_min_max(chunk_dicts, "active_samples_at_start")
+    active_end_min, active_end_max = _active_min_max(chunk_dicts, "active_samples_at_end")
     return {
         "req_id": trace.req_id,
         "sample_index": trace.sample_index,
@@ -101,6 +144,11 @@ def finalize_sample_trace(trace: TgsopdSampleTrace, *, completed_at_ms: float) -
         "teacher_wait_ms_sum": sum(float(chunk.get("teacher_wait_ms", 0.0) or 0.0) for chunk in chunk_dicts),
         "recovery_ms_sum": sum(float(chunk.get("recovery_ms", 0.0) or 0.0) for chunk in chunk_dicts),
         "tail_active_le_2_ms": _tail_active_le_2_ms(chunk_dicts),
+        "active_start_min": active_start_min,
+        "active_start_max": active_start_max,
+        "active_end_min": active_end_min,
+        "active_end_max": active_end_max,
+        "tail_active_le_2_chunks": _tail_active_le_2_chunks(chunk_dicts),
         "slowest_worker_url": str(slowest_chunk.get("worker_url", "") or ""),
         "slowest_worker_url_hash": _worker_hash(str(slowest_chunk.get("worker_url", "") or "")),
         "chunk_traces": chunk_dicts,
@@ -108,10 +156,19 @@ def finalize_sample_trace(trace: TgsopdSampleTrace, *, completed_at_ms: float) -
 
 
 def _coerce_active_samples(value: Any) -> int:
-    try:
-        return int(value or 0)
-    except (TypeError, ValueError):
+    coerced = _coerce_active_value(value)
+    if coerced is None:
         return 0
+    return coerced
+
+
+def _coerce_summary_ints(sample_summaries: list[dict[str, Any]], key: str) -> list[int]:
+    values = []
+    for item in sample_summaries:
+        value = _coerce_active_value(item.get(key, 0))
+        if value is not None:
+            values.append(value)
+    return values
 
 
 def attach_tgsopd_group_active_state(samples: list[Any], *, active_samples: int) -> dict[str, int]:
@@ -152,6 +209,11 @@ def summarize_group_tail(sample_summaries: list[dict[str, Any]]) -> dict[str, An
     slowest = max(sample_summaries, key=lambda item: float(item.get("sample_completion_ms", 0.0) or 0.0))
     median = _nearest_rank(completion_ms, 0.5)
     max_done = max(completion_ms)
+    active_start_min_values = _coerce_summary_ints(sample_summaries, "active_start_min")
+    active_start_max_values = _coerce_summary_ints(sample_summaries, "active_start_max")
+    active_end_min_values = _coerce_summary_ints(sample_summaries, "active_end_min")
+    active_end_max_values = _coerce_summary_ints(sample_summaries, "active_end_max")
+    tail_active_le_2_chunk_values = _coerce_summary_ints(sample_summaries, "tail_active_le_2_chunks")
     return {
         "tgsopd_tail/sample_count": len(sample_summaries),
         "tgsopd_tail/sample_done_ms/median": median,
@@ -161,6 +223,11 @@ def summarize_group_tail(sample_summaries: list[dict[str, Any]]) -> dict[str, An
         "tgsopd_tail/tail_active_le_2_ms/max": max(
             float(item.get("tail_active_le_2_ms", 0.0) or 0.0) for item in sample_summaries
         ),
+        "tgsopd_tail/active_start_min/min": min(active_start_min_values, default=0),
+        "tgsopd_tail/active_start_max/max": max(active_start_max_values, default=0),
+        "tgsopd_tail/active_end_min/min": min(active_end_min_values, default=0),
+        "tgsopd_tail/active_end_max/max": max(active_end_max_values, default=0),
+        "tgsopd_tail/tail_active_le_2_chunks/max": max(tail_active_le_2_chunk_values, default=0),
         "tgsopd_tail/slowest_sample_index": int(slowest.get("sample_index", -1)),
         "tgsopd_tail/slowest_sample_chunks": int(slowest.get("chunks", 0) or 0),
         "tgsopd_tail/slowest_sample_recovery_chunks": int(slowest.get("recovery_chunks", 0) or 0),

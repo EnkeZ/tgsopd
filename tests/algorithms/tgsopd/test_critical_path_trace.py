@@ -1,6 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from types import SimpleNamespace
+
 from relax.algorithms.tgsopd.critical_path_trace import (
+    aggregate_tgsopd_tail_metrics,
     finalize_sample_trace,
     new_sample_trace,
     record_chunk_trace,
@@ -65,10 +68,112 @@ def test_record_chunk_trace_computes_stage_durations_and_sample_summary():
     assert summary["teacher_wait_ms_sum"] == 105.0
     assert summary["recovery_ms_sum"] == 4.0
     assert summary["tail_active_le_2_ms"] == 90.0
+    assert summary["active_start_min"] == 2
+    assert summary["active_start_max"] == 6
+    assert summary["active_end_min"] == 1
+    assert summary["active_end_max"] == 6
+    assert summary["tail_active_le_2_chunks"] == 1
     assert summary["slowest_worker_url"] == "http://worker-a:30000"
     assert summary["chunk_traces"][0]["student_http_ms"] == 100.0
     assert summary["chunk_traces"][0]["teacher_wait_ms"] == 80.0
     assert summary["chunk_traces"][1]["recovery_ms"] == 0.0
+
+
+def test_finalize_sample_trace_ignores_malformed_active_values():
+    trace = new_sample_trace(req_id="req-malformed", sample_index=0, started_at_ms=0.0)
+
+    class ChunkStub:
+        def __init__(self, chunk):
+            self.chunk = chunk
+
+        def to_dict(self):
+            return dict(self.chunk)
+
+    trace.chunks.extend(
+        [
+            ChunkStub(
+                {
+                    "chunk_elapsed_ms": 10.0,
+                    "active_samples_at_start": True,
+                    "active_samples_at_end": False,
+                }
+            ),
+            ChunkStub(
+                {
+                    "chunk_elapsed_ms": 20.0,
+                    "active_samples_at_start": object(),
+                    "active_samples_at_end": "bad",
+                }
+            ),
+            ChunkStub(
+                {
+                    "chunk_elapsed_ms": 30.0,
+                    "active_samples_at_start": 3,
+                    "active_samples_at_end": "2",
+                }
+            ),
+        ]
+    )
+
+    summary = finalize_sample_trace(trace, completed_at_ms=40.0)
+
+    assert summary["active_start_min"] == 3
+    assert summary["active_start_max"] == 3
+    assert summary["active_end_min"] == 2
+    assert summary["active_end_max"] == 2
+    assert summary["tail_active_le_2_chunks"] == 1
+    assert summary["tail_active_le_2_ms"] == 30.0
+
+
+def test_aggregate_tgsopd_tail_metrics_ignores_malformed_sample_active_values():
+    samples = [
+        SimpleNamespace(
+            metadata={
+                "tgsopd_critical_path": {
+                    "sample_index": 0,
+                    "sample_completion_ms": 10.0,
+                    "active_start_min": True,
+                    "active_start_max": "bad",
+                    "active_end_min": object(),
+                    "active_end_max": False,
+                    "tail_active_le_2_chunks": object(),
+                    "tail_active_le_2_ms": 1.0,
+                    "chunks": 1,
+                    "recovery_chunks": 0,
+                    "student_http_ms_sum": 2.0,
+                    "teacher_wait_ms_sum": 3.0,
+                    "slowest_worker_url": "",
+                }
+            }
+        ),
+        SimpleNamespace(
+            metadata={
+                "tgsopd_critical_path": {
+                    "sample_index": 1,
+                    "sample_completion_ms": 20.0,
+                    "active_start_min": 4,
+                    "active_start_max": 6,
+                    "active_end_min": "3",
+                    "active_end_max": 5,
+                    "tail_active_le_2_chunks": 2,
+                    "tail_active_le_2_ms": 4.0,
+                    "chunks": 2,
+                    "recovery_chunks": 0,
+                    "student_http_ms_sum": 5.0,
+                    "teacher_wait_ms_sum": 6.0,
+                    "slowest_worker_url": "",
+                }
+            }
+        ),
+    ]
+
+    metrics = aggregate_tgsopd_tail_metrics(samples)
+
+    assert metrics["tgsopd_tail/active_start_min/min"] == 4
+    assert metrics["tgsopd_tail/active_start_max/max"] == 6
+    assert metrics["tgsopd_tail/active_end_min/min"] == 3
+    assert metrics["tgsopd_tail/active_end_max/max"] == 5
+    assert metrics["tgsopd_tail/tail_active_le_2_chunks/max"] == 2
 
 
 def test_summarize_group_tail_uses_nearest_rank_percentiles_for_larger_groups():
@@ -140,6 +245,11 @@ def test_summarize_group_tail_reports_percentiles_and_slowest_sample():
         "tgsopd_tail/sample_done_ms/max": 500.0,
         "tgsopd_tail/last_minus_median_ms": 300.0,
         "tgsopd_tail/tail_active_le_2_ms/max": 260.0,
+        "tgsopd_tail/active_start_min/min": 0,
+        "tgsopd_tail/active_start_max/max": 0,
+        "tgsopd_tail/active_end_min/min": 0,
+        "tgsopd_tail/active_end_max/max": 0,
+        "tgsopd_tail/tail_active_le_2_chunks/max": 0,
         "tgsopd_tail/slowest_sample_index": 2,
         "tgsopd_tail/slowest_sample_chunks": 9,
         "tgsopd_tail/slowest_sample_recovery_chunks": 3,

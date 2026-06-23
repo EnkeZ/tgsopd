@@ -49,6 +49,11 @@ def test_finalize_tgsopd_critical_path_trace_writes_sample_metadata_and_stats():
     assert summary["chunk_traces"][0]["student_http_ms"] == 70.0
     assert stats["critical_path_sample_completion_ms"] == 130.0
     assert stats["critical_path_tail_active_le_2_ms"] == 0.0
+    assert stats["critical_path_active_start_min"] == 6
+    assert stats["critical_path_active_start_max"] == 6
+    assert stats["critical_path_active_end_min"] == 3
+    assert stats["critical_path_active_end_max"] == 3
+    assert stats["critical_path_tail_le2_chunks"] == 0
     assert stats["critical_path_slowest_worker_url_hash"] == "d362f432"
 
 
@@ -96,6 +101,11 @@ def test_finalize_tgsopd_critical_path_trace_exposes_compact_log_scalars():
     assert stats["critical_path_recovery_chunks"] == 1
     assert stats["critical_path_student_http_ms_sum"] == 210.0
     assert stats["critical_path_teacher_wait_ms_sum"] == 100.0
+    assert stats["critical_path_active_start_min"] == 2
+    assert stats["critical_path_active_start_max"] == 2
+    assert stats["critical_path_active_end_min"] == 1
+    assert stats["critical_path_active_end_max"] == 1
+    assert stats["critical_path_tail_le2_chunks"] == 1
 
 
 def test_read_tgsopd_active_samples_prefers_live_shared_state():
@@ -182,6 +192,7 @@ async def test_generate_records_terminal_eos_chunk_trace(
     monkeypatch.setitem(sys.modules, "relax.algorithms.tgsopd.channel", channel_module)
 
     async def build_draft(**kwargs):
+        active_state["active_samples"] = 4
         return {
             "start_step": int(kwargs["start_step"]),
             "prefix_ids": list(kwargs["prefix_ids"]),
@@ -226,7 +237,13 @@ async def test_generate_records_terminal_eos_chunk_trace(
         sglang_router_ip="127.0.0.1",
         sglang_router_port=30000,
     )
-    sample = Sample(prompt="p", tokens=[1], rollout_tokens=[1], metadata={"tgsopd_req_id": "req-eos"})
+    active_state = {"active_samples": 5}
+    sample = Sample(
+        prompt="p",
+        tokens=[1],
+        rollout_tokens=[1],
+        metadata={"tgsopd_req_id": "req-eos", "_tgsopd_group_active_state": active_state},
+    )
 
     result = await generate_zmq_draft_verify_tgsopd(args, sample, {"max_new_tokens": 1})
 
@@ -234,6 +251,8 @@ async def test_generate_records_terminal_eos_chunk_trace(
     assert trace_summary["chunks"] == 1
     assert trace_summary["chunk_traces"][0]["accepted_tokens"] == expected_accepted
     assert trace_summary["chunk_traces"][0]["recovered"] is expected_recovered
+    assert trace_summary["chunk_traces"][0]["active_samples_at_start"] == 5
+    assert trace_summary["chunk_traces"][0]["active_samples_at_end"] == 4
 
 
 @pytest.mark.asyncio

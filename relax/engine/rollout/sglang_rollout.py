@@ -23,6 +23,7 @@ from relax.algorithms.tgsopd.critical_path_trace import (
     aggregate_tgsopd_tail_metrics,
     attach_tgsopd_group_active_state,
     run_group_generation_tasks_ordered,
+    should_disable_async_completion_trace,
 )
 from relax.distributed.ray.rollout import _log_rollout_data
 from relax.engine.filters.base_types import MetricGatherer, call_dynamic_filter
@@ -572,7 +573,10 @@ async def generate_and_rm_group(
             asyncio.create_task(generate_and_rm(args, sample, current_sampling_params, evaluation=evaluation))
         )
 
-    group = await _run_group_generation_tasks_ordered(tasks)
+    if should_disable_async_completion_trace():
+        group = await asyncio.gather(*tasks)
+    else:
+        group = await _run_group_generation_tasks_ordered(tasks)
 
     # eval should still compute group reward even if abort was triggered by a concurrent rollout
     if (not state.aborted or evaluation) and args.group_rm:
