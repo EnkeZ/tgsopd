@@ -108,6 +108,42 @@ def test_finalize_tgsopd_critical_path_trace_exposes_compact_log_scalars():
     assert stats["critical_path_tail_le2_chunks"] == 1
 
 
+def test_finalize_tgsopd_critical_path_trace_attaches_straggler_summary():
+    module = sys.modules["relax.algorithms.tgsopd.zmq_draft_verify_generate"]
+    sample = type("SampleStub", (), {"metadata": {}})()
+    stats = module.init_zmq_draft_stats(2)
+    stats.update({"accepted_tokens": 2, "student_http_ms_sum": 20.0, "teacher_replay_ms_sum": 10.0})
+    trace = new_sample_trace(req_id="req-straggler", sample_index=0, started_at_ms=0.0)
+    record_chunk_trace(
+        trace,
+        chunk_id=0,
+        start_step=0,
+        worker_url="http://worker-a:30000",
+        route_mode="direct_worker",
+        draft_len=2,
+        drafted_tokens=2,
+        accepted_tokens=2,
+        recovered=False,
+        chunk_start_ms=0.0,
+        student_http_start_ms=0.0,
+        student_http_end_ms=20.0,
+        teacher_wait_start_ms=20.0,
+        teacher_wait_end_ms=30.0,
+        recovery_start_ms=None,
+        recovery_end_ms=None,
+        chunk_end_ms=35.0,
+        active_samples_at_start=6,
+        active_samples_at_end=5,
+    )
+
+    module.finalize_tgsopd_critical_path_trace(sample, stats, trace, completed_at_ms=35.0)
+
+    summary = sample.metadata["tgsopd_straggler_summary"]
+    assert summary["cost_per_progress_token"] == pytest.approx(15.0)
+    assert stats["straggler_cost_per_progress_token"] == pytest.approx(15.0)
+    assert stats["straggler_slowest_chunk_id"] == 0
+
+
 def test_read_tgsopd_active_samples_prefers_live_shared_state():
     sample = Sample(metadata={"tgsopd_active_samples": 5, "_tgsopd_group_active_state": {"active_samples": 2}})
 
@@ -118,6 +154,135 @@ def test_read_tgsopd_active_samples_falls_back_to_scalar_metadata():
     sample = Sample(metadata={"tgsopd_active_samples": 4})
 
     assert read_tgsopd_active_samples(sample) == 4
+
+
+def test_compute_json_payload_size_handles_basic_payload():
+    module = sys.modules["relax.algorithms.tgsopd.zmq_draft_verify_generate"]
+
+    assert module.compute_json_payload_size({"input_ids": [1, 2, 3]}) > 0
+    assert module.compute_json_payload_size(None) == 0
+
+
+def test_record_student_runtime_attribution_updates_compact_stats():
+    module = sys.modules["relax.algorithms.tgsopd.zmq_draft_verify_generate"]
+    stats = module.init_zmq_draft_stats(4)
+    route = module.StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+        fallback_reason=None,
+    )
+
+    module.record_student_runtime_attribution(
+        stats,
+        route=route,
+        payload={"input_ids": [1, 2, 3], "sampling_params": {"max_new_tokens": 4}},
+        response={"output_ids": [4, 5], "meta_info": {"cached_tokens": 3, "prompt_tokens": 3}},
+        response_parse_ms=1.5,
+        input_ids_len=3,
+        draft_len=4,
+        returned_tokens=2,
+        return_logprob=True,
+    )
+
+    assert stats["student_payload_bytes_sum"] > 0
+    assert stats["student_response_bytes_sum"] > 0
+    assert stats["student_response_parse_ms_sum"] == 1.5
+    assert stats["student_input_ids_len_sum"] == 3
+    assert stats["student_returned_tokens_sum"] == 2
+    assert stats["student_return_logprob_chunks"] == 1
+    assert stats["student_worker_hash"]
+    assert stats["student_cached_tokens"] == 3
+    assert stats["student_prompt_tokens"] == 3
+
+
+def test_record_zmq_draft_latency_aggregates_teacher_attribution_metrics():
+    module = sys.modules["relax.algorithms.tgsopd.zmq_draft_verify_generate"]
+    stats = module.init_zmq_draft_stats(4)
+
+    module.record_zmq_draft_latency(
+        stats,
+        teacher_replay_ms=12.0,
+        teacher_metrics={
+            "teacher_payload_bytes": 100,
+            "teacher_response_bytes": 200,
+            "teacher_response_parse_ms": 3.5,
+            "teacher_forced_replay_input_len": 9,
+            "teacher_topk_rows": 4,
+        },
+    )
+
+    assert stats["teacher_payload_bytes_sum"] == 100
+    assert stats["teacher_response_bytes_sum"] == 200
+    assert stats["teacher_response_parse_ms_sum"] == 3.5
+    assert stats["teacher_forced_replay_input_len_sum"] == 9
+    assert stats["teacher_topk_rows_sum"] == 4
+
+
+def test_record_zmq_draft_latency_coerces_bad_teacher_attribution_metrics():
+    module = sys.modules["relax.algorithms.tgsopd.zmq_draft_verify_generate"]
+    stats = module.init_zmq_draft_stats(4)
+
+    module.record_zmq_draft_latency(
+        stats,
+        teacher_replay_ms=12.0,
+        teacher_metrics={
+            "teacher_payload_bytes": "100",
+            "teacher_response_bytes": "bad",
+            "teacher_response_parse_ms": "3.5",
+            "teacher_forced_replay_input_len": None,
+            "teacher_topk_rows": "4",
+        },
+    )
+
+    assert stats["teacher_payload_bytes_sum"] == 100
+    assert stats["teacher_response_bytes_sum"] == 0
+    assert stats["teacher_response_parse_ms_sum"] == 3.5
+    assert stats["teacher_forced_replay_input_len_sum"] == 0
+    assert stats["teacher_topk_rows_sum"] == 4
+
+
+def test_format_tgsopd_attribution_log_fields_includes_compact_phase0_fields():
+    module = sys.modules["relax.algorithms.tgsopd.zmq_draft_verify_generate"]
+    stats = module.init_zmq_draft_stats(4)
+    stats.update(
+        {
+            "student_payload_bytes_sum": 111,
+            "student_response_bytes_sum": 222,
+            "student_response_parse_ms_sum": 3.5,
+            "student_input_ids_len_sum": 44,
+            "student_returned_tokens_sum": 55,
+            "student_worker_hash": "abcd1234",
+            "teacher_payload_bytes_sum": 666,
+            "teacher_response_bytes_sum": 777,
+            "teacher_response_parse_ms_sum": 8.5,
+            "teacher_forced_replay_input_len_sum": 99,
+            "teacher_topk_rows_sum": 10,
+            "straggler_cost_per_progress_token": 11.5,
+            "straggler_slowest_chunk_id": 12,
+            "straggler_slowest_chunk_route_mode": "direct_worker",
+        }
+    )
+
+    log_fields = module.format_tgsopd_attribution_log_fields(stats)
+
+    for field in (
+        "student_payload_bytes_sum=111",
+        "student_response_bytes_sum=222",
+        "student_response_parse_ms_sum=3.50",
+        "student_input_ids_len_sum=44",
+        "student_returned_tokens_sum=55",
+        "student_worker_hash=abcd1234",
+        "teacher_payload_bytes_sum=666",
+        "teacher_response_bytes_sum=777",
+        "teacher_response_parse_ms_sum=8.50",
+        "teacher_forced_replay_input_len_sum=99",
+        "teacher_topk_rows_sum=10",
+        "straggler_cost_per_progress_token=11.50",
+        "straggler_slowest_chunk_id=12",
+        "straggler_slowest_chunk_route_mode=direct_worker",
+    ):
+        assert field in log_fields
 
 
 @pytest.mark.asyncio
@@ -281,3 +446,96 @@ async def test_build_and_submit_student_draft_returns_real_submit_timing():
 
     assert draft_request["_tgsopd_student_submit_start_ms"] > 0.0
     assert draft_request["_tgsopd_student_submit_end_ms"] >= draft_request["_tgsopd_student_submit_start_ms"]
+
+
+@pytest.mark.asyncio
+async def test_build_and_submit_student_draft_records_runtime_attribution():
+    module = sys.modules["relax.algorithms.tgsopd.zmq_draft_verify_generate"]
+    stats = module.init_zmq_draft_stats(2)
+
+    async def post_fn(url, payload, headers=None):
+        return {
+            "output_ids": [7, 8],
+            "meta_info": {
+                "cached_tokens": 4,
+                "prompt_tokens": 6,
+                "output_token_logprobs": [(-0.1, 7), (-0.2, 8)],
+            },
+        }
+
+    draft_request = await module.build_and_submit_student_draft(
+        args=Namespace(tgsopd_step_timeout_ms=30000),
+        post_fn=post_fn,
+        ch=object(),
+        stats=stats,
+        student_url="http://worker-a:30000/generate",
+        router_student_url="http://router:30000/generate",
+        student_route=module.StudentDraftGenerateRoute(
+            url="http://worker-a:30000/generate",
+            mode="direct_worker",
+            worker_url="http://worker-a:30000",
+        ),
+        student_headers={"X-SMG-Routing-Key": "req-attr"},
+        req_id="req-attr",
+        start_step=0,
+        prefix_ids=[1, 2, 3, 4],
+        current_draft_len=2,
+        sampling_params={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
+        submit_to_teacher=False,
+    )
+
+    assert draft_request["candidate_token_ids"] == [7, 8]
+    assert stats["student_payload_bytes_sum"] > 0
+    assert stats["student_response_bytes_sum"] > 0
+    assert stats["student_input_ids_len_sum"] == 4
+    assert stats["student_returned_tokens_sum"] == 2
+    assert stats["student_return_logprob_chunks"] == 1
+    assert stats["student_cached_tokens"] == 4
+    assert stats["student_prompt_tokens"] == 6
+
+
+def test_build_tgsopd_straggler_summary_reports_cost_and_slowest_chunk():
+    module = sys.modules["relax.algorithms.tgsopd.zmq_draft_verify_generate"]
+    stats = module.init_zmq_draft_stats(4)
+    stats.update(
+        {
+            "accepted_tokens": 5,
+            "recovery_tokens": 1,
+            "student_http_ms_sum": 120.0,
+            "teacher_replay_ms_sum": 60.0,
+            "student_response_parse_ms_sum": 4.0,
+            "teacher_response_parse_ms_sum": 6.0,
+            "recovery_ms_sum": 10.0,
+            "chunks": 2,
+            "recovery_chunks": 1,
+        }
+    )
+    chunk_traces = [
+        {
+            "chunk_id": 0,
+            "chunk_elapsed_ms": 20.0,
+            "worker_url": "http://worker-a:30000",
+            "route_mode": "direct_worker",
+            "draft_len": 4,
+            "recovered": False,
+        },
+        {
+            "chunk_id": 1,
+            "chunk_elapsed_ms": 90.0,
+            "worker_url": "http://worker-b:30000",
+            "route_mode": "direct_worker",
+            "draft_len": 2,
+            "recovered": True,
+        },
+    ]
+
+    summary = module.build_tgsopd_straggler_summary(stats, chunk_traces)
+
+    assert summary["progressed_tokens"] == 6
+    assert summary["total_cost_ms"] == pytest.approx(200.0)
+    assert summary["cost_per_progress_token"] == pytest.approx((120.0 + 60.0 + 4.0 + 6.0 + 10.0) / 6.0)
+    assert summary["slowest_chunk_id"] == 1
+    assert summary["slowest_chunk_route_mode"] == "direct_worker"
+    assert summary["slowest_chunk_draft_len"] == 2
+    assert summary["slowest_chunk_recovered"] is True
+    assert summary["slowest_chunk_worker_hash"]

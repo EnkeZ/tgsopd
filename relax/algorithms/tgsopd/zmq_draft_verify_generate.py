@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import os
 import time
 import uuid
@@ -128,8 +129,33 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "student_parse_ms_max": 0.0,
         "student_logprob_parse_ms_sum": 0.0,
         "student_logprob_parse_ms_max": 0.0,
+        "student_payload_bytes_sum": 0,
+        "student_payload_bytes_max": 0,
+        "student_response_bytes_sum": 0,
+        "student_response_bytes_max": 0,
+        "student_response_parse_ms_sum": 0.0,
+        "student_response_parse_ms_max": 0.0,
+        "student_input_ids_len_sum": 0,
+        "student_input_ids_len_max": 0,
+        "student_returned_tokens_sum": 0,
+        "student_returned_tokens_max": 0,
+        "student_return_logprob_chunks": 0,
+        "student_worker_hash": "",
+        "student_cached_tokens": 0,
+        "student_prompt_tokens": 0,
+        "student_cache_metric_chunks": 0,
         "teacher_replay_ms_sum": 0.0,
         "teacher_replay_ms_max": 0.0,
+        "teacher_payload_bytes_sum": 0,
+        "teacher_payload_bytes_max": 0,
+        "teacher_response_bytes_sum": 0,
+        "teacher_response_bytes_max": 0,
+        "teacher_response_parse_ms_sum": 0.0,
+        "teacher_response_parse_ms_max": 0.0,
+        "teacher_forced_replay_input_len_sum": 0,
+        "teacher_forced_replay_input_len_max": 0,
+        "teacher_topk_rows_sum": 0,
+        "teacher_topk_rows_max": 0,
         "recovery_ms_sum": 0.0,
         "recovery_ms_max": 0.0,
         "teacher_replay_chunks": 0,
@@ -203,6 +229,129 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
     }
 
 
+def compute_json_payload_size(value: Any) -> int:
+    if value is None:
+        return 0
+    try:
+        return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _coerce_int_metric(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _coerce_float_metric(value: Any) -> float:
+    try:
+        return float(value or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
+    int_fields = (
+        "student_payload_bytes_sum",
+        "student_response_bytes_sum",
+        "student_input_ids_len_sum",
+        "student_returned_tokens_sum",
+        "teacher_payload_bytes_sum",
+        "teacher_response_bytes_sum",
+        "teacher_forced_replay_input_len_sum",
+        "teacher_topk_rows_sum",
+        "straggler_slowest_chunk_id",
+    )
+    float_fields = (
+        "student_response_parse_ms_sum",
+        "teacher_response_parse_ms_sum",
+        "straggler_cost_per_progress_token",
+    )
+    string_fields = (
+        "student_worker_hash",
+        "straggler_slowest_chunk_route_mode",
+    )
+    parts = [f"{field}={_coerce_int_metric(stats.get(field, 0))}" for field in int_fields]
+    parts.extend(f"{field}={_coerce_float_metric(stats.get(field, 0.0)):.2f}" for field in float_fields)
+    parts.extend(f"{field}={str(stats.get(field, '') or '')}" for field in string_fields)
+    return " ".join(parts)
+
+
+def _stable_url_hash(value: str | None) -> str:
+    if not value:
+        return ""
+    return hashlib.sha1(str(value).encode("utf-8")).hexdigest()[:8]
+
+
+def build_tgsopd_straggler_summary(stats: dict[str, Any], chunk_traces: list[dict[str, Any]]) -> dict[str, Any]:
+    progressed_tokens = int(stats.get("accepted_tokens", 0) or 0) + int(stats.get("recovery_tokens", 0) or 0)
+    total_cost_ms = (
+        float(stats.get("student_http_ms_sum", 0.0) or 0.0)
+        + float(stats.get("teacher_replay_ms_sum", 0.0) or 0.0)
+        + float(stats.get("student_response_parse_ms_sum", 0.0) or 0.0)
+        + float(stats.get("teacher_response_parse_ms_sum", 0.0) or 0.0)
+        + float(stats.get("recovery_ms_sum", 0.0) or 0.0)
+    )
+    slowest_chunk = max(chunk_traces, key=lambda item: float(item.get("chunk_elapsed_ms", 0.0) or 0.0), default={})
+    return {
+        "progressed_tokens": progressed_tokens,
+        "total_cost_ms": total_cost_ms,
+        "cost_per_progress_token": total_cost_ms / max(1, progressed_tokens),
+        "slowest_chunk_id": int(slowest_chunk.get("chunk_id", -1)),
+        "slowest_chunk_worker_hash": _stable_url_hash(str(slowest_chunk.get("worker_url", "") or "")),
+        "slowest_chunk_route_mode": str(slowest_chunk.get("route_mode", "") or ""),
+        "slowest_chunk_draft_len": int(slowest_chunk.get("draft_len", 0) or 0),
+        "slowest_chunk_recovered": bool(slowest_chunk.get("recovered", False)),
+    }
+
+
+def _extract_sglang_token_metrics(response: dict[str, Any]) -> dict[str, int]:
+    meta = response.get("meta_info", {}) or {}
+    return {
+        "cached_tokens": int(meta.get("cached_tokens", meta.get("cached_token_num", 0)) or 0),
+        "prompt_tokens": int(meta.get("prompt_tokens", meta.get("prompt_token_num", 0)) or 0),
+    }
+
+
+def record_student_runtime_attribution(
+    stats: dict[str, Any],
+    *,
+    route: StudentDraftGenerateRoute,
+    payload: dict[str, Any],
+    response: dict[str, Any],
+    response_parse_ms: float,
+    input_ids_len: int,
+    draft_len: int,
+    returned_tokens: int,
+    return_logprob: bool,
+) -> None:
+    payload_bytes = compute_json_payload_size(payload)
+    response_bytes = compute_json_payload_size(response)
+    stats["student_payload_bytes_sum"] += payload_bytes
+    stats["student_payload_bytes_max"] = max(int(stats.get("student_payload_bytes_max", 0) or 0), payload_bytes)
+    stats["student_response_bytes_sum"] += response_bytes
+    stats["student_response_bytes_max"] = max(int(stats.get("student_response_bytes_max", 0) or 0), response_bytes)
+    stats["student_response_parse_ms_sum"] += float(response_parse_ms)
+    stats["student_response_parse_ms_max"] = max(
+        float(stats.get("student_response_parse_ms_max", 0.0) or 0.0), float(response_parse_ms)
+    )
+    stats["student_input_ids_len_sum"] += int(input_ids_len)
+    stats["student_input_ids_len_max"] = max(int(stats.get("student_input_ids_len_max", 0) or 0), int(input_ids_len))
+    stats["student_returned_tokens_sum"] += int(returned_tokens)
+    stats["student_returned_tokens_max"] = max(
+        int(stats.get("student_returned_tokens_max", 0) or 0), int(returned_tokens)
+    )
+    if return_logprob:
+        stats["student_return_logprob_chunks"] += 1
+    if route.worker_url:
+        stats["student_worker_hash"] = _stable_url_hash(route.worker_url)
+    token_metrics = _extract_sglang_token_metrics(response)
+    if token_metrics["cached_tokens"] or token_metrics["prompt_tokens"]:
+        stats["student_cached_tokens"] += token_metrics["cached_tokens"]
+        stats["student_prompt_tokens"] += token_metrics["prompt_tokens"]
+        stats["student_cache_metric_chunks"] += 1
 def record_zmq_draft_latency(
     stats: dict[str, Any],
     *,
@@ -213,6 +362,7 @@ def record_zmq_draft_latency(
     teacher_replay_ms: float = 0.0,
     recovery_ms: float = 0.0,
     cache_metrics: dict[str, int] | None = None,
+    teacher_metrics: dict[str, Any] | None = None,
 ) -> None:
     stats["student_draft_ms_sum"] += float(student_draft_ms)
     stats["student_http_ms_sum"] += float(student_http_ms)
@@ -239,6 +389,20 @@ def record_zmq_draft_latency(
     )
     if teacher_replay_ms > 0:
         stats["teacher_replay_chunks"] += 1
+    if teacher_metrics:
+        for metric_name in (
+            "teacher_payload_bytes",
+            "teacher_response_bytes",
+            "teacher_forced_replay_input_len",
+            "teacher_topk_rows",
+        ):
+            metric_value = _coerce_int_metric(teacher_metrics.get(metric_name, 0))
+            stats[f"{metric_name}_sum"] += metric_value
+            stats[f"{metric_name}_max"] = max(stats.get(f"{metric_name}_max", 0) or 0, metric_value)
+        metric_name = "teacher_response_parse_ms"
+        metric_value = _coerce_float_metric(teacher_metrics.get(metric_name, 0.0))
+        stats[f"{metric_name}_sum"] += metric_value
+        stats[f"{metric_name}_max"] = max(stats.get(f"{metric_name}_max", 0.0) or 0.0, metric_value)
     if cache_metrics:
         teacher_http_ms = float(cache_metrics.get("teacher_http_ms", 0.0) or 0.0)
         verifier_queue_ms = float(cache_metrics.get("verifier_queue_ms", 0.0) or 0.0)
@@ -646,7 +810,15 @@ def finalize_tgsopd_critical_path_trace(
     summary = finalize_sample_trace(trace, completed_at_ms=completed_at_ms)
     if not isinstance(getattr(sample, "metadata", None), dict):
         sample.metadata = {}
-    sample.metadata["tgsopd_critical_path"] = summary
+    metadata = sample.metadata
+    metadata["tgsopd_critical_path"] = summary
+    straggler_summary = build_tgsopd_straggler_summary(stats, summary.get("chunk_traces", []))
+    metadata["tgsopd_straggler_summary"] = straggler_summary
+    for key, value in straggler_summary.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            stats[f"straggler_{key}"] = value
+        elif isinstance(value, str):
+            stats[f"straggler_{key}"] = value
     stats["critical_path_sample_completion_ms"] = float(summary.get("sample_completion_ms", 0.0) or 0.0)
     stats["critical_path_tail_active_le_2_ms"] = float(summary.get("tail_active_le_2_ms", 0.0) or 0.0)
     stats["critical_path_active_start_min"] = int(summary.get("active_start_min", 0) or 0)
@@ -912,6 +1084,17 @@ async def build_and_submit_student_draft(
         candidate_count=len(candidate_token_ids),
     )
     student_logprob_parse_ms = (time.perf_counter() - logprob_parse_start) * 1000.0
+    record_student_runtime_attribution(
+        stats,
+        route=student_route,
+        payload=draft_payload,
+        response=student_response,
+        response_parse_ms=student_parse_ms + student_logprob_parse_ms,
+        input_ids_len=len(prefix_ids),
+        draft_len=current_draft_len,
+        returned_tokens=len(candidate_token_ids),
+        return_logprob=bool(draft_payload.get("return_logprob", False)),
+    )
     handle = None
     draft_topk = None
     draft_error = None
@@ -1256,6 +1439,7 @@ async def generate_zmq_draft_verify_tgsopd(
                 student_logprob_parse_ms=student_logprob_parse_ms,
                 teacher_replay_ms=teacher_replay_ms,
                 cache_metrics=draft_topk.metrics,
+                teacher_metrics=draft_topk.metrics,
             )
             generated_ids.extend(accepted)
             student_logprobs.extend(candidate_logprobs[:accept_len])
@@ -1440,7 +1624,7 @@ async def generate_zmq_draft_verify_tgsopd(
         "critical_path_active_start_min=%s critical_path_active_start_max=%s "
         "critical_path_active_end_min=%s critical_path_active_end_max=%s critical_path_tail_le2_chunks=%s "
         "critical_path_chunks=%s critical_path_recovery_chunks=%s critical_path_student_http_ms=%.2f "
-        "critical_path_teacher_wait_ms=%.2f tok_per_s=%.2f",
+        "critical_path_teacher_wait_ms=%.2f %s tok_per_s=%.2f",
         len(generated_ids),
         draft_len,
         stats["draft_len_min"],
@@ -1565,6 +1749,7 @@ async def generate_zmq_draft_verify_tgsopd(
         stats.get("critical_path_recovery_chunks", 0),
         stats.get("critical_path_student_http_ms_sum", 0.0),
         stats.get("critical_path_teacher_wait_ms_sum", 0.0),
+        format_tgsopd_attribution_log_fields(stats),
         len(generated_ids) / elapsed if elapsed > 0 else 0.0,
     )
     return sample

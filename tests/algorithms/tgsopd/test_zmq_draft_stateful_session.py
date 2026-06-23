@@ -6,6 +6,7 @@ import pytest
 
 from relax.algorithms.tgsopd.stateful_session import (
     TgsopdStatefulSessionClient,
+    build_stateless_generate_payload,
     build_tgsopd_session_generate_payload,
     close_tgsopd_stateful_session,
     create_tgsopd_stateful_session,
@@ -56,6 +57,7 @@ def test_build_tgsopd_session_generate_payload_uses_full_prefix_ids_and_sampling
             "top_k": 20,
         },
         "fallback_to_generate": True,
+        "return_logprob": True,
     }
 
 
@@ -195,6 +197,7 @@ async def test_generate_tgsopd_stateful_session_wraps_session_response_into_gene
                     "top_k": 10,
                 },
                 "fallback_to_generate": True,
+                "return_logprob": True,
             },
             {"x-test": "1"},
         )
@@ -225,3 +228,198 @@ async def test_reset_and_close_tgsopd_stateful_session_return_success_flags():
         ("http://worker-a:30000/tgsopd_session_reset", {"session_id": "sess-1"}, None),
         ("http://worker-a:30000/tgsopd_session_close", {"session_id": "sess-1"}, None),
     ]
+
+
+def test_build_stateless_generate_payload_requests_logprobs():
+    payload = build_stateless_generate_payload(
+        prefix_ids=[1, 2, 3],
+        current_draft_len=4,
+        sampling_params={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert payload["return_logprob"] is True
+
+
+@pytest.mark.asyncio
+async def test_measure_stateless_generate_once_returns_latency_and_sizes():
+    from relax.algorithms.tgsopd.stateful_session import measure_stateless_generate_once
+
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        return {"output_ids": [1, 2], "meta_info": {"completion_tokens": 2}}
+
+    result = await measure_stateless_generate_once(
+        worker_url="http://worker-a:30000",
+        post_fn=fake_post,
+        prefix_ids=[10, 11],
+        current_draft_len=2,
+        sampling_params={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert result["ok"] is True
+    assert result["mode"] == "stateless_generate"
+    assert result["latency_ms"] >= 0.0
+    assert result["payload_bytes"] > 0
+    assert result["response_bytes"] > 0
+    assert result["returned_tokens"] == 2
+    assert calls[0][0] == "http://worker-a:30000/generate"
+
+
+@pytest.mark.asyncio
+async def test_measure_stateful_session_once_reports_unsupported_create_failure():
+    from relax.algorithms.tgsopd.stateful_session import measure_stateful_session_once
+
+    async def fake_post(url, payload, headers=None):
+        if url.endswith("/tgsopd_session_create"):
+            return {"success": False, "message": "unavailable", "reasons": ["missing endpoint"]}
+        raise AssertionError(f"unexpected url {url}")
+
+    result = await measure_stateful_session_once(
+        worker_url="http://worker-a:30000",
+        post_fn=fake_post,
+        session_id="sess-missing",
+        prefix_ids=[10, 11],
+        current_draft_len=2,
+        sampling_params={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert result["ok"] is False
+    assert result["mode"] == "stateful_session"
+    assert "missing endpoint" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_measure_stateful_session_once_closes_session_after_successful_generate():
+    from relax.algorithms.tgsopd.stateful_session import measure_stateful_session_once
+
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        if url.endswith("/tgsopd_session_create"):
+            return {"success": True, "session_id": "sess-1", "mode": "phase1_fallback_only"}
+        if url.endswith("/tgsopd_session_generate"):
+            return {
+                "success": True,
+                "session_id": "sess-1",
+                "mode": "phase1_fallback_only",
+                "output": {"output_ids": [1, 2], "meta_info": {"completion_tokens": 2}},
+            }
+        if url.endswith("/tgsopd_session_close"):
+            return {"success": True}
+        raise AssertionError(f"unexpected url {url}")
+
+    result = await measure_stateful_session_once(
+        worker_url="http://worker-a:30000",
+        post_fn=fake_post,
+        session_id="sess-1",
+        prefix_ids=[10, 11],
+        current_draft_len=2,
+        sampling_params={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert result["ok"] is True
+    assert result["mode"] == "stateful_session"
+    assert calls[-1][0] == "http://worker-a:30000/tgsopd_session_close"
+    assert any(url == "http://worker-a:30000/tgsopd_session_close" for url, _, _ in calls)
+
+
+@pytest.mark.asyncio
+async def test_measure_stateful_session_once_closes_session_after_generate_failure():
+    from relax.algorithms.tgsopd.stateful_session import measure_stateful_session_once
+
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        if url.endswith("/tgsopd_session_create"):
+            return {"success": True, "session_id": "sess-1", "mode": "phase1_fallback_only"}
+        if url.endswith("/tgsopd_session_generate"):
+            raise RuntimeError("generate boom")
+        if url.endswith("/tgsopd_session_close"):
+            return {"success": True}
+        raise AssertionError(f"unexpected url {url}")
+
+    result = await measure_stateful_session_once(
+        worker_url="http://worker-a:30000",
+        post_fn=fake_post,
+        session_id="sess-1",
+        prefix_ids=[10, 11],
+        current_draft_len=2,
+        sampling_params={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert result["ok"] is False
+    assert result["mode"] == "stateful_session"
+    assert "generate boom" in result["error"]
+    assert calls[-1][0] == "http://worker-a:30000/tgsopd_session_close"
+    assert any(url == "http://worker-a:30000/tgsopd_session_close" for url, _, _ in calls)
+
+
+def test_bench_stateful_session_summarize_reports_errors():
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[3] / "examples" / "tgsopd" / "bench_stateful_session.py"
+    spec = importlib.util.spec_from_file_location("bench_stateful_session", script_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    summary = module.summarize(
+        [
+            {"ok": True, "mode": "stateful_session", "latency_ms": 10.0},
+            {"ok": False, "mode": "stateful_session", "error": "stateful endpoint unsupported"},
+            {"ok": False, "mode": "stateless_generate", "error": "stateless generate failed"},
+        ],
+        "stateful_session",
+    )
+
+    assert summary["errors"] == ["stateful endpoint unsupported"]
+
+
+def test_bench_stateful_session_parse_args_defaults():
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[3] / "examples" / "tgsopd" / "bench_stateful_session.py"
+    spec = importlib.util.spec_from_file_location("bench_stateful_session", script_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    args = module.parse_args(["--worker-url", "http://worker-a:30000", "--input-ids", "1,2,3"])
+
+    assert args.worker_url == "http://worker-a:30000"
+    assert args.input_ids == "1,2,3"
+    assert args.draft_len == 32
+    assert args.repeat == 3
+    assert args.timeout_ms == 30000
+    assert args.temperature == 1.0
+    assert args.top_p == 1.0
+    assert args.top_k == -1
+
+
+def test_bench_stateful_session_can_run_help_without_pythonpath(tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[3] / "examples" / "tgsopd" / "bench_stateful_session.py"
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+
+    result = subprocess.run(
+        [sys.executable, str(script_path), "--help"],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert "Benchmark SGLang stateless generate" in result.stdout

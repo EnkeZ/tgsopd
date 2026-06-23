@@ -11,6 +11,10 @@ from relax.algorithms.tgsopd.critical_path_trace import (
     run_group_generation_tasks_ordered,
     should_disable_async_completion_trace,
 )
+from relax.engine.rollout.sglang_rollout import (
+    _attach_rollout_batch_active_state,
+    _run_sample_generation_with_active_state,
+)
 
 
 class SampleStub:
@@ -20,6 +24,21 @@ class SampleStub:
 
 class NoMetadataSampleStub:
     pass
+
+
+def test_attach_rollout_batch_active_state_uses_all_samples_across_prompt_groups():
+    samples = [
+        [SampleStub({"name": "sample-0"})],
+        [SampleStub({"name": "sample-1"})],
+        [SampleStub({"name": "sample-2"})],
+    ]
+
+    active_state = _attach_rollout_batch_active_state(samples)
+
+    assert active_state["active_samples"] == 3
+    attached_states = [group[0].metadata["_tgsopd_group_active_state"] for group in samples]
+    assert attached_states == [active_state, active_state, active_state]
+    assert [group[0].metadata["tgsopd_active_samples"] for group in samples] == [3, 3, 3]
 
 
 def test_aggregate_tgsopd_tail_metrics_reads_sample_metadata():
@@ -209,7 +228,7 @@ async def test_run_group_generation_tasks_ordered_cancels_pending_children_on_ca
 
 
 @pytest.mark.asyncio
-async def test_run_group_generation_tasks_ordered_updates_shared_active_state_for_running_samples():
+async def test_sample_task_wrapper_decrements_shared_active_state_when_sample_finishes():
     first_done = asyncio.Event()
     release_second = asyncio.Event()
     first_sample_stub = SampleStub({"name": "sample-0"})
@@ -226,17 +245,73 @@ async def test_run_group_generation_tasks_ordered_updates_shared_active_state_fo
         release_second.set()
         return second_sample_stub
 
-    tasks = [asyncio.create_task(first_sample()), asyncio.create_task(second_sample())]
+    tasks = [
+        asyncio.create_task(_run_sample_generation_with_active_state(first_sample(), shared_state)),
+        asyncio.create_task(_run_sample_generation_with_active_state(second_sample(), shared_state)),
+    ]
 
-    monitor = asyncio.create_task(run_group_generation_tasks_ordered(tasks))
     while not tasks[0].done():
         await asyncio.sleep(0)
     first_done.set()
     await release_second.wait()
-    results = await monitor
+    results = await run_group_generation_tasks_ordered(tasks)
 
     assert observed_active == [1]
-    assert results[1].metadata["tgsopd_active_samples"] == 1
+    assert shared_state["active_samples"] == 0
+    assert [sample.metadata["name"] for sample in results] == ["sample-0", "sample-1"]
+
+
+@pytest.mark.asyncio
+async def test_sample_task_wrapper_updates_active_state_without_ordered_helper():
+    first_done = asyncio.Event()
+    release_second = asyncio.Event()
+    first_sample_stub = SampleStub({"name": "sample-0"})
+    second_sample_stub = SampleStub({"name": "sample-1"})
+    shared_state = attach_tgsopd_group_active_state([first_sample_stub, second_sample_stub], active_samples=2)
+    observed_active = []
+
+    async def first_sample():
+        return first_sample_stub
+
+    async def second_sample():
+        await first_done.wait()
+        observed_active.append(shared_state["active_samples"])
+        release_second.set()
+        return second_sample_stub
+
+    first_task = asyncio.create_task(_run_sample_generation_with_active_state(first_sample(), shared_state))
+    second_task = asyncio.create_task(_run_sample_generation_with_active_state(second_sample(), shared_state))
+
+    while not first_task.done():
+        await asyncio.sleep(0)
+    first_done.set()
+    await release_second.wait()
+    results = await asyncio.gather(first_task, second_task)
+
+    assert observed_active == [1]
+    assert shared_state["active_samples"] == 0
+    assert [sample.metadata["name"] for sample in results] == ["sample-0", "sample-1"]
+
+
+@pytest.mark.asyncio
+async def test_run_group_generation_tasks_ordered_updates_shared_active_state_for_running_samples():
+    first_sample_stub = SampleStub({"name": "sample-0"})
+    second_sample_stub = SampleStub({"name": "sample-1"})
+    shared_state = attach_tgsopd_group_active_state([first_sample_stub, second_sample_stub], active_samples=2)
+
+    async def first_sample():
+        return first_sample_stub
+
+    async def second_sample():
+        return second_sample_stub
+
+    tasks = [asyncio.create_task(first_sample()), asyncio.create_task(second_sample())]
+    results = await run_group_generation_tasks_ordered(tasks)
+
+    assert [sample.metadata["name"] for sample in results] == ["sample-0", "sample-1"]
+    assert [sample.metadata["tgsopd_group_completion_rank"] for sample in results] == [0, 1]
+    assert [sample.metadata["tgsopd_active_samples"] for sample in results] == [2, 1]
+    assert shared_state["active_samples"] == 2
 
 
 def test_should_disable_async_completion_trace_reads_env_switch():

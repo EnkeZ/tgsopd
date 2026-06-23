@@ -119,6 +119,55 @@ def test_build_teacher_replay_payload_handles_empty_prefix():
     assert payload["logprob_start_len"] == 0
 
 
+def test_compute_teacher_json_payload_size_handles_basic_payload():
+    from relax.algorithms.tgsopd.zmq_draft_teacher_verify import compute_teacher_json_payload_size
+
+    assert compute_teacher_json_payload_size({"input_ids": [1, 2, 3]}) > 0
+    assert compute_teacher_json_payload_size(None) == 0
+
+
+@pytest.mark.asyncio
+async def test_forced_replay_topk_reports_payload_response_and_parse_ms(monkeypatch):
+    import relax.algorithms.tgsopd.zmq_draft_teacher_verify as module
+
+    class ResponseStub:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {
+                "meta_info": {
+                    "input_top_logprobs_token_ids": [[[1, 2], [3, 4]][0], [5, 6]],
+                    "cached_tokens": 3,
+                    "prompt_tokens": 5,
+                }
+            }
+
+    class ClientStub:
+        async def post(self, url, json):
+            return ResponseStub()
+
+    perf_counter_values = iter([10.0, 12.0, 13.0, 14.0])
+    monkeypatch.setattr(module.time, "perf_counter", lambda: next(perf_counter_values))
+
+    topk_rows, _, metrics = await module.forced_replay_topk(
+        ClientStub(),
+        "http://teacher:30000",
+        prefix_ids=[1, 2, 3],
+        draft_token_ids=[4, 5],
+        top_k=2,
+        ids_only=True,
+    )
+
+    assert topk_rows == [[1, 2], [5, 6]]
+    assert metrics["teacher_payload_bytes"] > 0
+    assert metrics["teacher_response_bytes"] > 0
+    assert metrics["teacher_response_parse_ms"] == 1000.0
+    assert metrics["teacher_http_ms"] == 4000.0
+    assert metrics["teacher_forced_replay_input_len"] == 5
+    assert metrics["teacher_topk_rows"] == 2
+
+
 def test_extract_topk_rows_from_teacher_response_uses_ids_only_fast_path():
     response = {
         "meta_info": {

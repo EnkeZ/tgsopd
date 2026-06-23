@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from typing import Any
 
@@ -126,10 +127,30 @@ def build_teacher_replay_payload(
     return payload
 
 
-async def post_teacher_generate(client: httpx.AsyncClient, url: str, payload: dict[str, Any]) -> dict[str, Any]:
+def compute_teacher_json_payload_size(value: Any) -> int:
+    if value is None:
+        return 0
+    try:
+        return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+    except (TypeError, ValueError):
+        return 0
+
+
+async def post_teacher_generate(
+    client: httpx.AsyncClient,
+    url: str,
+    payload: dict[str, Any],
+    *,
+    return_parse_ms: bool = False,
+) -> dict[str, Any] | tuple[dict[str, Any], float]:
     response = await client.post(url, json=payload)
     response.raise_for_status()
-    return response.json()
+    parse_start = time.perf_counter()
+    response_json = response.json()
+    parse_ms = (time.perf_counter() - parse_start) * 1000.0
+    if return_parse_ms:
+        return response_json, parse_ms
+    return response_json
 
 
 def extract_teacher_cache_metrics(teacher_response: dict[str, Any]) -> dict[str, int]:
@@ -169,15 +190,32 @@ async def forced_replay_topk(
     ids_only: bool = True,
 ) -> tuple[list[list[int]], list[list[float]], dict[str, Any]]:
     payload = build_teacher_replay_payload(prefix_ids, draft_token_ids, top_k, ids_only=ids_only)
+    teacher_payload_bytes = compute_teacher_json_payload_size(payload)
     teacher_start = time.perf_counter()
-    response = await post_teacher_generate(client, teacher_url.rstrip("/") + "/generate", payload)
+    try:
+        teacher_response, teacher_response_parse_ms = await post_teacher_generate(
+            client,
+            teacher_url.rstrip("/") + "/generate",
+            payload,
+            return_parse_ms=True,
+        )
+    except TypeError as exc:
+        if "return_parse_ms" not in str(exc):
+            raise
+        teacher_response = await post_teacher_generate(client, teacher_url.rstrip("/") + "/generate", payload)
+        teacher_response_parse_ms = 0.0
     teacher_http_ms = (time.perf_counter() - teacher_start) * 1000.0
     topk_rows, logprob_rows = extract_topk_rows_from_teacher_response(
-        response, draft_len=len(draft_token_ids), top_k=top_k
+        teacher_response, draft_len=len(draft_token_ids), top_k=top_k
     )
-    metrics: dict[str, Any] = extract_teacher_cache_metrics(response)
-    metrics.update(extract_teacher_ids_only_metrics(payload, response))
+    metrics: dict[str, Any] = extract_teacher_cache_metrics(teacher_response)
+    metrics.update(extract_teacher_ids_only_metrics(payload, teacher_response))
     metrics["teacher_http_ms"] = teacher_http_ms
+    metrics["teacher_payload_bytes"] = teacher_payload_bytes
+    metrics["teacher_response_bytes"] = compute_teacher_json_payload_size(teacher_response)
+    metrics["teacher_response_parse_ms"] = teacher_response_parse_ms
+    metrics["teacher_forced_replay_input_len"] = len(payload["input_ids"])
+    metrics["teacher_topk_rows"] = len(topk_rows)
     return topk_rows, logprob_rows, metrics
 
 

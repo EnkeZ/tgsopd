@@ -246,7 +246,6 @@ async def run_group_generation_tasks_ordered(tasks: list[asyncio.Task]) -> list[
     results: list[Any] = [None] * len(tasks)
     pending = set(tasks)
     completion_rank = 0
-    active_state: dict[str, int] | None = None
     try:
         while pending:
             done = [task for task in pending if task.done()]
@@ -263,14 +262,9 @@ async def run_group_generation_tasks_ordered(tasks: list[asyncio.Task]) -> list[
                         metadata = {}
                         sample.metadata = metadata
                     if isinstance(metadata, dict):
-                        candidate_state = metadata.get("_tgsopd_group_active_state")
-                        if isinstance(candidate_state, dict):
-                            active_state = candidate_state
                         metadata["tgsopd_group_completion_rank"] = completion_rank
                         metadata["tgsopd_active_samples"] = len(tasks) - completion_rank
                 completion_rank += 1
-                if active_state is not None:
-                    active_state["active_samples"] = len(tasks) - completion_rank
                 results[index] = sample
     except asyncio.CancelledError:
         for task in pending:

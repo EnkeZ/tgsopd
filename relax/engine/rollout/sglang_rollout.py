@@ -133,6 +133,7 @@ class GenerateState(metaclass=SingletonMeta):
 
     def submit_generate_tasks(self, samples: list[list[Sample]]) -> None:
         max_aborted_count = getattr(self.args, "partial_rollout_max_aborted_count", None)
+        active_state = _attach_rollout_batch_active_state(samples)
         for group in samples:
             task = asyncio.create_task(
                 generate_and_rm_group(
@@ -140,6 +141,7 @@ class GenerateState(metaclass=SingletonMeta):
                     group,
                     sampling_params=self.sampling_params.copy(),
                     evaluation=False,
+                    active_state=active_state,
                 )
             )
             # If any sample in the group has been aborted >= partial_rollout_max_aborted_count,
@@ -536,8 +538,24 @@ async def _run_group_generation_tasks_ordered(tasks: list[asyncio.Task]) -> list
     return await run_group_generation_tasks_ordered(tasks)
 
 
+def _attach_rollout_batch_active_state(samples: list[list[Sample]]) -> dict[str, int]:
+    all_samples = [sample for group in samples for sample in group]
+    return attach_tgsopd_group_active_state(all_samples, active_samples=len(all_samples))
+
+
+async def _run_sample_generation_with_active_state(coro, active_state: dict[str, int]) -> Sample:
+    try:
+        return await coro
+    finally:
+        active_state["active_samples"] = max(0, int(active_state.get("active_samples", 0)) - 1)
+
+
 async def generate_and_rm_group(
-    args: Namespace, group: list[Sample], sampling_params: dict[str, Any], evaluation: bool = False
+    args: Namespace,
+    group: list[Sample],
+    sampling_params: dict[str, Any],
+    evaluation: bool = False,
+    active_state: dict[str, int] | None = None,
 ) -> list[Sample]:
     state = GenerateState(args)
 
@@ -561,7 +579,8 @@ async def generate_and_rm_group(
             sample._pre_encoded_mm = encoded_mm
             sample._pre_encoded_mm_elapsed = t_enc
 
-    attach_tgsopd_group_active_state(group, active_samples=len(group))
+    if active_state is None:
+        active_state = attach_tgsopd_group_active_state(group, active_samples=len(group))
 
     tasks = []
     for idx, sample in enumerate(group):
@@ -570,7 +589,11 @@ async def generate_and_rm_group(
             seed = state.group_sampling_seeds[idx]
             current_sampling_params["sampling_seed"] = seed
         tasks.append(
-            asyncio.create_task(generate_and_rm(args, sample, current_sampling_params, evaluation=evaluation))
+            asyncio.create_task(
+                _run_sample_generation_with_active_state(
+                    generate_and_rm(args, sample, current_sampling_params, evaluation=evaluation), active_state
+                )
+            )
         )
 
     if should_disable_async_completion_trace():

@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -67,6 +69,7 @@ def build_tgsopd_session_generate_payload(
             "top_k": int(sampling_params.get("top_k", -1)),
         },
         "fallback_to_generate": bool(fallback_to_generate),
+        "return_logprob": True,
     }
 
 
@@ -129,6 +132,103 @@ async def generate_tgsopd_stateful_session(
     )
     response = await post_fn(client.generate_url, payload, headers=headers)
     return unwrap_tgsopd_session_generate_response(response)
+
+
+def _json_payload_size(payload: Any) -> int:
+    return len(json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+
+
+def build_stateless_generate_payload(
+    *,
+    prefix_ids: list[int],
+    current_draft_len: int,
+    sampling_params: dict[str, Any],
+) -> dict[str, Any]:
+    return {
+        "input_ids": [int(x) for x in prefix_ids],
+        "sampling_params": {
+            "max_new_tokens": int(current_draft_len),
+            "temperature": float(sampling_params.get("temperature", 1.0)),
+            "top_p": float(sampling_params.get("top_p", 1.0)),
+            "top_k": int(sampling_params.get("top_k", -1)),
+        },
+        "return_logprob": True,
+    }
+
+
+async def measure_stateless_generate_once(
+    *,
+    worker_url: str,
+    post_fn: Any,
+    prefix_ids: list[int],
+    current_draft_len: int,
+    sampling_params: dict[str, Any],
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    payload = build_stateless_generate_payload(
+        prefix_ids=prefix_ids,
+        current_draft_len=current_draft_len,
+        sampling_params=sampling_params,
+    )
+    start_time = time.perf_counter()
+    response = await post_fn(f"{worker_url.rstrip('/')}/generate", payload, headers=headers)
+    latency_ms = (time.perf_counter() - start_time) * 1000.0
+    output_ids = response.get("output_ids") or []
+    return {
+        "ok": True,
+        "mode": "stateless_generate",
+        "latency_ms": latency_ms,
+        "payload_bytes": _json_payload_size(payload),
+        "response_bytes": _json_payload_size(response),
+        "returned_tokens": len(output_ids),
+    }
+
+
+async def measure_stateful_session_once(
+    *,
+    worker_url: str,
+    post_fn: Any,
+    session_id: str,
+    prefix_ids: list[int],
+    current_draft_len: int,
+    sampling_params: dict[str, Any],
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    start_time = time.perf_counter()
+    client = None
+    try:
+        client = await create_tgsopd_stateful_session(worker_url, post_fn, session_id=session_id)
+        output = await generate_tgsopd_stateful_session(
+            client,
+            post_fn,
+            prefix_ids=prefix_ids,
+            current_draft_len=current_draft_len,
+            sampling_params=sampling_params,
+            headers=headers,
+        )
+        await close_tgsopd_stateful_session(client, post_fn)
+    except Exception as exc:
+        if client is not None:
+            try:
+                await close_tgsopd_stateful_session(client, post_fn)
+            except Exception:
+                pass
+        latency_ms = (time.perf_counter() - start_time) * 1000.0
+        return {
+            "ok": False,
+            "mode": "stateful_session",
+            "latency_ms": latency_ms,
+            "error": str(exc),
+        }
+    latency_ms = (time.perf_counter() - start_time) * 1000.0
+    output_ids = output.get("output_ids") or []
+    return {
+        "ok": True,
+        "mode": "stateful_session",
+        "latency_ms": latency_ms,
+        "response_bytes": _json_payload_size(output),
+        "returned_tokens": len(output_ids),
+    }
 
 
 async def reset_tgsopd_stateful_session(client: TgsopdStatefulSessionClient, post_fn: Any) -> bool:
