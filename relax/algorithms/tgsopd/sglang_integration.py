@@ -30,8 +30,99 @@ import logging
 import os
 from typing import Any, Dict
 
+from transformers import AutoTokenizer
+
 
 logger = logging.getLogger(__name__)
+
+
+_TOKENIZER_PROBE_TEXTS = (
+    "Let us solve the problem step by step.",
+    "Answer: \\boxed{42}",
+    "设 S={1,2,\\cdots,98}. 求最小正整数 n。",
+    "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n",
+)
+_TOKENIZER_SPECIAL_ATTRS = (
+    "eos_token",
+    "eos_token_id",
+    "pad_token",
+    "pad_token_id",
+    "bos_token",
+    "bos_token_id",
+    "unk_token",
+    "unk_token_id",
+)
+
+
+# ---------------------------------------------------------------------------
+# Tokenizer preflight
+# ---------------------------------------------------------------------------
+def _resolve_tgsopd_teacher_tokenizer_path(args) -> str | None:
+    return getattr(args, "tgsopd_teacher_load", None) or getattr(args, "opd_teacher_load", None)
+
+
+def validate_tgsopd_tokenizer_compatibility(args) -> None:
+    """Fail fast when token-level TGSOPD is used with incompatible tokenizers.
+
+    TGSOPD sends teacher token ids directly to the student LP. Therefore teacher
+    and student token ids must have the same semantics; text-level compatibility
+    is not enough.
+    """
+    if not getattr(args, "use_tgsopd", False):
+        return
+    teacher_path = _resolve_tgsopd_teacher_tokenizer_path(args)
+    if not teacher_path:
+        logger.warning(
+            "[TGSOPD] tokenizer compatibility preflight skipped: tgsopd_teacher_load/opd_teacher_load is not set. "
+            "External teacher server tokenizer cannot be verified from args."
+        )
+        return
+
+    student_path = getattr(args, "hf_checkpoint", None) or getattr(args, "ref_load", None) or getattr(args, "load", None)
+    if not student_path:
+        logger.warning("[TGSOPD] tokenizer compatibility preflight skipped: student tokenizer path is not set.")
+        return
+
+    student_tok = AutoTokenizer.from_pretrained(student_path, trust_remote_code=True)
+    teacher_tok = AutoTokenizer.from_pretrained(teacher_path, trust_remote_code=True)
+
+    mismatches = []
+    student_vocab_size = getattr(student_tok, "vocab_size", None)
+    teacher_vocab_size = getattr(teacher_tok, "vocab_size", None)
+    if student_vocab_size != teacher_vocab_size:
+        mismatches.append(f"vocab_size: student={student_vocab_size!r} teacher={teacher_vocab_size!r}")
+
+    for attr in _TOKENIZER_SPECIAL_ATTRS:
+        student_value = getattr(student_tok, attr, None)
+        teacher_value = getattr(teacher_tok, attr, None)
+        if student_value != teacher_value:
+            mismatches.append(f"{attr}: student={student_value!r} teacher={teacher_value!r}")
+
+    for probe_text in _TOKENIZER_PROBE_TEXTS:
+        student_ids = student_tok.encode(probe_text, add_special_tokens=False)
+        teacher_ids = teacher_tok.encode(probe_text, add_special_tokens=False)
+        if student_ids != teacher_ids:
+            mismatches.append(
+                "probe_text={!r}: student_ids={!r} teacher_ids={!r}".format(
+                    probe_text,
+                    student_ids[:32],
+                    teacher_ids[:32],
+                )
+            )
+            break
+
+    if mismatches:
+        raise ValueError(
+            "TGSOPD token-level OPD requires tokenizer-compatible student and teacher models, "
+            "because teacher top-K token ids are applied directly to student logits. "
+            f"student_tokenizer={student_path!r}, teacher_tokenizer={teacher_path!r}. "
+            "Mismatches: "
+            + "; ".join(mismatches[:8])
+        )
+
+    logger.warning(
+        f"[TGSOPD] tokenizer compatibility preflight passed: student={student_path} teacher={teacher_path}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -123,9 +214,12 @@ def _build_request_id(sample, args) -> str:
     return str(rid)
 
 
-def _get_eos_token_id(args, default: int = 0) -> int:
+def _get_eos_token_id(args) -> int | None:
     """从 args 中取 eos_token_id（如果有的话）。"""
-    return int(getattr(args, "eos_token_id", default) or default)
+    eos = getattr(args, "eos_token_id", None)
+    if eos is None:
+        return None
+    return int(eos)
 
 
 def _get_tgsopd_mode(args) -> str:
@@ -183,8 +277,10 @@ def inject_tgsopd_payload(
         lp_str = TGSOPDStudentLogitProcessor.to_str()
         custom_params = {
             "tgsopd_req_id": req_id,
-            "eos_token_id": _get_eos_token_id(args),
         }
+        eos_token_id = _get_eos_token_id(args)
+        if eos_token_id is not None:
+            custom_params["eos_token_id"] = eos_token_id
     elif role == "teacher":
         from relax.algorithms.tgsopd.teacher_logit_processor import (
             TGSOPDTeacherLogitProcessor,
@@ -195,8 +291,10 @@ def inject_tgsopd_payload(
             "tgsopd_req_id": req_id,
             "tgsopd_top_k": int(getattr(args, "tgsopd_top_k", 32)),
             "tgsopd_teacher_temperature": float(getattr(args, "tgsopd_teacher_temperature", 1.0)),
-            "eos_token_id": _get_eos_token_id(args),
         }
+        eos_token_id = _get_eos_token_id(args)
+        if eos_token_id is not None:
+            custom_params["eos_token_id"] = eos_token_id
         # 教师 sampling 强制 greedy（配合 LP 的 forced sample）
         sampling_params["temperature"] = 0.0
         sampling_params["top_k"] = 1

@@ -354,7 +354,7 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
     # 工具：强制 single token
     # ------------------------------------------------------------------
     @staticmethod
-    def _force_single(logits: torch.Tensor, row: int, forced_tok: int, eos_token_id: int):
+    def _force_single(logits: torch.Tensor, row: int, forced_tok: int, eos_token_id: Optional[int]):
         """把 logits[row] 替换为只允许 forced_tok（其他 -inf）。"""
         if not (0 <= forced_tok < logits.size(-1)):
             # 异常值 → 兜底 EOS
@@ -364,8 +364,10 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
         logits[row, forced_tok] = 0.0
 
     @staticmethod
-    def _force_eos(logits: torch.Tensor, row: int, eos_token_id: int):
+    def _force_eos(logits: torch.Tensor, row: int, eos_token_id: Optional[int]):
         """强制只允许 EOS。"""
+        if eos_token_id is None:
+            return
         logits[row] = float("-inf")
         if 0 <= eos_token_id < logits.size(-1):
             logits[row, eos_token_id] = 0.0

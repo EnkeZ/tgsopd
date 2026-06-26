@@ -37,17 +37,44 @@ def parse_input_ids(input_ids: str) -> list[int]:
     return [int(x.strip()) for x in input_ids.split(",") if x.strip()]
 
 
+def _percentile(values: list[float], percentile: float) -> float | None:
+    if not values:
+        return None
+    if len(values) == 1:
+        return values[0]
+    sorted_values = sorted(values)
+    rank = (len(sorted_values) - 1) * percentile
+    lower = int(rank)
+    upper = min(lower + 1, len(sorted_values) - 1)
+    weight = rank - lower
+    return sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
+
+
+def _average_metric(results: list[dict[str, Any]], key: str) -> float | None:
+    values = [float(result[key]) for result in results if result.get(key) is not None]
+    return statistics.fmean(values) if values else None
+
+
 def summarize(results: list[dict[str, Any]], mode: str | None = None) -> dict[str, Any]:
     selected = [result for result in results if mode is None or result.get("mode") == mode]
     ok_results = [result for result in selected if result.get("ok")]
     latencies = [float(result["latency_ms"]) for result in ok_results]
     errors = [str(result["error"]) for result in selected if not result.get("ok") and result.get("error")]
+    prompt_tokens_avg = _average_metric(ok_results, "prompt_tokens")
+    cached_tokens_avg = _average_metric(ok_results, "cached_tokens")
     return {
         "count": len(selected),
         "ok_count": len(ok_results),
         "latency_ms_avg": statistics.fmean(latencies) if latencies else None,
         "latency_ms_min": min(latencies) if latencies else None,
         "latency_ms_max": max(latencies) if latencies else None,
+        "latency_ms_p50": _percentile(latencies, 0.50),
+        "latency_ms_p90": _percentile(latencies, 0.90),
+        "payload_bytes_avg": _average_metric(ok_results, "payload_bytes"),
+        "response_bytes_avg": _average_metric(ok_results, "response_bytes"),
+        "prompt_tokens_avg": prompt_tokens_avg,
+        "cached_tokens_avg": cached_tokens_avg,
+        "cached_token_ratio_avg": cached_tokens_avg / prompt_tokens_avg if prompt_tokens_avg else None,
         "errors": errors,
     }
 

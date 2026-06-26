@@ -18,6 +18,8 @@ Speedup：
 
 ## Benchmark topology
 
+默认 benchmark 对齐 tokenizer-compatible 的 Qwen 组合：student=`/hpc_stor01/models/Qwen/Qwen3-1.7B`，teacher=`/hpc_stor01/models/Qwen/Qwen3-4B`。
+
 `TGSOPD_SMOKE_PROFILE=benchmark` 对应四卡拓扑：
 
 ```bash
@@ -40,6 +42,8 @@ Ray job：`raysubmit_NcupDHnDFSYuMsKL`
 关键配置：
 
 ```bash
+STUDENT_MODEL=/hpc_stor01/models/Qwen/Qwen3-1.7B
+TEACHER_MODEL=/hpc_stor01/models/Qwen/Qwen3-4B
 TGSOPD_MODE=legacy-zmq
 TGSOPD_ZMQ_DRAFT_VERIFY=0
 TGSOPD_SMOKE_PROFILE=benchmark
@@ -67,6 +71,8 @@ Ray job：`raysubmit_d5Qs1dVn6vRLNwvT`
 关键配置：
 
 ```bash
+STUDENT_MODEL=/hpc_stor01/models/Qwen/Qwen3-1.7B
+TEACHER_MODEL=/hpc_stor01/models/Qwen/Qwen3-4B
 TGSOPD_MODE=legacy-zmq
 TGSOPD_ZMQ_DRAFT_VERIFY=1
 TGSOPD_ZMQ_DRAFT_MODE=outer-http
@@ -111,6 +117,8 @@ Draft tail-4 指标：
 
 ```bash
 TGSOPD_RUN_PROFILE=benchmark \
+STUDENT_MODEL=/hpc_stor01/models/Qwen/Qwen3-1.7B \
+TEACHER_MODEL=/hpc_stor01/models/Qwen/Qwen3-4B \
 TGSOPD_ZMQ_DRAFT_VERIFY=1 \
 NUM_ROLLOUT=8 \
 bash examples/tgsopd/start_all.sh

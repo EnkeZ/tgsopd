@@ -22,11 +22,49 @@ created — see :func:`relax.backends.sglang.sglang_engine.launch_server_process
 
 from __future__ import annotations
 
+import base64
 import copy
+import json
 import logging
+from typing import Any
 
 
 logger = logging.getLogger(__name__)
+
+_TGSOPD_PAIRED_RID_PREFIX = "tgsopd-paired:"
+
+
+def encode_tgsopd_paired_rid(
+    req_id: str,
+    allowed_token_ids: list[int],
+    eos_token_id: int | None = None,
+) -> str:
+    """Encode paired static-topK params into ``rid`` as a router-safe fallback."""
+    payload: dict[str, Any] = {
+        "tgsopd_req_id": str(req_id),
+        "tgsopd_allowed_token_ids": [int(token_id) for token_id in allowed_token_ids],
+    }
+    if eos_token_id is not None:
+        payload["eos_token_id"] = int(eos_token_id)
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    encoded = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return f"{_TGSOPD_PAIRED_RID_PREFIX}{encoded}"
+
+
+def decode_tgsopd_paired_rid(rid: str) -> dict[str, Any] | None:
+    """Decode paired static-topK params from ``rid`` when present."""
+    if not isinstance(rid, str) or not rid.startswith(_TGSOPD_PAIRED_RID_PREFIX):
+        return None
+    encoded = rid[len(_TGSOPD_PAIRED_RID_PREFIX) :]
+    padding = "=" * (-len(encoded) % 4)
+    try:
+        payload = json.loads(base64.urlsafe_b64decode((encoded + padding).encode("ascii")).decode("utf-8"))
+    except Exception:
+        logger.warning("[TGSOPD] failed to decode paired rid fallback", exc_info=True)
+        return None
+    if not isinstance(payload, dict) or "tgsopd_allowed_token_ids" not in payload:
+        return None
+    return payload
 
 
 def apply_patch() -> None:
@@ -61,7 +99,10 @@ def apply_patch() -> None:
                     args = list(args)
                     args[3] = sampling_params
                     args = tuple(args)
-            if rid and "tgsopd_req_id" not in sampling_params.custom_params:
+            paired_params = decode_tgsopd_paired_rid(str(rid)) if rid else None
+            if paired_params is not None:
+                sampling_params.custom_params = sampling_params.custom_params | paired_params
+            elif rid and "tgsopd_req_id" not in sampling_params.custom_params:
                 sampling_params.custom_params = sampling_params.custom_params | {
                     "tgsopd_req_id": str(rid),
                 }
@@ -71,3 +112,13 @@ def apply_patch() -> None:
     _patched_init._tgsopd_patched = True  # type: ignore[attr-defined]
     schedule_batch.Req.__init__ = _patched_init  # type: ignore[method-assign]
     logger.warning("[TGSOPD] applied SGLang Req custom_params/rid patch")
+
+
+def is_paired_native_request(req: Any) -> bool:
+    """Return True if *req* was sent by the native scheduler paired backend."""
+    if not hasattr(req, "sampling_params"):
+        return False
+    custom = getattr(req.sampling_params, "custom_params", None)
+    if not isinstance(custom, dict):
+        return False
+    return bool(custom.get("tgsopd_paired_native"))

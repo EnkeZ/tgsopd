@@ -160,6 +160,32 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         help="Teacher SGLang base URL for legacy-ZMQ outer-http draft/verify mode.",
     )
     group.add_argument(
+        "--tgsopd-paired-scheduler",
+        action="store_true",
+        help=(
+            "Opt-in: enable paired-decode scheduler control-plane preview for TGSOPD. "
+            "This currently only affects probe metadata and future dispatch plumbing."
+        ),
+    )
+    group.add_argument(
+        "--tgsopd-paired-backend-function-path",
+        type=str,
+        default=None,
+        help=(
+            "Optional Python function path for experimental TGSOPD paired-decode scheduler execution backend. "
+            "The function receives (args, sample, sampling_params, evaluation=...) and returns a Sample."
+        ),
+    )
+    group.add_argument(
+        "--tgsopd-paired-student-worker-url",
+        type=str,
+        default=None,
+        help=(
+            "Optional direct student SGLang worker base URL for experimental paired strict stateful backend. "
+            "Used by relax.algorithms.tgsopd.paired_decode_stateful_backend.generate_paired_decode_stateful_tgsopd."
+        ),
+    )
+    group.add_argument(
         "--tgsopd-zmq-draft-direct-worker",
         action="store_true",
         help=(

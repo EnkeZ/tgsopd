@@ -112,6 +112,11 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "draft_len_adaptive_policy": "accept_ratio",
         "draft_len_target_accepted_per_call": 28,
         "draft_len_latency_backoff_ms": 800.0,
+        "draft_len_last_accept_ratio": 0.0,
+        "draft_len_last_accepted_per_call": 0,
+        "draft_len_last_student_http_ms": 0.0,
+        "draft_len_last_latency_backoff_ms": 0.0,
+        "draft_len_last_latency_too_high": False,
         "student_draft_ms_sum": 0.0,
         "student_draft_ms_max": 0.0,
         "student_http_ms_sum": 0.0,
@@ -263,18 +268,24 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
         "teacher_forced_replay_input_len_sum",
         "teacher_topk_rows_sum",
         "straggler_slowest_chunk_id",
+        "draft_len_last_accepted_per_call",
+        "draft_len_last_latency_too_high",
     )
     float_fields = (
         "student_response_parse_ms_sum",
         "teacher_response_parse_ms_sum",
         "straggler_cost_per_progress_token",
+        "draft_len_last_student_http_ms",
+        "draft_len_last_latency_backoff_ms",
     )
+    ratio_fields = ("draft_len_last_accept_ratio",)
     string_fields = (
         "student_worker_hash",
         "straggler_slowest_chunk_route_mode",
     )
     parts = [f"{field}={_coerce_int_metric(stats.get(field, 0))}" for field in int_fields]
     parts.extend(f"{field}={_coerce_float_metric(stats.get(field, 0.0)):.2f}" for field in float_fields)
+    parts.extend(f"{field}={_coerce_float_metric(stats.get(field, 0.0)):.3f}" for field in ratio_fields)
     parts.extend(f"{field}={str(stats.get(field, '') or '')}" for field in string_fields)
     return " ".join(parts)
 
@@ -556,7 +567,22 @@ def build_student_draft_payload(
     sampling_params: dict[str, Any],
     return_logprob: bool = True,
     rid: str | None = None,
+    use_native_session: bool = False,
+    session_id: str | None = None,
+    last_session_rid: str | None = None,
 ) -> dict[str, Any]:
+    if use_native_session:
+        from relax.algorithms.tgsopd.sglang_native_session import build_session_draft_payload as _build_sess
+
+        return _build_sess(
+            is_first=(last_session_rid is None),
+            session_id=session_id or rid or "unknown",
+            last_rid=last_session_rid,
+            prefix_ids=prefix_ids,
+            draft_len=current_draft_len,
+            sampling_params=sampling_params,
+            rid=rid,
+        )
     payload = {
         "input_ids": list(prefix_ids),
         "sampling_params": {
@@ -768,6 +794,11 @@ def record_adaptive_draft_state(stats: dict[str, Any], state: dict[str, Any]) ->
     stats["draft_len_decrease_total"] = int(state.get("draft_len_decrease_total", 0) or 0)
     stats["draft_len_cooldown_total"] = int(state.get("draft_len_cooldown_total", 0) or 0)
     stats["draft_len_clamped_total"] = int(state.get("draft_len_clamped_total", 0) or 0)
+    stats["draft_len_last_accept_ratio"] = float(state.get("last_accept_ratio", 0.0) or 0.0)
+    stats["draft_len_last_accepted_per_call"] = int(state.get("last_accepted_per_call", 0) or 0)
+    stats["draft_len_last_student_http_ms"] = float(state.get("last_student_http_ms", 0.0) or 0.0)
+    stats["draft_len_last_latency_backoff_ms"] = float(state.get("last_latency_backoff_ms", 0.0) or 0.0)
+    stats["draft_len_last_latency_too_high"] = bool(state.get("last_latency_too_high", False))
 
 
 def finalize_zmq_draft_stats(stats: dict[str, Any]) -> None:
@@ -889,14 +920,18 @@ def update_adaptive_draft_len_with_state(
     accept_ratio = float(accepted) / float(drafted)
     state["last_accept_ratio"] = accept_ratio
     state["last_accepted_per_call"] = int(accepted)
+    state["last_student_http_ms"] = float(student_http_ms)
+    state["last_latency_backoff_ms"] = float(latency_backoff_ms)
+    state["last_latency_too_high"] = False
 
     policy = str(adaptive_policy or "accept_ratio")
     if policy == "accepted_per_call":
         target = max(1, int(target_accepted_per_call))
         latency_backoff = float(latency_backoff_ms)
         latency_too_high = latency_backoff > 0 and float(student_http_ms) > latency_backoff
+        state["last_latency_too_high"] = bool(latency_too_high)
         high_accept = bool(accepted == drafted and accepted >= target and not latency_too_high)
-        low_accept = bool(recovered or accepted < target * 0.6)
+        low_accept = bool(accepted < target * 0.6)
         if latency_too_high and accepted == drafted and accepted >= target:
             state["high_accept_streak"] = 0
             state["low_accept_streak"] = 0
@@ -1012,54 +1047,39 @@ async def build_and_submit_student_draft(
     submit_to_teacher: bool = True,
     rid_attempt: int = 0,
 ) -> dict[str, Any]:
-    draft_rid = build_student_draft_rid(req_id, start_step, attempt=rid_attempt)
-    draft_payload = build_student_draft_payload(
-        prefix_ids=prefix_ids,
-        current_draft_len=current_draft_len,
-        sampling_params=sampling_params,
-        return_logprob=True,
-        rid=draft_rid,
-    )
-    record_student_request_metadata(stats, student_headers, draft_rid)
-    record_student_route(stats, student_route)
-    student_start = time.perf_counter()
-    student_submit_start_ms = student_start * 1000.0
-    if stateful_session is not None:
-        try:
-            session_start = time.perf_counter()
-            student_response = await generate_tgsopd_stateful_session(
-                stateful_session,
+    # Phase 1B: native session path (KV-resident, SGLang session_params)
+    from relax.algorithms.tgsopd.sglang_native_session import is_native_session_enabled
+
+    _native_session = is_native_session_enabled(args)
+    if _native_session:
+        _last_rid = stats.get("student_native_session_last_rid")
+        is_first_chunk = _last_rid is None
+        if is_first_chunk:
+            from relax.algorithms.tgsopd.sglang_native_session import open_native_session
+
+            await open_native_session(
+                student_url.rstrip("/generate").rstrip("/"),
                 post_fn,
-                prefix_ids=prefix_ids,
-                current_draft_len=current_draft_len,
-                sampling_params=sampling_params,
-                headers=student_headers,
+                session_id=req_id,
             )
-            session_ms = (time.perf_counter() - session_start) * 1000.0
-            stats["student_stateful_session_generate_chunks"] += 1
-            stats["student_stateful_session_generate_ms_sum"] += session_ms
-            stats["student_stateful_session_generate_ms_max"] = max(
-                float(stats.get("student_stateful_session_generate_ms_max", 0.0) or 0.0), session_ms
-            )
-        except Exception as exc:
-            stats["student_stateful_session_generate_errors"] += 1
-            stats["student_stateful_session_fallback_chunks"] += 1
-            stats["student_stateful_session_fallback_reason"] = type(exc).__name__
-            logger.warning("[TGSOPD][zmq-draft] stateful session generate failed for req=%s: %s", req_id, exc)
-            student_response = await post_student_draft_generate(
-                args,
-                post_fn,
-                stats,
-                student_url,
-                draft_payload,
-                student_headers,
-                req_id,
-                start_step,
-                int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
-                fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
-                route_mode=student_route.mode,
-            )
-    else:
+        # Use consistent chunk RID for tracking across chunks.
+        # First chunk is a new root; append chunks link to the previous chunk's RID.
+        chunk_rid = f"{req_id}:chunk-{int(time.perf_counter() * 1e6)}"
+        draft_rid = chunk_rid
+        draft_payload = build_student_draft_payload(
+            prefix_ids=prefix_ids,
+            current_draft_len=current_draft_len,
+            sampling_params=sampling_params,
+            return_logprob=True,
+            rid=chunk_rid,
+            use_native_session=True,
+            session_id=req_id,
+            last_session_rid=_last_rid,
+        )
+        record_student_request_metadata(stats, student_headers, draft_rid)
+        record_student_route(stats, student_route)
+        student_start = time.perf_counter()
+        student_submit_start_ms = student_start * 1000.0
         student_response = await post_student_draft_generate(
             args,
             post_fn,
@@ -1073,7 +1093,73 @@ async def build_and_submit_student_draft(
             fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
             route_mode=student_route.mode,
         )
-    student_submit_end_ms = time.perf_counter() * 1000.0
+        # Track this chunk's RID for next append
+        stats["student_native_session_last_rid"] = chunk_rid
+        student_submit_end_ms = time.perf_counter() * 1000.0
+    else:
+        draft_rid = build_student_draft_rid(req_id, start_step, attempt=rid_attempt)
+        draft_payload = build_student_draft_payload(
+            prefix_ids=prefix_ids,
+            current_draft_len=current_draft_len,
+            sampling_params=sampling_params,
+            return_logprob=True,
+            rid=draft_rid,
+        )
+        record_student_request_metadata(stats, student_headers, draft_rid)
+        record_student_route(stats, student_route)
+        student_start = time.perf_counter()
+        student_submit_start_ms = student_start * 1000.0
+        if stateful_session is not None:
+            try:
+                session_start = time.perf_counter()
+                student_response = await generate_tgsopd_stateful_session(
+                    stateful_session,
+                    post_fn,
+                    prefix_ids=prefix_ids,
+                    current_draft_len=current_draft_len,
+                    sampling_params=sampling_params,
+                    headers=student_headers,
+                )
+                session_ms = (time.perf_counter() - session_start) * 1000.0
+                stats["student_stateful_session_generate_chunks"] += 1
+                stats["student_stateful_session_generate_ms_sum"] += session_ms
+                stats["student_stateful_session_generate_ms_max"] = max(
+                    float(stats.get("student_stateful_session_generate_ms_max", 0.0) or 0.0), session_ms
+                )
+            except Exception as exc:
+                stats["student_stateful_session_generate_errors"] += 1
+                stats["student_stateful_session_fallback_chunks"] += 1
+                stats["student_stateful_session_fallback_reason"] = type(exc).__name__
+                logger.warning("[TGSOPD][zmq-draft] stateful session generate failed for req=%s: %s", req_id, exc)
+                student_response = await post_student_draft_generate(
+                    args,
+                    post_fn,
+                    stats,
+                    student_url,
+                    draft_payload,
+                    student_headers,
+                    req_id,
+                    start_step,
+                    int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
+                    fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
+                    route_mode=student_route.mode,
+                )
+            student_submit_end_ms = time.perf_counter() * 1000.0
+        else:
+            student_response = await post_student_draft_generate(
+                args,
+                post_fn,
+                stats,
+                student_url,
+                draft_payload,
+                student_headers,
+                req_id,
+                start_step,
+                int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
+                fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
+                route_mode=student_route.mode,
+            )
+            student_submit_end_ms = time.perf_counter() * 1000.0
     student_http_ms = student_submit_end_ms - student_submit_start_ms
     parse_start = time.perf_counter()
     candidate_token_ids = [int(x) for x in student_response.get("output_ids", [])[:current_draft_len]]
@@ -1517,6 +1603,8 @@ async def generate_zmq_draft_verify_tgsopd(
                     stats,
                     recovery_ms=recovery_end_ms - recovery_start_ms,
                 )
+                # Phase 1B: recovery invalidates session KV, reset for next chunk
+                stats.pop("student_native_session_last_rid", None)
                 generated_ids.append(rec_token)
                 prefix_ids.append(rec_token)
                 teacher_topk_token_ids.append(recovery_topk)
@@ -1564,6 +1652,15 @@ async def generate_zmq_draft_verify_tgsopd(
             except Exception as exc:
                 stats["student_stateful_session_close_errors"] += 1
                 logger.warning("[TGSOPD][zmq-draft] stateful session close failed for req=%s: %s", req_id, exc)
+        # Phase 1B: close native session
+        if stats.get("student_native_session_last_rid") is not None:
+            from relax.algorithms.tgsopd.sglang_native_session import close_native_session
+
+            await close_native_session(
+                student_url.rsplit("/generate", 1)[0] if "/generate" in student_url else student_url,
+                post,
+                session_id=req_id,
+            )
         try:
             ch.notify_eos(req_id)
         finally:

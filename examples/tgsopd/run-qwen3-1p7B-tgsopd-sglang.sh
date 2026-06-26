@@ -3,14 +3,14 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 # TGSOPD (Teacher Guided Sample On-Policy Distillation) Example
-# Qwen3-1.7B-Base + JustRL-DeepSeek-1.5B (teacher) with step-level top-K masking.
+# Qwen3-1.7B + Qwen3-4B (teacher) with step-level top-K masking.
 #
 # 超参数对齐 /loukang_data/opd/OPD/on_policy_distillation.sh（verl OPD 原始脚本）
 #
 # 关键差异（与普通 OPD 对比）：
 #   - 学生 rollout 在每个 decode step 被教师 top-K mask（而非事后 KL 拉扯）
 #   - 教师 + 学生通过 ZMQ 协调器做 step-level token 同步
-#   - 教师独立 SGLang server（TP=1，因为是 1.5B 小模型）
+#   - 教师独立 SGLang server（TP=1）
 
 set -ex
 set -o pipefail
@@ -149,8 +149,8 @@ PROJECT_NAME="${PROJECT_NAME:=Relax/dev/tgsopd}"
 # 模型 / 数据路径（默认 /root，可由 start_all.sh 通过环境变量覆盖）
 # ============================================================================
 MODEL_DIR="${MODEL_DIR:=/root}"
-STUDENT_MODEL="${STUDENT_MODEL:=${MODEL_DIR}/Qwen3-1.7B-Base}"
-TEACHER_MODEL="${TEACHER_MODEL:=${MODEL_DIR}/JustRL-DeepSeek-1.5B}"
+STUDENT_MODEL="${STUDENT_MODEL:=/hpc_stor01/models/Qwen/Qwen3-1.7B}"
+TEACHER_MODEL="${TEACHER_MODEL:=/hpc_stor01/models/Qwen/Qwen3-4B}"
 PROMPT_SET="${PROMPT_SET:=${MODEL_DIR}/dapo-math-17k/dapo-math-17k.jsonl}"
 EVAL_PROMPT_SET="${EVAL_PROMPT_SET:=${MODEL_DIR}/aime-2024/aime-2024.jsonl}"
 
@@ -264,11 +264,11 @@ if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_COORDINATOR" ]; then
 fi
 
 # ============================================================================
-# Step 2: 启动教师 SGLang server（独立进程，1.5B 小模型，TP=1）
+# Step 2: 启动教师 SGLang server（独立进程，TP=1）
 # ============================================================================
 TEACHER_HOST="${TEACHER_HOST:-127.0.0.1}"
 TEACHER_PORT="${TEACHER_PORT:-30010}"
-TEACHER_TP="${TEACHER_TP:-1}"   # 对齐：1.5B 不需要 TP=2
+TEACHER_TP="${TEACHER_TP:-1}"
 # 教师默认独占最后一张 GPU（3 卡学生时 → GPU 3），避免与学生 rollout 抢 GPU 0
 TEACHER_GPU_ID="${TEACHER_GPU_ID:-${STUDENT_GPUS}}"
 TEACHER_MEM_FRACTION_STATIC="${TEACHER_MEM_FRACTION_STATIC:-0.75}"
@@ -405,6 +405,16 @@ TGSOPD_ARGS=(
     --tgsopd-step-timeout-ms "${TGSOPD_STEP_TIMEOUT_MS:-5000}"
     --tgsopd-teacher-drain-timeout-s "${TGSOPD_TEACHER_DRAIN_TIMEOUT_S:-60}"
 )
+
+if [ "${TGSOPD_PAIRED_SCHEDULER:-0}" = "1" ]; then
+    TGSOPD_ARGS+=(--tgsopd-paired-scheduler)
+fi
+if [ -n "${TGSOPD_PAIRED_BACKEND_FUNCTION_PATH:-}" ]; then
+    TGSOPD_ARGS+=(--tgsopd-paired-backend-function-path "${TGSOPD_PAIRED_BACKEND_FUNCTION_PATH}")
+fi
+if [ -n "${TGSOPD_PAIRED_STUDENT_WORKER_URL:-}" ]; then
+    TGSOPD_ARGS+=(--tgsopd-paired-student-worker-url "${TGSOPD_PAIRED_STUDENT_WORKER_URL}")
+fi
 
 if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ] && [ "${TGSOPD_MODE}" != "legacy-zmq" ]; then
     echo "[TGSOPD][ERROR] TGSOPD_ZMQ_DRAFT_VERIFY=1 requires TGSOPD_MODE=legacy-zmq; got TGSOPD_MODE=${TGSOPD_MODE}" >&2
@@ -631,16 +641,24 @@ MODE=${MODE:-"sync"}
 # 对齐 OPD trainer.n_gpus_per_node=4：actor + rollout colocate 在 4 张卡上
 # 剩下的 GPU 给教师 SGLang server（1.5B 教师 TP=1 用 1 张卡）
 STUDENT_GPUS="${STUDENT_GPUS:-3}"
+	ACTOR_GPUS="${ACTOR_GPUS:-${STUDENT_GPUS}}"
 
 if [ "${MODE}" = "sync" ]; then
+	if [ "${TGSOPD_NO_COLOCATE:-0}" = "1" ]; then
+		_COLO_FLAG=""
+		_RESOURCE='{"actor": [1, ${ACTOR_GPUS}], "rollout": [1, ${STUDENT_GPUS}]}'
+	else
+		_COLO_FLAG="--colocate"
+		_RESOURCE='{"actor": [1, ${STUDENT_GPUS}], "rollout": [1, ${STUDENT_GPUS}]}'
+	fi
     ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOB_ADDRESS:-http://127.0.0.1:${RELAX_RAY_DASHBOARD_PORT:-8265}}" \
         --working-dir "${WORKING_DIR}" \
         --runtime-env-json="${RUNTIME_ENV_JSON}" \
         -- python3 -m relax.entrypoints.train \
-        --resource "{\"actor\": [1, ${STUDENT_GPUS}], \"rollout\": [1, ${STUDENT_GPUS}]}" \
+        --resource "${_RESOURCE}" \
         --max-staleness 0 \
         --num-data-storage-units 1 \
-        --colocate \
+        ${_COLO_FLAG} \
         "${MODEL_ARGS[@]}" \
         "${CKPT_ARGS[@]}" \
         "${ROLLOUT_ARGS[@]}" \

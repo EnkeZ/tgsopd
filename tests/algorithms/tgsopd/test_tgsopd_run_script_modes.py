@@ -101,6 +101,25 @@ def test_zmq_draft_verify_fails_fast_outside_legacy_zmq_mode():
     assert "exit 1" in guard_window
 
 
+def test_paired_backend_env_is_forwarded_to_train_cli():
+    text = RUN_SCRIPT.read_text()
+
+    assert '[ -n "${TGSOPD_PAIRED_BACKEND_FUNCTION_PATH:-}" ]' in text
+    assert 'TGSOPD_ARGS+=(--tgsopd-paired-backend-function-path "${TGSOPD_PAIRED_BACKEND_FUNCTION_PATH}")' in text
+
+
+def test_tgsopd_defaults_use_tokenizer_compatible_qwen_models():
+    run_script = RUN_SCRIPT.read_text()
+    start_all = START_ALL.read_text()
+
+    assert 'STUDENT_MODEL="${STUDENT_MODEL:=/hpc_stor01/models/Qwen/Qwen3-1.7B}"' in run_script
+    assert 'TEACHER_MODEL="${TEACHER_MODEL:=/hpc_stor01/models/Qwen/Qwen3-4B}"' in run_script
+    assert 'STUDENT_MODEL="${STUDENT_MODEL:-/hpc_stor01/models/Qwen/Qwen3-1.7B}"' in start_all
+    assert 'TEACHER_MODEL="${TEACHER_MODEL:-/hpc_stor01/models/Qwen/Qwen3-4B}"' in start_all
+    for text in (run_script, start_all):
+        assert "JustRL-DeepSeek-1.5B" not in text
+
+
 def test_benchmark_profile_uses_four_gpu_topology_for_legacy_and_outer_http_comparison():
     text = SMOKE_PRESET.read_text()
     marker = 'elif [ "${_smoke_profile}" = "benchmark" ]; then'
@@ -123,6 +142,16 @@ def test_benchmark_profile_uses_four_gpu_topology_for_legacy_and_outer_http_comp
     assert 'export TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN="${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN:-24}"' in text
     assert 'export TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN="${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN:-48}"' in text
     assert 'export TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP="${TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP:-4}"' in text
+
+
+def test_fast_path_defaults_set_phase_a_accepted_per_call_target_to_24():
+    text = SMOKE_PRESET.read_text()
+    fast_path_defaults = _shell_function_block(text, "relax_tgsopd_apply_fast_path_defaults")
+
+    assert (
+        'export TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL='
+        '"${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL:-24}"'
+    ) in fast_path_defaults
 
 
 def test_fast_path_defaults_do_not_include_lifecycle_fast_path_defaults():
@@ -246,6 +275,13 @@ def test_zmq_draft_stateful_session_env_is_forwarded_to_train_cli():
 
     assert 'if [ "${TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION:-0}" = "1" ]; then' in branch
     assert "TGSOPD_ARGS+=(--tgsopd-zmq-draft-stateful-session)" in branch
+
+
+def test_paired_scheduler_env_is_forwarded_to_train_cli():
+    text = RUN_SCRIPT.read_text()
+
+    assert 'if [ "${TGSOPD_PAIRED_SCHEDULER:-0}" = "1" ]; then' in text
+    assert "TGSOPD_ARGS+=(--tgsopd-paired-scheduler)" in text
 
 
 def test_zmq_draft_one_step_prefetch_env_is_forwarded_to_train_cli():

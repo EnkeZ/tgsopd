@@ -10,6 +10,7 @@ import pytest
 from relax.algorithms.tgsopd.channel import (
     MSG_BYE,
     MSG_DRAFT_TOPK,
+    MSG_EOS_ACK,
     MSG_FORCED,
     MSG_STUDENT_DRAFT,
     MSG_TEACHER_DRAFT,
@@ -517,6 +518,49 @@ class _RecordingCoordinator(TGSOPDCoordinator):
 
     def _send(self, identity: bytes, payload: bytes):
         self.sent.append((identity, decode_msg(payload)))
+
+
+def test_coordinator_eos_aborts_waiting_teacher_and_acks_notifier():
+    coord = _RecordingCoordinator()
+
+    coord._handle_teacher(b"teacher", {"r": "req-1", "s": 0, "i": [11, 12], "p": [-0.1, -0.2]})
+    coord._handle_eos(b"eos-notifier", {"r": "req-1"})
+
+    assert coord.sent == [
+        (b"teacher", {"t": "ABORT", "r": "req-1"}),
+        (b"eos-notifier", {"t": MSG_EOS_ACK, "r": "req-1"}),
+    ]
+    assert coord.stats()["aborts"] == 1
+    assert coord.stats()["active_requests"] == 0
+
+
+def test_student_channel_notify_eos_waits_for_ack():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker", timeout_ms=1)
+    calls = []
+
+    def fake_send_wait_with_key(key, req_id, payload):
+        calls.append((key, req_id, decode_msg(payload)))
+        return {"t": MSG_EOS_ACK, "r": "req-1"}
+
+    channel._send_wait_with_key = fake_send_wait_with_key
+
+    channel.notify_eos_and_wait("req-1")
+
+    assert calls == [(("req-1", MSG_EOS_ACK), "req-1", {"t": "EOS", "r": "req-1"})]
+
+
+def test_coordinator_aborts_late_teacher_step_after_student_eos_without_reactivating_request():
+    coord = _RecordingCoordinator()
+
+    coord._handle_teacher(b"teacher", {"r": "req-1", "s": 0, "i": [11, 12], "p": [-0.1, -0.2]})
+    coord._handle_eos(b"eos-notifier", {"r": "req-1"})
+    coord.sent.clear()
+
+    coord._handle_teacher(b"teacher", {"r": "req-1", "s": 1, "i": [13, 14], "p": [-0.3, -0.4]})
+
+    assert coord.sent == [(b"teacher", {"t": "ABORT", "r": "req-1"})]
+    assert coord.stats()["active_requests"] == 0
+    assert "req-1" not in coord._reqs
 
 
 def test_coordinator_replays_topk_for_duplicate_student_step_without_overwriting_pending():
@@ -1171,6 +1215,7 @@ async def test_build_and_submit_student_draft_uses_stateful_session_generate_wit
                 "input_ids": [1, 2],
                 "sampling_params": {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
                 "fallback_to_generate": True,
+                "return_logprob": True,
             },
             {"X-SMG-Routing-Key": "req-1"},
         )
@@ -1672,7 +1717,7 @@ def test_update_adaptive_draft_len_with_state_accepted_per_call_decreases_below_
     assert state["last_effective_adjustment"] == "decrease"
 
 
-def test_update_adaptive_draft_len_with_state_accepted_per_call_recovery_decreases():
+def test_update_adaptive_draft_len_with_state_accepted_per_call_recovery_above_target_does_not_decrease():
     state = {}
 
     next_len = update_adaptive_draft_len_with_state(
@@ -1687,8 +1732,9 @@ def test_update_adaptive_draft_len_with_state_accepted_per_call_recovery_decreas
         latency_backoff_ms=800.0,
     )
 
-    assert next_len == 36
-    assert state["last_adjustment"] == "decrease"
+    assert next_len == 40
+    assert state["last_adjustment"] == "none"
+    assert state["last_effective_adjustment"] == "none"
 
 
 def test_update_adaptive_draft_len_with_state_accepted_per_call_latency_backoff_blocks_increase():
@@ -1749,6 +1795,31 @@ def test_record_adaptive_draft_state_tracks_streak_max_and_last_adjustment():
     assert stats["draft_len_high_accept_streak_max"] == 3
     assert stats["draft_len_adjustment_cooldown_chunks"] == 1
     assert stats["draft_len_last_adjustment"] == "increase"
+
+
+def test_record_adaptive_draft_state_records_last_policy_signals_for_attribution():
+    stats = init_zmq_draft_stats(draft_len=32)
+    state = {}
+
+    update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="accepted_per_call",
+        target_accepted_per_call=28,
+        student_http_ms=900.0,
+        latency_backoff_ms=800.0,
+    )
+    record_adaptive_draft_state(stats, state)
+
+    assert stats["draft_len_last_accept_ratio"] == pytest.approx(1.0)
+    assert stats["draft_len_last_accepted_per_call"] == 32
+    assert stats["draft_len_last_student_http_ms"] == pytest.approx(900.0)
+    assert stats["draft_len_last_latency_backoff_ms"] == pytest.approx(800.0)
+    assert stats["draft_len_last_latency_too_high"] is True
+    assert stats["draft_len_last_adjustment"] == "latency_backoff"
 
 
 def test_record_adaptive_draft_state_keeps_last_effective_adjustment_across_cooldown():

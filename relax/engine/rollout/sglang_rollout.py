@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import inspect
+import os
 import uuid
 from argparse import Namespace
 from collections.abc import Callable
@@ -229,6 +230,133 @@ async def _encode_multimodal_inputs(multimodal_inputs: dict) -> tuple[dict[str, 
     return encoded, monotonic() - t_start
 
 
+def _record_tgsopd_scheduler_probe_metadata(
+    sample: Sample,
+    args: Namespace,
+    payload: dict[str, Any],
+    evaluation: bool,
+    teacher_fanout_enabled: bool,
+    teacher_output_received: bool,
+) -> None:
+    if os.environ.get("TGSOPD_SCHEDULER_PROBE", "0") != "1":
+        return
+    if not getattr(args, "use_tgsopd", False) or evaluation:
+        return
+
+    if not isinstance(getattr(sample, "metadata", None), dict):
+        sample.metadata = {}
+
+    sampling_params = payload.get("sampling_params")
+    custom_params = sampling_params.get("custom_params") if isinstance(sampling_params, dict) else None
+    paired_scheduler_enabled = bool(getattr(args, "tgsopd_paired_scheduler", False))
+    probe = {
+        "path": "sglang_rollout.generate",
+        "draft_verify": bool(getattr(args, "tgsopd_zmq_draft_verify", False)),
+        "custom_generate_function_path": getattr(args, "custom_generate_function_path", None),
+        "req_id": sample.metadata.get("tgsopd_req_id"),
+        "payload_has_rid": bool(payload.get("rid")),
+        "payload_has_routing_key": bool(payload.get("routing_key")),
+        "payload_has_custom_logit_processor": bool(payload.get("custom_logit_processor")),
+        "payload_custom_params_has_req_id": bool(
+            isinstance(custom_params, dict) and custom_params.get("tgsopd_req_id")
+        ),
+        "teacher_fanout_enabled": bool(teacher_fanout_enabled),
+        "teacher_output_received": bool(teacher_output_received),
+        "response_length": int(getattr(sample, "response_length", 0) or 0),
+    }
+    if paired_scheduler_enabled:
+        probe.update(
+            {
+                "scheduler_control_plane": "paired_decode_scheduler",
+                "control_plane_preview": True,
+                "execution_enabled": False,
+                "stateful": True,
+                "row_level_unblock": True,
+                "legacy_lp_path": True,
+            }
+        )
+    sample.metadata["tgsopd_scheduler_probe"] = probe
+
+
+def _should_use_tgsopd_paired_scheduler(args: Namespace, sample: Sample, evaluation: bool) -> bool:
+    if evaluation:
+        return False
+    if not getattr(args, "use_tgsopd", False):
+        return False
+    if not getattr(args, "tgsopd_paired_scheduler", False):
+        return False
+    if getattr(sample, "generate_function_path", None):
+        return False
+    if getattr(args, "custom_generate_function_path", None):
+        return False
+    return True
+
+
+async def _run_paired_decode_generate(
+    args: Namespace,
+    sample: Sample,
+    sampling_params: dict[str, Any],
+    evaluation: bool = False,
+) -> Sample:
+    backend_function_path = getattr(args, "tgsopd_paired_backend_function_path", None)
+    if backend_function_path:
+        paired_backend = load_function(backend_function_path)
+        result = paired_backend(args, sample, sampling_params, evaluation=evaluation)
+        return await result if inspect.isawaitable(result) else result
+
+    dry_run = sample.metadata.get("tgsopd_paired_dry_run") if isinstance(sample.metadata, dict) else None
+    if dry_run is None:
+        raise NotImplementedError(
+            "TGSOPD paired-decode scheduler execution is not implemented yet; "
+            "TGSOPD_PAIRED_SCHEDULER=1 currently enables only the control-plane preview."
+        )
+
+    from relax.algorithms.tgsopd.paired_decode_adapter import PairedDecodeAdapter
+
+    req_id = str(sample.metadata.get("tgsopd_req_id") or getattr(sample, "session_id", None) or "paired-dry-run")
+    teacher_topk_token_ids = dry_run.get("teacher_topk_token_ids", [])
+    teacher_topk_log_probs = dry_run.get("teacher_topk_log_probs")
+    student_token_ids = dry_run.get("student_token_ids", [])
+    max_new_tokens = int(sampling_params.get("max_new_tokens", len(student_token_ids)) or 0)
+    steps = min(max_new_tokens, len(teacher_topk_token_ids), len(student_token_ids))
+
+    adapter = PairedDecodeAdapter(step_timeout_ms=int(getattr(args, "tgsopd_step_timeout_ms", 5000)), now_ms=0)
+    adapter.add_request(req_id, now_ms=0)
+
+    accepted_tokens: list[int] = []
+    accepted_log_probs: list[float] = []
+    accepted_topk: list[list[int]] = []
+    for step in range(steps):
+        top_k_ids = list(teacher_topk_token_ids[step])
+        top_k_log_probs = None
+        if teacher_topk_log_probs is not None:
+            top_k_log_probs = list(teacher_topk_log_probs[step])
+        adapter.teacher_topk_ready(req_id, step=step, top_k_ids=top_k_ids, top_k_log_probs=top_k_log_probs, now_ms=step * 2)
+        work = adapter.pop_student_work()
+        if len(work) != 1 or work[0].req_id != req_id or work[0].step != step:
+            raise RuntimeError(f"paired dry-run did not produce exactly one ready row for request {req_id} step {step}")
+        token_id = int(student_token_ids[step])
+        adapter.student_token_ready(req_id, step=step, token_id=token_id, now_ms=step * 2 + 1)
+        accepted_tokens.append(token_id)
+        accepted_topk.append(top_k_ids)
+        if top_k_log_probs is not None:
+            accepted_log_probs.append(float(top_k_log_probs[top_k_ids.index(token_id)]))
+
+    adapter.finish_request(req_id, now_ms=steps * 2)
+    sample.tokens = sample.tokens + accepted_tokens
+    sample.rollout_tokens = sample.rollout_tokens + accepted_tokens
+    sample.response_length += len(accepted_tokens)
+    sample.response += str(dry_run.get("text", ""))
+    sample.teacher_topk_token_ids = accepted_topk
+    sample.teacher_log_probs = accepted_log_probs
+    sample.metadata["tgsopd_paired_decode"] = {
+        "backend": "metadata_dry_run",
+        "req_id": req_id,
+        "steps": len(accepted_tokens),
+    }
+    return sample
+
+
 async def generate(
     args: Namespace, sample: Sample, sampling_params: dict[str, Any], evaluation: bool = False
 ) -> Sample:
@@ -415,6 +543,15 @@ async def generate(
             top_k=int(getattr(args, "opd_log_prob_top_k", 0) or 0),
         )
 
+    _record_tgsopd_scheduler_probe_metadata(
+        sample,
+        args,
+        payload,
+        evaluation=evaluation,
+        teacher_fanout_enabled=has_tgsopd_teacher(args),
+        teacher_output_received=_tgsopd_teacher_output is not None,
+    )
+
     _t_post_generate = monotonic() - _t_post_generate_start
 
     _timing: dict[str, float] = {"generate": _t_generate, "post_generate": _t_post_generate}
@@ -456,7 +593,9 @@ async def generate_and_rm(
             # Check sample.generate_function_path for per-sample custom_generate_function_path (e.g., from eval dataset config)
             custom_func_path = getattr(sample, "generate_function_path", None) or args.custom_generate_function_path
 
-            if custom_func_path is not None:
+            if _should_use_tgsopd_paired_scheduler(args, sample, evaluation):
+                sample = await _run_paired_decode_generate(args, sample, sampling_params, evaluation=evaluation)
+            elif custom_func_path is not None:
                 custom_generate_func = load_function(custom_func_path)
                 # if signature has evaluation, pass evaluation
                 if "evaluation" in inspect.signature(custom_generate_func).parameters:

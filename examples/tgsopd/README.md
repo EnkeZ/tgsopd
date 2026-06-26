@@ -53,7 +53,7 @@ bash examples/tgsopd/start_all.sh
 - `TGSOPD_ZMQ_DRAFT_LEN=32` 是初始 draft 长度；默认启用保守 stateful adaptive 控制器，边界为 `TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN=24`、`TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN=48`、`TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP=4`。如需复现固定 draft32，可设置 `TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN=32 TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN=32`。
 - teacher verifier sidecar 由启动脚本自动拉起；重新启动前会清理 stale verifier，避免旧 verifier 抢 draft pull 导致 step0 timeout。
 
-四卡 benchmark 对比见 [legacy ZMQ strict vs outer-http draft32](benchmark_legacy_vs_outer_http_draft.md)。当前结论是：默认 SGLang + outer-http draft32 + sticky routing 在 benchmark lifecycle fast path 下，相比 legacy strict per-token 约 `5.67×`～`5.88×` 更快。
+四卡 benchmark 对比见 [legacy ZMQ strict vs outer-http draft32](benchmark_legacy_vs_outer_http_draft.md)。benchmark 默认使用 tokenizer-compatible 的 Qwen3-1.7B student + Qwen3-4B teacher，并保留 `legacy ZMQ strict per-token` 与 `outer-http draft32` 两条对照路径。历史结果中，默认 SGLang + outer-http draft32 + sticky routing 在 benchmark lifecycle fast path 下，相比 legacy strict per-token 约 `5.67×`～`5.88×` 更快。
 
 ## 一键启动
 
@@ -70,6 +70,9 @@ TGSOPD_RUN_PROFILE=smoke bash examples/tgsopd/start_all.sh
 
 # 四卡 benchmark：3 学生 + 1 教师，outer-http draft32，默认 6 step，可覆盖 NUM_ROLLOUT
 TGSOPD_RUN_PROFILE=benchmark NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh
+
+# 四卡 strict per-token benchmark：同一 Qwen3-1.7B / Qwen3-4B 模型组合下的 legacy 对照
+TGSOPD_RUN_PROFILE=benchmark TGSOPD_ZMQ_DRAFT_VERIFY=0 NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh
 
 # 四卡正式训练：3 学生 + 1 教师，正式 response/batch/rollout 默认值，默认跳过 eval
 bash examples/tgsopd/start_all.sh
@@ -103,7 +106,7 @@ TGSOPD_RUN_PROFILE=smoke SGLANG_ATTENTION_BACKEND=fa3 bash examples/tgsopd/start
 TGSOPD_RUN_PROFILE=smoke MAX_RESP_LENGTH=128 bash examples/tgsopd/start_all.sh
 ```
 
-四卡 backend benchmark 使用 `TGSOPD_RUN_PROFILE=benchmark`；benchmark preset 已内置 outer-http draft32、sticky routing 和 lifecycle fast path，常用时只需覆盖步数和后端：
+四卡 backend benchmark 使用 `TGSOPD_RUN_PROFILE=benchmark`；benchmark preset 已内置 Qwen3-1.7B student + Qwen3-4B teacher、outer-http draft32、sticky routing 和 lifecycle fast path。常用时只需覆盖步数和后端：
 
 ```bash
 TGSOPD_RUN_PROFILE=benchmark \
@@ -143,9 +146,9 @@ bash examples/tgsopd/start_all.sh
 示例：
 
 ```bash
-MODEL_DIR=/workspace \
-STUDENT_MODEL=/workspace/Qwen3-1.7B-Base \
-TEACHER_MODEL=/workspace/JustRL-DeepSeek-1.5B \
+MODEL_DIR=/hpc_stor01/models/Qwen \
+STUDENT_MODEL=/hpc_stor01/models/Qwen/Qwen3-1.7B \
+TEACHER_MODEL=/hpc_stor01/models/Qwen/Qwen3-4B \
 PROMPT_SET=/workspace/dapo-math-17k/dapo-math-17k.jsonl \
 SMOKE=1 \
 bash examples/tgsopd/start_all.sh
@@ -192,7 +195,7 @@ bash examples/tgsopd/start_all.sh
 TGSOPD_COORD_ENDPOINT=tcp://127.0.0.1:29555 \
 TGSOPD_ROLE=teacher \
 /usr/bin/python3 -m sglang.launch_server \
-    --model-path /workspace/JustRL-DeepSeek-1.5B \
+    --model-path /hpc_stor01/models/Qwen/Qwen3-4B \
     --enable-custom-logit-processor \
     --tp-size 1 \
     --port 30010

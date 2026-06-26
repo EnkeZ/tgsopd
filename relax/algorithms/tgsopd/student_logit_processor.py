@@ -378,12 +378,10 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
         logits: torch.Tensor,
         row: int,
         top_k_ids: List[int],
-        eos_token_id: int,
+        eos_token_id: Optional[int],
     ):
         """把 logits[row] 中不在 top_k_ids 的位置设为 -inf。"""
         allow = {int(t) for t in top_k_ids}
-        if 0 <= eos_token_id < logits.size(-1):
-            allow.add(int(eos_token_id))
         if not allow:
             TGSOPDStudentLogitProcessor._force_eos(logits, row, eos_token_id)
             return
@@ -394,8 +392,10 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
         row_logits.index_copy_(0, idx, kept)
 
     @staticmethod
-    def _force_eos(logits: torch.Tensor, row: int, eos_token_id: int):
+    def _force_eos(logits: torch.Tensor, row: int, eos_token_id: Optional[int]):
         """强制只允许 EOS。"""
+        if eos_token_id is None:
+            return
         logits[row] = float("-inf")
         if 0 <= eos_token_id < logits.size(-1):
             logits[row, eos_token_id] = 0.0

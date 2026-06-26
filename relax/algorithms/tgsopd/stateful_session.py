@@ -58,8 +58,13 @@ def build_tgsopd_session_generate_payload(
     current_draft_len: int,
     sampling_params: dict[str, Any],
     fallback_to_generate: bool = True,
+    base_input_ids: list[int] | None = None,
+    append_input_ids: list[int] | None = None,
+    expected_prefix_len: int | None = None,
+    accepted_token_ids: list[int] | None = None,
+    recovery_token_id: int | None = None,
 ) -> dict[str, Any]:
-    return {
+    payload = {
         "session_id": str(session_id),
         "input_ids": [int(x) for x in prefix_ids],
         "sampling_params": {
@@ -71,6 +76,17 @@ def build_tgsopd_session_generate_payload(
         "fallback_to_generate": bool(fallback_to_generate),
         "return_logprob": True,
     }
+    if base_input_ids is not None:
+        payload["base_input_ids"] = [int(x) for x in base_input_ids]
+    if append_input_ids is not None:
+        payload["append_input_ids"] = [int(x) for x in append_input_ids]
+    if expected_prefix_len is not None:
+        payload["expected_prefix_len"] = int(expected_prefix_len)
+    if accepted_token_ids is not None:
+        payload["accepted_token_ids"] = [int(x) for x in accepted_token_ids]
+    if recovery_token_id is not None:
+        payload["recovery_token_id"] = int(recovery_token_id)
+    return payload
 
 
 def unwrap_tgsopd_session_generate_response(response: dict[str, Any]) -> dict[str, Any]:
@@ -122,6 +138,11 @@ async def generate_tgsopd_stateful_session(
     current_draft_len: int,
     sampling_params: dict[str, Any],
     headers: dict[str, str] | None = None,
+    base_input_ids: list[int] | None = None,
+    append_input_ids: list[int] | None = None,
+    expected_prefix_len: int | None = None,
+    accepted_token_ids: list[int] | None = None,
+    recovery_token_id: int | None = None,
 ) -> dict[str, Any]:
     payload = build_tgsopd_session_generate_payload(
         session_id=client.session_id,
@@ -129,6 +150,11 @@ async def generate_tgsopd_stateful_session(
         current_draft_len=current_draft_len,
         sampling_params=sampling_params,
         fallback_to_generate=True,
+        base_input_ids=base_input_ids,
+        append_input_ids=append_input_ids,
+        expected_prefix_len=expected_prefix_len,
+        accepted_token_ids=accepted_token_ids,
+        recovery_token_id=recovery_token_id,
     )
     response = await post_fn(client.generate_url, payload, headers=headers)
     return unwrap_tgsopd_session_generate_response(response)
@@ -181,6 +207,8 @@ async def measure_stateless_generate_once(
         "payload_bytes": _json_payload_size(payload),
         "response_bytes": _json_payload_size(response),
         "returned_tokens": len(output_ids),
+        "prompt_tokens": (response.get("meta_info") or {}).get("prompt_tokens"),
+        "cached_tokens": (response.get("meta_info") or {}).get("cached_tokens"),
     }
 
 
@@ -226,8 +254,19 @@ async def measure_stateful_session_once(
         "ok": True,
         "mode": "stateful_session",
         "latency_ms": latency_ms,
+        "payload_bytes": _json_payload_size(
+            build_tgsopd_session_generate_payload(
+                session_id=session_id,
+                prefix_ids=prefix_ids,
+                current_draft_len=current_draft_len,
+                sampling_params=sampling_params,
+                fallback_to_generate=True,
+            )
+        ),
         "response_bytes": _json_payload_size(output),
         "returned_tokens": len(output_ids),
+        "prompt_tokens": (output.get("meta_info") or {}).get("prompt_tokens"),
+        "cached_tokens": (output.get("meta_info") or {}).get("cached_tokens"),
     }
 
 

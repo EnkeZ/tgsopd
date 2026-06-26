@@ -261,6 +261,11 @@ def test_format_tgsopd_attribution_log_fields_includes_compact_phase0_fields():
             "straggler_cost_per_progress_token": 11.5,
             "straggler_slowest_chunk_id": 12,
             "straggler_slowest_chunk_route_mode": "direct_worker",
+            "draft_len_last_accepted_per_call": 28,
+            "draft_len_last_accept_ratio": 0.875,
+            "draft_len_last_student_http_ms": 901.25,
+            "draft_len_last_latency_backoff_ms": 800.0,
+            "draft_len_last_latency_too_high": True,
         }
     )
 
@@ -281,6 +286,11 @@ def test_format_tgsopd_attribution_log_fields_includes_compact_phase0_fields():
         "straggler_cost_per_progress_token=11.50",
         "straggler_slowest_chunk_id=12",
         "straggler_slowest_chunk_route_mode=direct_worker",
+        "draft_len_last_accepted_per_call=28",
+        "draft_len_last_accept_ratio=0.875",
+        "draft_len_last_student_http_ms=901.25",
+        "draft_len_last_latency_backoff_ms=800.00",
+        "draft_len_last_latency_too_high=1",
     ):
         assert field in log_fields
 

@@ -61,6 +61,30 @@ def test_build_tgsopd_session_generate_payload_uses_full_prefix_ids_and_sampling
     }
 
 
+def test_build_tgsopd_session_generate_payload_can_send_incremental_state():
+    payload = build_tgsopd_session_generate_payload(
+        session_id="sess-1",
+        prefix_ids=[1, 2, 3, 4, 5],
+        current_draft_len=8,
+        sampling_params={"temperature": 0.7, "top_p": 0.9, "top_k": 20},
+        fallback_to_generate=True,
+        base_input_ids=[1, 2, 3],
+        append_input_ids=[4, 5],
+        expected_prefix_len=5,
+        accepted_token_ids=[6, 7],
+        recovery_token_id=8,
+    )
+
+    assert payload["input_ids"] == [1, 2, 3, 4, 5]
+    assert payload["base_input_ids"] == [1, 2, 3]
+    assert payload["append_input_ids"] == [4, 5]
+    assert payload["expected_prefix_len"] == 5
+    assert payload["accepted_token_ids"] == [6, 7]
+    assert payload["recovery_token_id"] == 8
+    assert payload["fallback_to_generate"] is True
+    assert payload["return_logprob"] is True
+
+
 def test_unwrap_tgsopd_session_generate_response_returns_inner_generate_output():
     response = {
         "success": True,
@@ -198,6 +222,64 @@ async def test_generate_tgsopd_stateful_session_wraps_session_response_into_gene
                 },
                 "fallback_to_generate": True,
                 "return_logprob": True,
+            },
+            {"x-test": "1"},
+        )
+    ]
+
+
+@pytest.mark.asyncio
+async def test_generate_tgsopd_stateful_session_forwards_incremental_state():
+    calls = []
+    client = TgsopdStatefulSessionClient(
+        worker_url="http://worker-a:30000",
+        session_id="sess-1",
+        mode="phase1_fallback_only",
+    )
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        return {
+            "success": True,
+            "session_id": "sess-1",
+            "mode": "phase1_fallback_only",
+            "output": {"output_ids": [6, 7], "meta_info": {"completion_tokens": 2}},
+        }
+
+    output = await generate_tgsopd_stateful_session(
+        client,
+        fake_post,
+        prefix_ids=[1, 2, 3, 4, 5],
+        current_draft_len=2,
+        sampling_params={"temperature": 0.8, "top_p": 0.95, "top_k": 10},
+        headers={"x-test": "1"},
+        base_input_ids=[1, 2, 3],
+        append_input_ids=[4, 5],
+        expected_prefix_len=5,
+        accepted_token_ids=[6],
+        recovery_token_id=7,
+    )
+
+    assert output == {"output_ids": [6, 7], "meta_info": {"completion_tokens": 2}}
+    assert calls == [
+        (
+            "http://worker-a:30000/tgsopd_session_generate",
+            {
+                "session_id": "sess-1",
+                "input_ids": [1, 2, 3, 4, 5],
+                "sampling_params": {
+                    "max_new_tokens": 2,
+                    "temperature": 0.8,
+                    "top_p": 0.95,
+                    "top_k": 10,
+                },
+                "fallback_to_generate": True,
+                "return_logprob": True,
+                "base_input_ids": [1, 2, 3],
+                "append_input_ids": [4, 5],
+                "expected_prefix_len": 5,
+                "accepted_token_ids": [6],
+                "recovery_token_id": 7,
             },
             {"x-test": "1"},
         )
@@ -378,6 +460,49 @@ def test_bench_stateful_session_summarize_reports_errors():
     )
 
     assert summary["errors"] == ["stateful endpoint unsupported"]
+
+
+def test_bench_stateful_session_summarize_reports_percentiles_and_cache_metrics():
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[3] / "examples" / "tgsopd" / "bench_stateful_session.py"
+    spec = importlib.util.spec_from_file_location("bench_stateful_session", script_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+
+    summary = module.summarize(
+        [
+            {
+                "ok": True,
+                "mode": "stateless_generate",
+                "latency_ms": 10.0,
+                "payload_bytes": 100,
+                "response_bytes": 200,
+                "prompt_tokens": 5,
+                "cached_tokens": 2,
+            },
+            {
+                "ok": True,
+                "mode": "stateless_generate",
+                "latency_ms": 30.0,
+                "payload_bytes": 120,
+                "response_bytes": 240,
+                "prompt_tokens": 5,
+                "cached_tokens": 4,
+            },
+        ],
+        "stateless_generate",
+    )
+
+    assert summary["latency_ms_p50"] == 20.0
+    assert summary["latency_ms_p90"] == 28.0
+    assert summary["payload_bytes_avg"] == 110.0
+    assert summary["response_bytes_avg"] == 220.0
+    assert summary["prompt_tokens_avg"] == 5.0
+    assert summary["cached_tokens_avg"] == 3.0
+    assert summary["cached_token_ratio_avg"] == 0.6
 
 
 def test_bench_stateful_session_parse_args_defaults():

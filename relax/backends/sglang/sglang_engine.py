@@ -74,6 +74,13 @@ def _patched_run_scheduler_process(*args, **kwargs):
         from relax.algorithms.tgsopd.sglang_req_patch import apply_patch as apply_tgsopd_patch
 
         apply_tgsopd_patch()
+        # Also apply paired scheduler patch if the module exists (TGSOPD native backend)
+        try:
+            from relax.algorithms.tgsopd.sglang_scheduler_patch import apply_paired_scheduler_patch
+
+            apply_paired_scheduler_patch()
+        except ImportError:
+            pass
     if os.environ.get("RELAX_OPTIMIZE_ROUTING_REPLAY", "0") == "1":
         from relax.backends.sglang.routing_replay_patch import apply_patch
 

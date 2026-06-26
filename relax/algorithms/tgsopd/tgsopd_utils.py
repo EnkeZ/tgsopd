@@ -40,7 +40,7 @@ def notify_coordinator_eos(endpoint: str, req_id: str, timeout_ms: int = 2000) -
     ch = StudentChannel(endpoint, worker_id=worker_id, timeout_ms=timeout_ms)
     try:
         ch.connect()
-        ch.notify_eos(req_id)
+        ch.notify_eos_and_wait(req_id)
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[TGSOPD] notify_coordinator_eos failed req={req_id}: {e}")
     finally:
@@ -62,7 +62,7 @@ def resolve_tgsopd_req_id(param: Optional[Dict[str, Any]]) -> Optional[str]:
     return None
 
 
-def resolve_eos_token_id(param: Optional[Dict[str, Any]], default: int = 0) -> int:
+def resolve_eos_token_id(param: Optional[Dict[str, Any]], default: Optional[int] = None) -> Optional[int]:
     """Best-effort EOS id for LP fallback paths."""
     if param:
         eos = param.get("eos_token_id")
@@ -73,4 +73,6 @@ def resolve_eos_token_id(param: Optional[Dict[str, Any]], default: int = 0) -> i
             eos_token_ids = getattr(req, "eos_token_ids", None)
             if eos_token_ids:
                 return int(next(iter(eos_token_ids)))
+    if default is None:
+        return None
     return int(default)

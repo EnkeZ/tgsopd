@@ -2109,6 +2109,11 @@ def parse_args(add_custom_arguments=None):
 
     slime_validate_args(args)
 
+    if getattr(args, "use_tgsopd", False):
+        from relax.algorithms.tgsopd.sglang_integration import validate_tgsopd_tokenizer_compatibility
+
+        validate_tgsopd_tokenizer_compatibility(args)
+
     if not args.debug_rollout_only:
         args = megatron_validate_args(args)
 

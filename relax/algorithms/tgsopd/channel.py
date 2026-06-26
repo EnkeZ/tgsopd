@@ -74,6 +74,7 @@ MSG_TEACHER_DRAFT_PULL = "TCH_DRAFT_PULL"  # teacher -> coord: request next pend
 MSG_TEACHER_DRAFT = "TCH_DRAFT"  # teacher -> coord: top-k rows for a draft sequence
 MSG_DRAFT_TOPK = "DRAFT_TOPK"  # coord -> student: top-k rows for draft sequence
 MSG_EOS = "EOS"  # student 通知 coord 提前结束
+MSG_EOS_ACK = "EOS_ACK"  # coord -> student，确认 EOS 已处理
 MSG_ABORT = "ABORT"  # coord -> teacher，关闭通道
 MSG_BYE = "BYE"  # worker 主动断开
 
@@ -196,6 +197,10 @@ def encode_draft_topk_reply(
 
 def encode_eos(req_id: str) -> bytes:
     return _packb({"t": MSG_EOS, "r": req_id})
+
+
+def encode_eos_ack(req_id: str) -> bytes:
+    return _packb({"t": MSG_EOS_ACK, "r": req_id})
 
 
 def encode_hello(role: str, worker_id: str) -> bytes:
@@ -368,6 +373,8 @@ class _DealerChannel:
         rid = msg.get("r")
         if t in (MSG_TOP_K, MSG_FORCED, MSG_DRAFT_TOPK):
             return (rid, t, int(msg.get("s", -1)))
+        if t == MSG_EOS_ACK:
+            return (rid, t)
         if t == MSG_STUDENT_DRAFT:
             return (rid, t)
         return rid
@@ -550,6 +557,10 @@ class _DealerChannel:
         slot = self._send_async(req_id, payload)
         return self._wait_slot(req_id, slot, req_id=req_id)
 
+    def _send_wait_with_key(self, key: Hashable, req_id: str, payload: bytes) -> dict:
+        slot = self._send_async_with_key(key, req_id, payload)
+        return self._wait_slot(key, slot, req_id=req_id)
+
     def _send_nowait(self, payload: bytes):
         """发送 fire-and-forget 消息（如 BYE / EOS）。"""
         with self._send_lock:
@@ -679,6 +690,13 @@ class StudentChannel(_DealerChannel):
     def notify_eos(self, req_id: str):
         """fire-and-forget；coord 收到后会把对侧教师 abort。"""
         self._send_nowait(encode_eos(req_id))
+
+    def notify_eos_and_wait(self, req_id: str):
+        """通知 coord 学生结束，并等待 coord 确认 EOS 已被处理。"""
+        key = (req_id, MSG_EOS_ACK)
+        reply = self._send_wait_with_key(key, req_id, encode_eos(req_id))
+        if reply.get("t") != MSG_EOS_ACK or reply.get("r") != req_id:
+            raise RuntimeError(f"TGSOPD student EOS unexpected reply: {reply}")
 
 
 class TeacherChannel(_DealerChannel):

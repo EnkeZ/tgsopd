@@ -17,6 +17,7 @@ relax_tgsopd_apply_fast_path_defaults() {
     export TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN="${TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN:-48}"
     export TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP="${TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP:-4}"
     export TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY="${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-accepted_per_call}"
+    export TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL="${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL:-24}"
     export TGSOPD_ZMQ_DRAFT_DIRECT_WORKER="${TGSOPD_ZMQ_DRAFT_DIRECT_WORKER:-1}"
     export TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION="${TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION:-0}"
     export TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH="${TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH:-0}"
@@ -107,10 +108,10 @@ relax_tgsopd_apply_smoke_preset() {
     # TGSOPD_ZMQ_DRAFT_VERIFY=0 or TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION=1) are preserved.
     relax_tgsopd_apply_fast_path_defaults
 
-    # 核心拓扑：始终强制（1 学生 GPU + 1 教师 GPU，避免 3 卡 + rbs=63）
-    export NUM_GPUS=2
-    export STUDENT_GPUS=1
-    export TEACHER_GPU_ID=1
+    # 核心拓扑（CLI/env 可覆盖）
+    export NUM_GPUS="${NUM_GPUS:-2}"
+    export STUDENT_GPUS="${STUDENT_GPUS:-1}"
+    export TEACHER_GPU_ID="${TEACHER_GPU_ID:-1}"
     export MINI_BATCH_SIZE=1
     export GLOBAL_BATCH_SIZE=1
     export N_SAMPLES_PER_PROMPT=1
@@ -123,9 +124,9 @@ relax_tgsopd_apply_smoke_preset() {
         export MAX_RESP_LENGTH=128
         export NUM_ROLLOUT=4
     elif [ "${_smoke_profile}" = "benchmark" ]; then
-        export NUM_GPUS=4
-        export STUDENT_GPUS=3
-        export TEACHER_GPU_ID=3
+        export NUM_GPUS="${NUM_GPUS:-4}"
+        export STUDENT_GPUS="${STUDENT_GPUS:-3}"
+        export TEACHER_GPU_ID="${TEACHER_GPU_ID:-3}"
         export MINI_BATCH_SIZE=6
         export GLOBAL_BATCH_SIZE=6
         export N_SAMPLES_PER_PROMPT=1

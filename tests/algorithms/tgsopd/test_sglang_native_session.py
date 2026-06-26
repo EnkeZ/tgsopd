@@ -1,0 +1,79 @@
+# Copyright (c) 2026 Relax Authors. All Rights Reserved.
+
+
+def test_build_first_chunk_payload_has_session_id_not_rid():
+    from relax.algorithms.tgsopd.sglang_native_session import build_session_draft_payload
+
+    payload = build_session_draft_payload(
+        is_first=True,
+        session_id="sess-1",
+        last_rid=None,
+        prefix_ids=[1, 2, 3],
+        draft_len=32,
+        sampling_params={"temperature": 0.7, "top_p": 0.9},
+    )
+
+    sp = payload["sampling_params"]
+    assert sp["max_new_tokens"] == 32
+    assert sp["temperature"] == 0.7
+    assert sp["top_p"] == 0.9
+    assert payload["input_ids"] == [1, 2, 3]
+    sp_session = payload["session_params"]
+    assert sp_session["id"] == "sess-1"
+    # First chunk: session_params must NOT have "rid" (SGLang creates root request)
+    assert "rid" not in sp_session
+    assert sp_session["replace"] is False
+    # Payload-level rid still set for request routing
+    assert payload["rid"] is not None
+    assert payload["rid"] == "sess-1:chunk-0"
+
+
+def test_build_append_chunk_payload_has_empty_input_ids():
+    from relax.algorithms.tgsopd.sglang_native_session import build_session_draft_payload
+
+    payload = build_session_draft_payload(
+        is_first=False,
+        session_id="sess-1",
+        last_rid="sess-1:chunk-1",
+        prefix_ids=[1, 2, 3, 10, 11],
+        draft_len=32,
+        sampling_params={"temperature": 0.7},
+    )
+
+    sp_session = payload["session_params"]
+    assert sp_session["id"] == "sess-1"
+    assert sp_session["rid"] == "sess-1:chunk-1"
+    assert sp_session["replace"] is False
+    # Append: empty input_ids (SGLang session already has the full prefix)
+    assert payload["input_ids"] == []
+
+
+def test_extract_output_ids_and_logprobs_from_standard_response():
+    from relax.algorithms.tgsopd.sglang_native_session import extract_output_ids_and_logprobs
+
+    response = {
+        "output_ids": [10, 11, 12],
+        "meta_info": {
+            "output_token_logprobs": [[-0.1, 10], [-0.2, 11], [-0.3, 12]]
+        },
+    }
+
+    ids, logprobs = extract_output_ids_and_logprobs(response)
+    assert ids == [10, 11, 12]
+    assert logprobs == [-0.1, -0.2, -0.3]
+
+
+def test_is_native_session_enabled_defaults_false(monkeypatch):
+    monkeypatch.delenv("TGSOPD_NATIVE_SESSION", raising=False)
+
+    from relax.algorithms.tgsopd.sglang_native_session import is_native_session_enabled
+
+    assert is_native_session_enabled(None) is False
+
+
+def test_is_native_session_enabled_true_when_env_is_1(monkeypatch):
+    monkeypatch.setenv("TGSOPD_NATIVE_SESSION", "1")
+
+    from relax.algorithms.tgsopd.sglang_native_session import is_native_session_enabled
+
+    assert is_native_session_enabled(None) is True

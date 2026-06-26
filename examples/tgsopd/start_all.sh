@@ -4,8 +4,8 @@
 # TGSOPD 一键启动入口（超参数对齐 /loukang_data/opd/OPD/on_policy_distillation.sh）。
 #
 # 默认配置：
-#   学生：Qwen3-1.7B-Base
-#   教师：JustRL-DeepSeek-1.5B（1.5B 小模型，TEACHER_TP=1）
+#   学生：Qwen3-1.7B
+#   教师：Qwen3-4B（TEACHER_TP=1）
 #   数据：dapo-math-17k.jsonl
 #
 # 在容器内直接执行即可（默认 4 卡：3 卡学生 + 1 卡教师）：
@@ -108,15 +108,15 @@ MODEL_DIR="${MODEL_DIR:-/workspace}"
 if [ "${SMOKE:-0}" = "1" ]; then
     echo "[SMOKE] 启用极速冒烟模式（强制小拓扑、跳过 eval；backend 默认 triton，可 CLI 覆盖）"
 fi
-# 对齐 OPD: ACTOR_MODEL_PATH=model/Qwen3-1.7B-Base
-STUDENT_MODEL="${STUDENT_MODEL:-${MODEL_DIR}/Qwen3-1.7B-Base}"
-# 对齐 OPD: REWARD_MODEL_PATH=model/JustRL-DeepSeek-1.5B
-TEACHER_MODEL="${TEACHER_MODEL:-${MODEL_DIR}/JustRL-DeepSeek-1.5B}"
+# 对齐 OPD: ACTOR_MODEL_PATH=model/Qwen3-1.7B
+STUDENT_MODEL="${STUDENT_MODEL:-/hpc_stor01/models/Qwen/Qwen3-1.7B}"
+# 对齐 OPD: REWARD_MODEL_PATH=model/Qwen3-4B
+TEACHER_MODEL="${TEACHER_MODEL:-/hpc_stor01/models/Qwen/Qwen3-4B}"
 # 训练 / 评估数据
 PROMPT_SET="${PROMPT_SET:-${MODEL_DIR}/dapo-math-17k/dapo-math-17k.jsonl}"
 EVAL_PROMPT_SET="${EVAL_PROMPT_SET:-${MODEL_DIR}/aime-2024/aime-2024.jsonl}"
 
-# 教师 SGLang server（小教师 1.5B，TP=1 足矣）
+# 教师 SGLang server（TP=1）
 TEACHER_HOST="${TEACHER_HOST:-127.0.0.1}"
 TEACHER_PORT="${TEACHER_PORT:-30010}"
 TEACHER_TP="${TEACHER_TP:-1}"

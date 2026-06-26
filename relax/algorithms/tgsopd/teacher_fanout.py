@@ -210,24 +210,32 @@ def extract_teacher_data_to_sample(
 
     meta_info = teacher_output.get("meta_info") or {}
     token_logprobs = meta_info.get("input_token_logprobs")
-    if not token_logprobs:
+    output_token_logprobs = meta_info.get("output_token_logprobs")
+    if not token_logprobs and not output_token_logprobs:
         _set_fallback_teacher_data(
             sample,
             response_length,
             top_k,
-            reason="missing meta_info.input_token_logprobs in teacher response",
+            reason="missing meta_info input/output token logprobs in teacher response",
         )
         return
 
     try:
-        # input_token_logprobs[0] 通常对应 prompt 起始 token（与 OPD 一致跳过第 0 个）
-        all_log_probs = [float(item[0]) for item in token_logprobs[1:]]
+        if token_logprobs:
+            # input_token_logprobs[0] 通常对应 prompt 起始 token（与 OPD 一致跳过第 0 个）
+            all_log_probs = [float(item[0]) for item in token_logprobs[1:]]
+        else:
+            all_log_probs = []
+        if len(all_log_probs) < response_length and output_token_logprobs:
+            # TGSOPD fanout 是一次 teacher generate 请求；teacher LP 已强制 follow student token，
+            # SGLang 在该路径通常把生成 token logprob 放在 output_token_logprobs。
+            all_log_probs = [float(item[0]) for item in output_token_logprobs]
     except (TypeError, IndexError, ValueError) as e:
         _set_fallback_teacher_data(
             sample,
             response_length,
             top_k,
-            reason=f"input_token_logprobs decode error: {type(e).__name__}: {e}",
+            reason=f"teacher token logprobs decode error: {type(e).__name__}: {e}",
         )
         return
 

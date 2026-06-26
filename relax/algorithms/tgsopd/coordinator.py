@@ -75,6 +75,7 @@ from relax.algorithms.tgsopd.channel import (
     decode_msg,
     encode_abort,
     encode_draft_topk_reply,
+    encode_eos_ack,
     encode_forced_reply,
     encode_student_draft,
     encode_topk_reply,
@@ -332,6 +333,10 @@ class TGSOPDCoordinator:
         last_tok = int(msg["l"])
         step = int(msg["s"])
 
+        if req_id in self._terminal_reqs:
+            self._record_wait("student_wait_teacher_topk", step, time.time(), "terminal_abort")
+            self._send(identity, encode_abort(req_id))
+            return
         state = self._reqs[req_id]
         state.last_activity = time.time()
 
@@ -385,6 +390,9 @@ class TGSOPDCoordinator:
         top_k_log_probs = [float(x) for x in msg["p"]]
         step = int(msg["s"])
 
+        if req_id in self._terminal_reqs:
+            self._send(identity, encode_abort(req_id))
+            return
         state = self._reqs[req_id]
         state.last_activity = time.time()
         self._terminal_reqs.discard(req_id)
@@ -547,6 +555,7 @@ class TGSOPDCoordinator:
         req_id = msg["r"]
         state = self._reqs.get(req_id)
         if state is None:
+            self._send(identity, encode_eos_ack(req_id))
             return
         state.student_eos = True
         state.last_activity = time.time()
@@ -578,6 +587,7 @@ class TGSOPDCoordinator:
             state.teacher_topk = None
             state.teacher_closed = True
             self._n_aborts += 1
+        self._send(identity, encode_eos_ack(req_id))
         self._discard_request_if_terminal(req_id, state)
 
     def _clear_pending_teacher_draft_pull(self, identity: bytes) -> None:
