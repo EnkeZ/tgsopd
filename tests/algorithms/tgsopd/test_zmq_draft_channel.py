@@ -960,7 +960,7 @@ def test_resolve_native_chunk_paired_config_stateful_forces_direct_worker_and_le
     assert stats["native_chunk_direct_worker_forced"] is True
 
 
-def test_resolve_native_chunk_paired_config_sglang_native_records_fallback_to_stateful():
+def test_resolve_native_chunk_paired_config_sglang_native_enables_native_session():
     stats = init_zmq_draft_stats(draft_len=32)
     args = Namespace(
         tgsopd_native_chunk_paired=True,
@@ -971,13 +971,14 @@ def test_resolve_native_chunk_paired_config_sglang_native_records_fallback_to_st
 
     config = resolve_native_chunk_paired_config(args, stats)
 
-    assert config["student_session"] == "stateful"
+    assert config["student_session"] == "sglang-native"
     assert config["requested_student_session"] == "sglang-native"
     assert args.tgsopd_zmq_draft_direct_worker is True
-    assert args.tgsopd_zmq_draft_stateful_session is True
+    assert args.tgsopd_zmq_draft_stateful_session is False
+    assert args.tgsopd_native_session is True
     assert stats["native_chunk_student_session"] == "sglang-native"
-    assert stats["native_chunk_effective_student_session"] == "stateful"
-    assert stats["native_chunk_session_fallback_reasons"] == "sglang_native_unsupported"
+    assert stats["native_chunk_effective_student_session"] == "sglang-native"
+    assert stats["native_chunk_session_fallback_reasons"] == ""
 
 
 def test_build_zmq_draft_verify_req_id_uses_metadata_base_with_unique_suffix():
@@ -1493,6 +1494,250 @@ async def test_build_and_submit_student_draft_falls_back_to_stateless_generate_o
 
 
 @pytest.mark.asyncio
+async def test_build_and_submit_student_draft_uses_sglang_native_session_generate():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        if url.endswith("/open_session"):
+            return {"success": True, "session_id": payload["session_id"]}
+        if url.endswith("/generate"):
+            return {"output_ids": [11, 12], "meta_info": {"id": "rid-1", "output_token_logprobs": [(-0.1, 11), (-0.2, 12)]}}
+        raise AssertionError(f"unexpected url {url}")
+
+    class _Channel:
+        def __init__(self):
+            self.submitted = []
+
+        def submit_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            self.submitted.append((req_id, start_step, list(draft_token_ids), list(prefix_ids)))
+            return "handle-native"
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    args = Namespace(
+        tgsopd_step_timeout_ms=10000,
+        tgsopd_native_chunk_paired=True,
+        tgsopd_native_chunk_student_session="sglang-native",
+        tgsopd_native_chunk_session_fallback="stateless",
+    )
+    resolve_native_chunk_paired_config(args, stats)
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+    )
+    ch = _Channel()
+
+    result = await build_and_submit_student_draft(
+        args=args,
+        post_fn=fake_post,
+        ch=ch,
+        stats=stats,
+        student_url=route.url,
+        router_student_url="http://router:30000/generate",
+        student_route=route,
+        student_headers={"X-SMG-Routing-Key": "req-1"},
+        req_id="req-1",
+        start_step=0,
+        prefix_ids=[1, 2],
+        current_draft_len=2,
+        sampling_params={"temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert calls[0] == ("http://worker-a:30000/open_session", {"session_id": "req-1", "capacity_of_str_len": 8192}, None)
+    assert calls[1][0] == "http://worker-a:30000/generate"
+    payload = calls[1][1]
+    assert payload["session_params"] == {"id": "req-1", "replace": False}
+    assert payload["input_ids"] == [1, 2]
+    assert payload["return_logprob"] is True
+    assert result["candidate_token_ids"] == [11, 12]
+    assert result["candidate_logprobs"] == [-0.1, -0.2]
+    assert result["handle"] == "handle-native"
+    assert ch.submitted == [("req-1", 0, [11, 12], [1, 2])]
+    assert stats["student_native_session_last_rid"] == "rid-1"
+    assert stats["student_native_session_opened"] is True
+    assert stats["student_stateful_session_generate_chunks"] == 1
+
+
+@pytest.mark.asyncio
+async def test_build_and_submit_student_draft_appends_sglang_native_session_rid():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        if url.endswith("/generate"):
+            return [{"output_ids": [21], "meta_info": {"id": "rid-2", "output_token_logprobs": [(-0.3, 21)]}}]
+        raise AssertionError(f"unexpected url {url}")
+
+    class _Channel:
+        def submit_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            return "handle-native-append"
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    stats["student_native_session_last_rid"] = "rid-prev"
+    stats["student_native_session_opened"] = True
+    args = Namespace(
+        tgsopd_step_timeout_ms=10000,
+        tgsopd_native_chunk_paired=True,
+        tgsopd_native_chunk_student_session="sglang-native",
+        tgsopd_native_chunk_session_fallback="stateless",
+    )
+    resolve_native_chunk_paired_config(args, stats)
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+    )
+
+    result = await build_and_submit_student_draft(
+        args=args,
+        post_fn=fake_post,
+        ch=_Channel(),
+        stats=stats,
+        student_url=route.url,
+        router_student_url="http://router:30000/generate",
+        student_route=route,
+        student_headers=None,
+        req_id="req-1",
+        start_step=2,
+        prefix_ids=[1, 2, 11, 12],
+        current_draft_len=1,
+        sampling_params={"temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert [call[0] for call in calls] == ["http://worker-a:30000/generate"]
+    payload = calls[0][1]
+    assert payload["session_params"] == {"id": "req-1", "replace": False, "rid": "rid-prev"}
+    assert payload["input_ids"] == [[]]
+    assert result["candidate_token_ids"] == [21]
+    assert stats["student_native_session_last_rid"] == "rid-2"
+
+
+@pytest.mark.asyncio
+async def test_build_and_submit_student_draft_falls_back_to_stateless_on_sglang_native_error():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        if url.endswith("/open_session"):
+            return {"success": True, "session_id": payload["session_id"]}
+        if url.endswith("/close_session"):
+            return {"success": True}
+        if url.endswith("/generate") and "session_params" in payload:
+            raise RuntimeError("native unavailable")
+        if url.endswith("/generate"):
+            return {"output_ids": [31], "meta_info": {"output_token_logprobs": [(-0.4, 31)]}}
+        raise AssertionError(f"unexpected url {url}")
+
+    class _Channel:
+        def submit_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            return "handle-native-fallback"
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    args = Namespace(
+        tgsopd_step_timeout_ms=10000,
+        tgsopd_native_chunk_paired=True,
+        tgsopd_native_chunk_student_session="sglang-native",
+        tgsopd_native_chunk_session_fallback="stateless",
+    )
+    resolve_native_chunk_paired_config(args, stats)
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+    )
+
+    result = await build_and_submit_student_draft(
+        args=args,
+        post_fn=fake_post,
+        ch=_Channel(),
+        stats=stats,
+        student_url=route.url,
+        router_student_url="http://router:30000/generate",
+        student_route=route,
+        student_headers=None,
+        req_id="req-1",
+        start_step=0,
+        prefix_ids=[1, 2],
+        current_draft_len=1,
+        sampling_params={"temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert [call[0] for call in calls] == [
+        "http://worker-a:30000/open_session",
+        "http://worker-a:30000/generate",
+        "http://worker-a:30000/close_session",
+        "http://worker-a:30000/generate",
+    ]
+    assert "session_params" not in calls[-1][1]
+    assert result["candidate_token_ids"] == [31]
+    assert stats["student_stateful_session_generate_errors"] == 1
+    assert stats["student_stateful_session_fallback_chunks"] == 1
+    assert stats["student_stateful_session_fallback_reason"] == "RuntimeError"
+    assert stats["native_chunk_session_fallback_reasons"] == "RuntimeError"
+    assert "student_native_session_last_rid" not in stats
+    assert "student_native_session_opened" not in stats
+
+
+@pytest.mark.asyncio
+async def test_build_and_submit_student_draft_raises_on_fail_fast_sglang_native_error():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        if url.endswith("/open_session"):
+            return {"success": True, "session_id": payload["session_id"]}
+        if url.endswith("/close_session"):
+            return {"success": True}
+        if url.endswith("/generate"):
+            raise RuntimeError("native unavailable")
+        raise AssertionError(f"unexpected url {url}")
+
+    class _Channel:
+        def submit_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            return "handle-native-fail-fast"
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    args = Namespace(
+        tgsopd_step_timeout_ms=10000,
+        tgsopd_native_chunk_paired=True,
+        tgsopd_native_chunk_student_session="sglang-native",
+        tgsopd_native_chunk_session_fallback="fail-fast",
+    )
+    resolve_native_chunk_paired_config(args, stats)
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+    )
+
+    with pytest.raises(RuntimeError, match="native unavailable"):
+        await build_and_submit_student_draft(
+            args=args,
+            post_fn=fake_post,
+            ch=_Channel(),
+            stats=stats,
+            student_url=route.url,
+            router_student_url="http://router:30000/generate",
+            student_route=route,
+            student_headers=None,
+            req_id="req-1",
+            start_step=0,
+            prefix_ids=[1, 2],
+            current_draft_len=1,
+            sampling_params={"temperature": 0.7, "top_p": 1.0, "top_k": -1},
+        )
+
+    assert [call[0] for call in calls] == [
+        "http://worker-a:30000/open_session",
+        "http://worker-a:30000/generate",
+        "http://worker-a:30000/close_session",
+    ]
+    assert stats["student_stateful_session_generate_errors"] == 1
+    assert stats["student_stateful_session_fallback_chunks"] == 1
+
+
+@pytest.mark.asyncio
 async def test_resolve_student_draft_stateful_session_preserves_probe_unavailable_reason_on_fail_fast():
     async def fake_post(url, payload, headers=None):
         return {"available": False, "mode": "phase1_disabled", "reasons": ["missing_api", "disabled"]}
@@ -1738,9 +1983,10 @@ async def test_reset_student_session_after_reject_closes_native_session_for_recr
     stats = init_zmq_draft_stats(draft_len=32)
     stats["native_chunk_reset_on_reject"] = True
     stats["student_native_session_last_rid"] = "req-1:chunk-0"
+    stats["student_native_session_opened"] = True
 
     await reset_student_session_after_reject(
-        args=Namespace(),
+        args=Namespace(tgsopd_native_chunk_paired=True, tgsopd_native_chunk_student_session="sglang-native"),
         post_fn=fake_post,
         stats=stats,
         req_id="req-1",
@@ -1751,6 +1997,7 @@ async def test_reset_student_session_after_reject_closes_native_session_for_recr
     assert calls == [("http://worker-a:30000/close_session", {"session_id": "req-1"}, None)]
     assert stats["student_stateful_session_reset_attempts"] == 1
     assert "student_native_session_last_rid" not in stats
+    assert "student_native_session_opened" not in stats
 
 
 def test_build_student_draft_headers_uses_session_id_for_consistent_hashing():

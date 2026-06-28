@@ -1,5 +1,7 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+from argparse import Namespace
+
 
 def test_build_first_chunk_payload_has_session_id_not_rid():
     from relax.algorithms.tgsopd.sglang_native_session import build_session_draft_payload
@@ -101,3 +103,32 @@ def test_is_native_session_enabled_true_when_env_is_1(monkeypatch):
     from relax.algorithms.tgsopd.sglang_native_session import is_native_session_enabled
 
     assert is_native_session_enabled(None) is True
+
+
+def test_is_native_session_enabled_true_for_native_chunk_sglang_native_args(monkeypatch):
+    monkeypatch.delenv("TGSOPD_NATIVE_SESSION", raising=False)
+
+    from relax.algorithms.tgsopd.sglang_native_session import is_native_session_enabled
+
+    args = Namespace(tgsopd_native_chunk_paired=True, tgsopd_native_chunk_student_session="sglang-native")
+
+    assert is_native_session_enabled(args) is True
+
+
+def test_is_native_session_enabled_false_for_native_chunk_stateful_args(monkeypatch):
+    monkeypatch.delenv("TGSOPD_NATIVE_SESSION", raising=False)
+
+    from relax.algorithms.tgsopd.sglang_native_session import is_native_session_enabled
+
+    args = Namespace(tgsopd_native_chunk_paired=True, tgsopd_native_chunk_student_session="stateful")
+
+    assert is_native_session_enabled(args) is False
+
+
+def test_is_native_session_enabled_respects_explicit_arg(monkeypatch):
+    monkeypatch.setenv("TGSOPD_NATIVE_SESSION", "1")
+
+    from relax.algorithms.tgsopd.sglang_native_session import is_native_session_enabled
+
+    assert is_native_session_enabled(Namespace(tgsopd_native_session=False)) is False
+    assert is_native_session_enabled(Namespace(tgsopd_native_session="true")) is True

@@ -539,13 +539,9 @@ def resolve_native_chunk_paired_config(args: Namespace, stats: dict[str, Any]) -
         if requested_session == "stateful":
             setattr(args, "tgsopd_zmq_draft_stateful_session", True)
         elif requested_session == "sglang-native":
-            effective_session = "stateful"
-            setattr(args, "tgsopd_zmq_draft_stateful_session", True)
-            _add_native_chunk_fallback_reason(stats, "sglang_native_unsupported")
-            logger.warning(
-                "[TGSOPD][zmq-draft] native chunk sglang-native student session is not implemented; "
-                "falling back to stateful session path"
-            )
+            effective_session = "sglang-native"
+            setattr(args, "tgsopd_native_session", True)
+            setattr(args, "tgsopd_zmq_draft_stateful_session", False)
 
     stats["native_chunk_paired_enabled"] = enabled
     stats["native_chunk_student_session"] = requested_session
@@ -1331,6 +1327,7 @@ async def reset_student_session_after_reject(
                     raise
             finally:
                 stats.pop("student_native_session_last_rid", None)
+                stats.pop("student_native_session_opened", None)
 
 
 async def build_and_submit_student_draft(
@@ -1357,54 +1354,107 @@ async def build_and_submit_student_draft(
 
     _native_session = is_native_session_enabled(args)
     if _native_session:
+        from relax.algorithms.tgsopd.sglang_native_session import close_native_session, open_native_session
         from relax.algorithms.tgsopd.sglang_native_session import normalize_generate_response as normalize_native_session_generate_response
 
         _last_rid = stats.get("student_native_session_last_rid")
         is_first_chunk = _last_rid is None
-        if is_first_chunk:
-            from relax.algorithms.tgsopd.sglang_native_session import open_native_session
-
-            await open_native_session(
-                student_url.rstrip("/generate").rstrip("/"),
-                post_fn,
+        native_recorded = False
+        opened_this_chunk = False
+        try:
+            if is_first_chunk:
+                await open_native_session(
+                    student_url.rsplit("/generate", 1)[0] if "/generate" in student_url else student_url,
+                    post_fn,
+                    session_id=req_id,
+                )
+                stats["student_native_session_opened"] = True
+                opened_this_chunk = True
+            # Use consistent chunk RID for tracking across chunks.
+            # First chunk is a new root; append chunks link to the previous chunk's RID.
+            chunk_rid = f"{req_id}:chunk-{int(time.perf_counter() * 1e6)}"
+            draft_rid = chunk_rid
+            draft_payload = build_student_draft_payload(
+                prefix_ids=prefix_ids,
+                current_draft_len=current_draft_len,
+                sampling_params=sampling_params,
+                return_logprob=True,
+                rid=chunk_rid,
+                use_native_session=True,
                 session_id=req_id,
+                last_session_rid=_last_rid,
             )
-        # Use consistent chunk RID for tracking across chunks.
-        # First chunk is a new root; append chunks link to the previous chunk's RID.
-        chunk_rid = f"{req_id}:chunk-{int(time.perf_counter() * 1e6)}"
-        draft_rid = chunk_rid
-        draft_payload = build_student_draft_payload(
-            prefix_ids=prefix_ids,
-            current_draft_len=current_draft_len,
-            sampling_params=sampling_params,
-            return_logprob=True,
-            rid=chunk_rid,
-            use_native_session=True,
-            session_id=req_id,
-            last_session_rid=_last_rid,
-        )
-        record_student_request_metadata(stats, student_headers, draft_rid)
-        record_student_route(stats, student_route)
-        student_start = time.perf_counter()
-        student_submit_start_ms = student_start * 1000.0
-        student_response = await post_student_draft_generate(
-            args,
-            post_fn,
-            stats,
-            student_url,
-            draft_payload,
-            student_headers,
-            req_id,
-            start_step,
-            int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
-            fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
-            route_mode=student_route.mode,
-        )
-        # Track the actual response RID for next append; SGLang adds a _0 suffix
-        # when the append sentinel uses batched empty input_ids.
-        student_response = normalize_native_session_generate_response(student_response)
-        stats["student_native_session_last_rid"] = (student_response.get("meta_info") or {}).get("id") or chunk_rid
-        student_submit_end_ms = time.perf_counter() * 1000.0
+            record_student_request_metadata(stats, student_headers, draft_rid)
+            record_student_route(stats, student_route)
+            native_recorded = True
+            student_start = time.perf_counter()
+            student_submit_start_ms = student_start * 1000.0
+            student_response = await post_student_draft_generate(
+                args,
+                post_fn,
+                stats,
+                student_url,
+                draft_payload,
+                student_headers,
+                req_id,
+                start_step,
+                int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
+                fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
+                route_mode=student_route.mode,
+            )
+            # Track the actual response RID for next append; SGLang adds a _0 suffix
+            # when the append sentinel uses batched empty input_ids.
+            student_response = normalize_native_session_generate_response(student_response)
+            stats["student_native_session_last_rid"] = (student_response.get("meta_info") or {}).get("id") or chunk_rid
+            stats["student_stateful_session_generate_chunks"] += 1
+            student_submit_end_ms = time.perf_counter() * 1000.0
+        except Exception as exc:
+            stats["student_stateful_session_generate_errors"] += 1
+            stats["student_stateful_session_fallback_chunks"] += 1
+            stats["student_stateful_session_fallback_reason"] = type(exc).__name__
+            _add_native_chunk_fallback_reason(stats, type(exc).__name__)
+            logger.warning("[TGSOPD][zmq-draft] native session generate failed for req=%s: %s", req_id, exc)
+            stats.pop("student_native_session_last_rid", None)
+            if opened_this_chunk:
+                try:
+                    await close_native_session(
+                        student_url.rsplit("/generate", 1)[0] if "/generate" in student_url else student_url,
+                        post_fn,
+                        session_id=req_id,
+                    )
+                except Exception:
+                    pass
+                finally:
+                    stats.pop("student_native_session_opened", None)
+            if is_native_chunk_fail_fast_session_fallback(stats):
+                raise
+            draft_rid = build_student_draft_rid(req_id, start_step, attempt=rid_attempt)
+            draft_payload = build_student_draft_payload(
+                prefix_ids=prefix_ids,
+                current_draft_len=current_draft_len,
+                sampling_params=sampling_params,
+                return_logprob=True,
+                rid=draft_rid,
+            )
+            if not native_recorded:
+                record_student_request_metadata(stats, student_headers, draft_rid)
+                record_student_route(stats, student_route)
+            student_start = time.perf_counter()
+            student_submit_start_ms = student_start * 1000.0
+            student_response = await post_student_draft_generate(
+                args,
+                post_fn,
+                stats,
+                student_url,
+                draft_payload,
+                student_headers,
+                req_id,
+                start_step,
+                int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
+                fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
+                route_mode=student_route.mode,
+            )
+            student_submit_end_ms = time.perf_counter() * 1000.0
     else:
         draft_rid = build_student_draft_rid(req_id, start_step, attempt=rid_attempt)
         draft_payload = build_student_draft_payload(
@@ -1977,7 +2027,7 @@ async def generate_zmq_draft_verify_tgsopd(
                 stats["student_stateful_session_close_errors"] += 1
                 logger.warning("[TGSOPD][zmq-draft] stateful session close failed for req=%s: %s", req_id, exc)
         # Phase 1B: close native session
-        if stats.get("student_native_session_last_rid") is not None:
+        if stats.get("student_native_session_opened") or stats.get("student_native_session_last_rid") is not None:
             from relax.algorithms.tgsopd.sglang_native_session import close_native_session
 
             await close_native_session(
@@ -1985,6 +2035,8 @@ async def generate_zmq_draft_verify_tgsopd(
                 post,
                 session_id=req_id,
             )
+            stats.pop("student_native_session_opened", None)
+            stats.pop("student_native_session_last_rid", None)
         try:
             ch.notify_eos(req_id)
         finally:

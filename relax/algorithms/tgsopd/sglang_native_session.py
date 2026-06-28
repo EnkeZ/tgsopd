@@ -148,5 +148,19 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _flag_value(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
 def is_native_session_enabled(args: Any) -> bool:
+    if args is not None:
+        explicit = getattr(args, "tgsopd_native_session", None)
+        if explicit is not None:
+            return _flag_value(explicit)
+        if bool(getattr(args, "tgsopd_native_chunk_paired", False)):
+            requested = str(getattr(args, "tgsopd_native_chunk_student_session", "off") or "off")
+            if requested == "sglang-native":
+                return True
     return _env_flag("TGSOPD_NATIVE_SESSION", default=False)
