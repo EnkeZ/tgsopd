@@ -155,6 +155,103 @@ def build_teacher_replay_payload(
     return payload
 
 
+def build_teacher_session_replay_payload(
+    prefix_ids: list[int],
+    draft_token_ids: list[int],
+    top_k: int,
+    *,
+    session_id: str,
+    last_rid: str | None = None,
+    rid: str | None = None,
+    ids_only: bool = True,
+) -> dict[str, Any]:
+    """Build a session-aware teacher replay payload.
+
+    First replay uses the full prefix+draft input and opens the session root.
+    Subsequent replays point ``session_params.rid`` at the previous response and
+    only send the new draft suffix, avoiding repeated large JSON payloads.
+    """
+    is_first = last_rid is None
+    payload = build_teacher_replay_payload(
+        prefix_ids=prefix_ids if is_first else [],
+        draft_token_ids=draft_token_ids,
+        top_k=top_k,
+        ids_only=ids_only,
+    )
+    payload["logprob_start_len"] = max(len(prefix_ids) - 1, 0)
+    # Do not append a sampled teacher token to the session chain: the response
+    # RID must represent exactly prefix+candidate tokens so the next chunk can
+    # append safely. Some SGLang versions may order tied top-K alternatives
+    # differently from max_new_tokens=1 forced replay, so this mode stays opt-in.
+    payload["sampling_params"]["max_new_tokens"] = 0
+    payload["session_params"] = {"id": str(session_id), "replace": False}
+    if last_rid is not None:
+        payload["session_params"]["rid"] = str(last_rid)
+    if rid is not None:
+        payload["rid"] = str(rid)
+    return payload
+
+
+def extract_response_rid(response: dict[str, Any]) -> str | None:
+    return (response.get("meta_info") or {}).get("id")
+
+
+def build_teacher_session_state_for_request(
+    req_id: str,
+    prefix_len: int,
+    draft_len: int,
+    teacher_session_state: dict[str, Any],
+) -> tuple[str, str | None, int, bool]:
+    """Return candidate session state for the next teacher replay.
+
+    Reuse a session only when the new prefix exactly follows the previous
+    prefix+draft chain. Partial reject/recovery changes the next prefix length,
+    so it must start a new session branch from the full prefix. The caller must
+    commit the returned state only after replay succeeds.
+    """
+    generation_key = f"{req_id}:generation"
+    expected_prefix_len = teacher_session_state.get(f"{req_id}:expected_prefix_len")
+    can_append = expected_prefix_len == int(prefix_len)
+    if can_append:
+        generation = int(teacher_session_state.get(generation_key, 0) or 0)
+        session_id = str(teacher_session_state.get(req_id) or f"{req_id}:teacher:{generation}")
+        last_rid = teacher_session_state.get(f"{req_id}:last_rid")
+        reset = False
+    else:
+        previous_generation = teacher_session_state.get(generation_key, -1)
+        generation = int(previous_generation if previous_generation is not None else -1) + 1
+        session_id = f"{req_id}:teacher:{generation}"
+        last_rid = None
+        reset = expected_prefix_len is not None
+    return session_id, last_rid, generation, reset
+
+
+def commit_teacher_session_state_for_request(
+    req_id: str,
+    *,
+    session_id: str,
+    generation: int,
+    prefix_len: int,
+    draft_len: int,
+    response_rid: str,
+    teacher_session_state: dict[str, Any],
+) -> None:
+    teacher_session_state[f"{req_id}:generation"] = int(generation)
+    teacher_session_state[req_id] = str(session_id)
+    teacher_session_state[f"{req_id}:expected_prefix_len"] = int(prefix_len) + int(draft_len)
+    teacher_session_state[f"{req_id}:last_rid"] = str(response_rid)
+
+
+def clear_teacher_session_state(req_id: str, teacher_session_state: dict[str, Any]) -> None:
+    for key in (
+        req_id,
+        f"{req_id}:generation",
+        f"{req_id}:last_rid",
+        f"{req_id}:expected_prefix_len",
+    ):
+        teacher_session_state.pop(key, None)
+
+
 def compute_teacher_json_payload_size(value: Any) -> int:
     if value is None:
         return 0
@@ -162,6 +259,45 @@ def compute_teacher_json_payload_size(value: Any) -> int:
         return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
     except (TypeError, ValueError):
         return 0
+
+
+async def open_teacher_native_session(
+    client: httpx.AsyncClient,
+    teacher_url: str,
+    *,
+    session_id: str,
+    capacity_of_str_len: int = 8192,
+) -> None:
+    response = await client.post(
+        teacher_url.rstrip("/") + "/open_session",
+        json={"session_id": str(session_id), "capacity_of_str_len": int(capacity_of_str_len)},
+    )
+    response.raise_for_status()
+
+
+async def close_teacher_native_session(
+    client: httpx.AsyncClient,
+    teacher_url: str,
+    *,
+    session_id: str,
+) -> None:
+    try:
+        response = await client.post(teacher_url.rstrip("/") + "/close_session", json={"session_id": str(session_id)})
+        response.raise_for_status()
+    except Exception:
+        pass
+
+
+async def clear_teacher_native_session_state(
+    req_id: str,
+    teacher_session_state: dict[str, Any],
+    client: httpx.AsyncClient | None = None,
+    teacher_url: str | None = None,
+) -> None:
+    session_id = teacher_session_state.get(req_id)
+    if client is not None and teacher_url is not None and session_id:
+        await close_teacher_native_session(client, teacher_url, session_id=str(session_id))
+    clear_teacher_session_state(req_id, teacher_session_state)
 
 
 async def post_teacher_generate(
@@ -258,6 +394,83 @@ async def forced_replay_topk(
     return topk_rows, logprob_rows, metrics
 
 
+async def session_replay_topk(
+    client: httpx.AsyncClient,
+    teacher_url: str,
+    prefix_ids: list[int],
+    draft_token_ids: list[int],
+    top_k: int,
+    *,
+    session_id: str,
+    last_rid: str | None = None,
+    rid: str | None = None,
+    ids_only: bool = True,
+) -> tuple[list[list[int]], list[list[float]], dict[str, Any]]:
+    payload = build_teacher_session_replay_payload(
+        prefix_ids,
+        draft_token_ids,
+        top_k,
+        session_id=session_id,
+        last_rid=last_rid,
+        rid=rid,
+        ids_only=ids_only,
+    )
+    teacher_payload_bytes = compute_teacher_json_payload_size(payload)
+    teacher_start = time.perf_counter()
+    teacher_retry_count = 0
+    teacher_response_parse_ms = 0.0
+    opened_session = False
+    if last_rid is None:
+        await open_teacher_native_session(client, teacher_url, session_id=session_id)
+        opened_session = True
+    try:
+        while True:
+            try:
+                try:
+                    teacher_response, teacher_response_parse_ms = await post_teacher_generate(
+                        client,
+                        teacher_url.rstrip("/") + "/generate",
+                        payload,
+                        return_parse_ms=True,
+                    )
+                except TypeError as exc:
+                    if "return_parse_ms" not in str(exc):
+                        raise
+                    teacher_response = await post_teacher_generate(client, teacher_url.rstrip("/") + "/generate", payload)
+                    teacher_response_parse_ms = 0.0
+                break
+            except httpx.TransportError:
+                teacher_retry_count += 1
+                if teacher_retry_count > 3:
+                    raise
+                await asyncio.sleep(0.05 * teacher_retry_count)
+        teacher_http_ms = (time.perf_counter() - teacher_start) * 1000.0
+        topk_rows, logprob_rows = extract_topk_rows_from_teacher_response(
+            teacher_response, draft_len=len(draft_token_ids), top_k=top_k
+        )
+        response_rid = extract_response_rid(teacher_response)
+        if response_rid is None:
+            raise RuntimeError("teacher session replay response missing meta_info.id")
+    except Exception:
+        if opened_session:
+            await close_teacher_native_session(client, teacher_url, session_id=session_id)
+        raise
+    metrics: dict[str, Any] = extract_teacher_cache_metrics(teacher_response)
+    metrics.update(extract_teacher_ids_only_metrics(payload, teacher_response))
+    metrics["teacher_http_ms"] = teacher_http_ms
+    metrics["teacher_retry_count"] = teacher_retry_count
+    metrics["teacher_payload_bytes"] = teacher_payload_bytes
+    metrics["teacher_response_bytes"] = compute_teacher_json_payload_size(teacher_response)
+    metrics["teacher_response_parse_ms"] = teacher_response_parse_ms
+    metrics["teacher_forced_replay_input_len"] = len(payload["input_ids"])
+    metrics["teacher_topk_rows"] = len(topk_rows)
+    metrics["teacher_session_enabled"] = True
+    metrics["teacher_session_id"] = str(session_id)
+    metrics["teacher_session_last_rid"] = last_rid
+    metrics["teacher_session_response_rid"] = response_rid
+    return topk_rows, logprob_rows, metrics
+
+
 async def forced_replay_topk_with_consistency_check(
     client: httpx.AsyncClient,
     teacher_url: str,
@@ -304,6 +517,8 @@ async def process_teacher_draft_request(
     ids_only: bool = True,
     consistency_check: bool = False,
     event_queue_size: int | None = None,
+    teacher_session_state: dict[str, Any] | None = None,
+    teacher_session_mode: str = "off",
 ) -> None:
     verifier_start = time.perf_counter()
     verifier_queue_ms = (verifier_start - queued_at) * 1000.0
@@ -320,7 +535,38 @@ async def process_teacher_draft_request(
         flush=True,
     )
     try:
-        if consistency_check:
+        if teacher_session_mode != "off" and teacher_session_state is not None and not consistency_check:
+            session_id, last_rid, generation, reset = build_teacher_session_state_for_request(
+                req_id,
+                prefix_len=len(prefix_ids),
+                draft_len=len(draft_token_ids),
+                teacher_session_state=teacher_session_state,
+            )
+            if reset:
+                await clear_teacher_native_session_state(req_id, teacher_session_state, client, teacher_url)
+            topk_rows, logprob_rows, metrics = await session_replay_topk(
+                client,
+                teacher_url,
+                prefix_ids=prefix_ids,
+                draft_token_ids=draft_token_ids,
+                top_k=top_k,
+                session_id=session_id,
+                last_rid=last_rid,
+                rid=f"{session_id}:verify:{int(start_step)}",
+                ids_only=ids_only,
+            )
+            response_rid = metrics.get("teacher_session_response_rid")
+            commit_teacher_session_state_for_request(
+                req_id,
+                session_id=session_id,
+                generation=generation,
+                prefix_len=len(prefix_ids),
+                draft_len=len(draft_token_ids),
+                response_rid=str(response_rid),
+                teacher_session_state=teacher_session_state,
+            )
+            metrics["teacher_session_reset"] = reset
+        elif consistency_check:
             topk_rows, logprob_rows, metrics = await forced_replay_topk_with_consistency_check(
                 client,
                 teacher_url,
@@ -379,6 +625,7 @@ def main() -> None:
     parser.add_argument("--pullers", type=int, default=None)
     parser.add_argument("--disable-ids-only", action="store_true")
     parser.add_argument("--ids-only-consistency-check", action="store_true")
+    parser.add_argument("--teacher-session-mode", choices=("off", "sglang-native"), default="off")
     args = parser.parse_args()
 
     async def _loop() -> None:
@@ -422,6 +669,7 @@ def main() -> None:
             draft_queue: asyncio.Queue[tuple[str, int, list[int], list[int], bool, float]] = asyncio.Queue(
                 maxsize=exchange_count
             )
+            teacher_session_state: dict[str, str | None] = {}
 
             async def _puller() -> None:
                 while True:
@@ -433,6 +681,7 @@ def main() -> None:
                     )
                     queued_at = time.perf_counter()
                     if is_abort:
+                        await clear_teacher_native_session_state(req_id, teacher_session_state, client, args.teacher_url)
                         print(
                             *build_verifier_draft_event_message(
                                 event="abort",
@@ -475,6 +724,8 @@ def main() -> None:
                             ids_only=not args.disable_ids_only,
                             consistency_check=args.ids_only_consistency_check,
                             event_queue_size=draft_queue.qsize(),
+                            teacher_session_state=teacher_session_state,
+                            teacher_session_mode=args.teacher_session_mode,
                         )
                     finally:
                         draft_queue.task_done()

@@ -39,7 +39,7 @@ def test_zmq_draft_teacher_verifier_auto_launch_is_legacy_only():
     text = RUN_SCRIPT.read_text()
     marker = "relax.algorithms.tgsopd.zmq_draft_teacher_verify"
     marker_index = text.index(marker)
-    guard_window = text[max(0, marker_index - 500) : marker_index]
+    guard_window = text[max(0, marker_index - 700) : marker_index]
 
     assert '[ "${TGSOPD_MODE}" = "legacy-zmq" ]' in guard_window
     assert '[ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ]' in guard_window
@@ -134,6 +134,19 @@ def test_zmq_draft_coalescer_env_is_forwarded_to_train_cli():
     assert "TGSOPD_ZMQ_DRAFT_COALESCE_LANE_KEY" in start_all
     assert '[ -n "${TGSOPD_ZMQ_DRAFT_COALESCE_LANE_KEY:-}" ]' in text
     assert 'TGSOPD_ARGS+=(--tgsopd-zmq-draft-coalesce-lane-key "${TGSOPD_ZMQ_DRAFT_COALESCE_LANE_KEY}")' in text
+
+
+def test_zmq_draft_teacher_session_mode_env_is_forwarded_to_verifier():
+    text = RUN_SCRIPT.read_text()
+    start_all = START_ALL.read_text()
+
+    assert "teacher session verify:" in start_all
+    assert "export TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE" in start_all
+    assert '[ -n "${TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE:-}" ]' in text
+    assert (
+        'TGSOPD_ZMQ_DRAFT_TEACHER_EXTRA_ARGS+=(--teacher-session-mode "${TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE}")'
+        in text
+    )
 
 
 def test_tgsopd_defaults_use_tokenizer_compatible_qwen_models():

@@ -372,6 +372,9 @@ if [ "${TGSOPD_MODE}" = "legacy-zmq" ] \
     if [ "${TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY:-0}" = "1" ]; then
         TGSOPD_ZMQ_DRAFT_TEACHER_EXTRA_ARGS+=(--disable-ids-only)
     fi
+    if [ -n "${TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE:-}" ]; then
+        TGSOPD_ZMQ_DRAFT_TEACHER_EXTRA_ARGS+=(--teacher-session-mode "${TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE}")
+    fi
     pkill -9 -f 'relax.algorithms.tgsopd.zmq_draft_teacher_verify' 2>/dev/null || true
     echo "[auto-launch] ZMQ draft teacher verifier at ${TGSOPD_COORD_ENDPOINT} using http://${TEACHER_HOST}:${TEACHER_PORT}"
     PYTHONPATH="${RELAX_DIR}:${PYTHONPATH:-}" \

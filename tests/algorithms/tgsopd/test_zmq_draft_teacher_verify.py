@@ -6,12 +6,17 @@ from relax.algorithms.tgsopd.zmq_draft_teacher_verify import (
     build_teacher_http_limits_kwargs,
     build_teacher_http_timeout,
     build_teacher_replay_payload,
+    build_teacher_session_replay_payload,
+    build_teacher_session_state_for_request,
+    clear_teacher_session_state,
+    commit_teacher_session_state_for_request,
     build_verifier_draft_event_message,
     build_verifier_startup_message,
     extract_topk_rows_from_teacher_response,
     forced_replay_topk,
     forced_replay_topk_with_consistency_check,
     process_teacher_draft_request,
+    session_replay_topk,
 )
 
 
@@ -150,6 +155,86 @@ def test_build_teacher_replay_payload_handles_empty_prefix():
     assert payload["logprob_start_len"] == 0
 
 
+def test_build_teacher_session_replay_payload_first_chunk_has_session_id_not_rid():
+    payload = build_teacher_session_replay_payload(
+        prefix_ids=[11, 12, 13],
+        draft_token_ids=[21, 22],
+        top_k=3,
+        session_id="sess-1",
+        rid="sess-1:verify-0",
+    )
+
+    assert payload["input_ids"] == [11, 12, 13, 21, 22]
+    assert payload["logprob_start_len"] == 2
+    assert payload["session_params"] == {"id": "sess-1", "replace": False}
+    assert payload["rid"] == "sess-1:verify-0"
+    assert payload["return_input_top_logprobs_token_ids_only"] is True
+
+
+def test_build_teacher_session_replay_payload_append_sends_only_draft_suffix():
+    payload = build_teacher_session_replay_payload(
+        prefix_ids=[11, 12, 13, 21, 22],
+        draft_token_ids=[31, 32],
+        top_k=3,
+        session_id="sess-1",
+        last_rid="sess-1:verify-0_0",
+        rid="sess-1:verify-1",
+    )
+
+    assert payload["input_ids"] == [31, 32]
+    assert payload["logprob_start_len"] == 4
+    assert payload["session_params"] == {"id": "sess-1", "replace": False, "rid": "sess-1:verify-0_0"}
+    assert payload["rid"] == "sess-1:verify-1"
+
+
+def test_build_teacher_session_state_reuses_contiguous_prefix_and_resets_on_gap():
+    state = {}
+
+    session_id, last_rid, generation, reset = build_teacher_session_state_for_request(
+        "req-1", prefix_len=10, draft_len=4, teacher_session_state=state
+    )
+    assert (session_id, last_rid, generation, reset) == ("req-1:teacher:0", None, 0, False)
+    assert state == {}
+    commit_teacher_session_state_for_request(
+        "req-1",
+        session_id=session_id,
+        generation=generation,
+        prefix_len=10,
+        draft_len=4,
+        response_rid="req-1:teacher:0:verify:0",
+        teacher_session_state=state,
+    )
+
+    session_id, last_rid, generation, reset = build_teacher_session_state_for_request(
+        "req-1", prefix_len=14, draft_len=4, teacher_session_state=state
+    )
+    assert (session_id, last_rid, generation, reset) == (
+        "req-1:teacher:0",
+        "req-1:teacher:0:verify:0",
+        0,
+        False,
+    )
+
+    session_id, last_rid, generation, reset = build_teacher_session_state_for_request(
+        "req-1", prefix_len=12, draft_len=4, teacher_session_state=state
+    )
+    assert (session_id, last_rid, generation, reset) == ("req-1:teacher:1", None, 1, True)
+
+
+def test_clear_teacher_session_state_removes_request_keys():
+    state = {
+        "req-1": "sess",
+        "req-1:generation": 0,
+        "req-1:last_rid": "rid",
+        "req-1:expected_prefix_len": 10,
+        "other": "keep",
+    }
+
+    clear_teacher_session_state("req-1", state)
+
+    assert state == {"other": "keep"}
+
+
 def test_compute_teacher_json_payload_size_handles_basic_payload():
     from relax.algorithms.tgsopd.zmq_draft_teacher_verify import compute_teacher_json_payload_size
 
@@ -276,6 +361,50 @@ async def test_forced_replay_topk_records_ids_only_metrics(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_session_replay_topk_sends_session_payload_and_tracks_response_rid(monkeypatch):
+    import relax.algorithms.tgsopd.zmq_draft_teacher_verify as module
+
+    seen_payloads = []
+
+    async def fake_post_teacher_generate(client, url, payload, *, return_parse_ms=False):
+        seen_payloads.append(payload)
+        response = {
+            "meta_info": {
+                "id": "sess-1:verify-1_0",
+                "input_top_logprobs_token_ids": [[101, 102], [201, 202]],
+                "cached_tokens": 7,
+                "prompt_tokens": 9,
+            }
+        }
+        return (response, 1.25) if return_parse_ms else response
+
+    monkeypatch.setattr(module, "post_teacher_generate", fake_post_teacher_generate)
+
+    topk_rows, logprob_rows, metrics = await session_replay_topk(
+        client=object(),
+        teacher_url="http://teacher",
+        prefix_ids=[1, 2, 3, 4, 5],
+        draft_token_ids=[4, 5],
+        top_k=2,
+        session_id="sess-1",
+        last_rid="sess-1:verify-0_0",
+        rid="sess-1:verify-1",
+    )
+
+    assert seen_payloads[0]["input_ids"] == [4, 5]
+    assert seen_payloads[0]["session_params"] == {"id": "sess-1", "replace": False, "rid": "sess-1:verify-0_0"}
+    assert topk_rows == [[101, 102], [201, 202]]
+    assert logprob_rows == [[], []]
+    assert metrics["teacher_session_enabled"] is True
+    assert metrics["teacher_session_id"] == "sess-1"
+    assert metrics["teacher_session_last_rid"] == "sess-1:verify-0_0"
+    assert metrics["teacher_session_response_rid"] == "sess-1:verify-1_0"
+    assert metrics["teacher_forced_replay_input_len"] == 2
+    assert metrics["teacher_payload_bytes"] > 0
+    assert metrics["teacher_response_parse_ms"] == 1.25
+
+
+@pytest.mark.asyncio
 async def test_forced_replay_topk_with_consistency_check_falls_back_on_mismatch(monkeypatch):
     from relax.algorithms.tgsopd import zmq_draft_teacher_verify
 
@@ -329,6 +458,160 @@ async def test_forced_replay_topk_with_consistency_check_keeps_ids_only_on_match
     assert logprob_rows == [[]]
     assert metrics["teacher_ids_only_consistency_checked"] is True
     assert metrics["teacher_ids_only_consistency_match"] is True
+
+
+@pytest.mark.asyncio
+async def test_process_teacher_draft_request_uses_session_replay_when_enabled(monkeypatch):
+    from relax.algorithms.tgsopd import zmq_draft_teacher_verify
+
+    class _Channel:
+        def __init__(self):
+            self.exchanges = []
+
+        def exchange_draft(self, req_id, start_step, topk_rows, logprob_rows, metrics):
+            self.exchanges.append((req_id, start_step, topk_rows, logprob_rows, metrics))
+
+    seen_calls = []
+
+    async def fake_session_replay_topk(client, teacher_url, prefix_ids, draft_token_ids, top_k, **kwargs):
+        seen_calls.append((prefix_ids, draft_token_ids, kwargs))
+        return [[101, 102], [201, 202]], [[], []], {"teacher_session_response_rid": "req-1:teacher:0:verify:4"}
+
+    monkeypatch.setattr(zmq_draft_teacher_verify, "session_replay_topk", fake_session_replay_topk)
+
+    channel = _Channel()
+    state = {}
+    await process_teacher_draft_request(
+        ch=channel,
+        client=object(),
+        teacher_url="http://teacher",
+        req_id="req-1",
+        start_step=4,
+        prefix_ids=[1, 2, 3],
+        draft_token_ids=[11, 22],
+        top_k=2,
+        queued_at=0.0,
+        teacher_session_state=state,
+        teacher_session_mode="sglang-native",
+    )
+
+    assert seen_calls[0][0] == [1, 2, 3]
+    assert seen_calls[0][1] == [11, 22]
+    assert seen_calls[0][2]["session_id"] == "req-1:teacher:0"
+    assert seen_calls[0][2]["last_rid"] is None
+    assert state["req-1"] == "req-1:teacher:0"
+    assert state["req-1:last_rid"] == "req-1:teacher:0:verify:4"
+    assert state["req-1:expected_prefix_len"] == 5
+    assert channel.exchanges[0][2] == [[101, 102], [201, 202]]
+    assert channel.exchanges[0][4]["teacher_session_reset"] is False
+
+
+@pytest.mark.asyncio
+async def test_process_teacher_draft_request_does_not_commit_state_when_session_replay_fails(monkeypatch):
+    from relax.algorithms.tgsopd import zmq_draft_teacher_verify
+
+    class _Channel:
+        def __init__(self):
+            self.exchanges = []
+
+        def exchange_draft(self, req_id, start_step, topk_rows, logprob_rows, metrics):
+            self.exchanges.append((req_id, start_step, topk_rows, logprob_rows, metrics))
+
+    async def fail_session_replay_topk(*args, **kwargs):
+        raise TimeoutError("teacher session replay timed out")
+
+    monkeypatch.setattr(zmq_draft_teacher_verify, "session_replay_topk", fail_session_replay_topk)
+
+    channel = _Channel()
+    state = {}
+    await process_teacher_draft_request(
+        ch=channel,
+        client=object(),
+        teacher_url="http://teacher",
+        req_id="req-1",
+        start_step=4,
+        prefix_ids=[1, 2, 3],
+        draft_token_ids=[11, 22],
+        top_k=2,
+        queued_at=0.0,
+        teacher_session_state=state,
+        teacher_session_mode="sglang-native",
+    )
+
+    assert state == {}
+    assert channel.exchanges[0][2] == []
+    assert "TimeoutError: teacher session replay timed out" in channel.exchanges[0][4]["verifier_error"]
+
+
+@pytest.mark.asyncio
+async def test_session_replay_topk_opens_first_session_once_across_generate_retry(monkeypatch):
+    import httpx
+    import relax.algorithms.tgsopd.zmq_draft_teacher_verify as module
+
+    open_calls = []
+    post_calls = []
+
+    async def fake_open_teacher_native_session(client, teacher_url, *, session_id):
+        open_calls.append((teacher_url, session_id))
+
+    async def fake_post_teacher_generate(client, url, payload, *, return_parse_ms=False):
+        post_calls.append(payload)
+        if len(post_calls) == 1:
+            raise httpx.ConnectError("temporary disconnect")
+        response = {"meta_info": {"id": "sess-1:verify-0_0", "input_top_logprobs_token_ids": [[101], [201]]}}
+        return (response, 0.5) if return_parse_ms else response
+
+    monkeypatch.setattr(module, "open_teacher_native_session", fake_open_teacher_native_session)
+    monkeypatch.setattr(module, "post_teacher_generate", fake_post_teacher_generate)
+
+    topk_rows, _logprob_rows, metrics = await session_replay_topk(
+        client=object(),
+        teacher_url="http://teacher",
+        prefix_ids=[1],
+        draft_token_ids=[11],
+        top_k=1,
+        session_id="sess-1",
+        rid="sess-1:verify-0",
+    )
+
+    assert open_calls == [("http://teacher", "sess-1")]
+    assert len(post_calls) == 2
+    assert topk_rows == [[201]]
+    assert metrics["teacher_retry_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_session_replay_topk_requires_response_rid(monkeypatch):
+    import relax.algorithms.tgsopd.zmq_draft_teacher_verify as module
+
+    close_calls = []
+
+    async def fake_post_teacher_generate(client, url, payload, *, return_parse_ms=False):
+        response = {"meta_info": {"input_top_logprobs_token_ids": [[101], [201]]}}
+        return (response, 0.5) if return_parse_ms else response
+
+    async def fake_close_teacher_native_session(client, teacher_url, *, session_id):
+        close_calls.append((teacher_url, session_id))
+
+    async def fake_open_teacher_native_session(client, teacher_url, *, session_id):
+        pass
+
+    monkeypatch.setattr(module, "post_teacher_generate", fake_post_teacher_generate)
+    monkeypatch.setattr(module, "close_teacher_native_session", fake_close_teacher_native_session)
+    monkeypatch.setattr(module, "open_teacher_native_session", fake_open_teacher_native_session)
+
+    with pytest.raises(RuntimeError, match="response missing meta_info.id"):
+        await session_replay_topk(
+            client=object(),
+            teacher_url="http://teacher",
+            prefix_ids=[1],
+            draft_token_ids=[11],
+            top_k=1,
+            session_id="sess-1",
+            rid="sess-1:verify-1",
+        )
+
+    assert close_calls == [("http://teacher", "sess-1")]
 
 
 @pytest.mark.asyncio
