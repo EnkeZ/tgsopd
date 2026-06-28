@@ -281,6 +281,7 @@ def test_train_profile_sets_long_response_performance_defaults_without_new_profi
     assert 'TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-20000}"' in text
     assert 'TGSOPD_TEACHER_DRAIN_TIMEOUT_S="${TGSOPD_TEACHER_DRAIN_TIMEOUT_S:-180}"' in text
     assert 'OPD_TEACHER_TIMEOUT_S="${OPD_TEACHER_TIMEOUT_S:-900}"' in text
+    assert 'OPD_TEACHER_TIMEOUT_S="${OPD_TEACHER_TIMEOUT_S:-300}"' in text
     assert 'MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-16384}"' in text
     assert 'LOG_PROBS_MAX_TOKENS_PER_GPU="${LOG_PROBS_MAX_TOKENS_PER_GPU:-32768}"' in text
     assert "large-sync" not in text
