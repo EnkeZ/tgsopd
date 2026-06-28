@@ -71,6 +71,9 @@ TGSOPD_RUN_PROFILE=smoke bash examples/tgsopd/start_all.sh
 # 四卡 benchmark：3 学生 + 1 教师，outer-http draft32，默认 6 step，可覆盖 NUM_ROLLOUT
 TGSOPD_RUN_PROFILE=benchmark NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh
 
+# 四卡 native chunk paired fast benchmark：teacher session + ids-only，student session 默认关闭
+TGSOPD_RUN_PROFILE=benchmark TGSOPD_SMOKE_PROFILE=native-chunk-paired-fast NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh
+
 # 四卡 strict per-token benchmark：同一 Qwen3-1.7B / Qwen3-4B 模型组合下的 legacy 对照
 TGSOPD_RUN_PROFILE=benchmark TGSOPD_ZMQ_DRAFT_VERIFY=0 NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh
 
@@ -88,6 +91,8 @@ TGSOPD_RUN_PROFILE=benchmark TGSOPD_ZMQ_DRAFT_VERIFY=0 bash examples/tgsopd/star
 ```
 
 `TGSOPD_RUN_PROFILE=train` 和 `benchmark` 默认都会收敛到当前 draft fast path：`legacy-zmq` + `outer-http draft32` + `consistent_hashing`。区别是正式训练默认稳定优先，不默认启用三项 lifecycle fast path；`benchmark` preset 会显式启用 lifecycle fast path，用于复现历史性能对比。
+
+`TGSOPD_SMOKE_PROFILE=native-chunk-paired-fast` 是 benchmark 下的显式 opt-in preset，会在同一四卡拓扑和 lifecycle fast path 上启用 native chunk paired 推荐组合：`TGSOPD_NATIVE_CHUNK_PAIRED=1`、teacher verifier `--teacher-session-mode sglang-native`、ids-only teacher top-K response（`TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY=0`），并保持 `TGSOPD_NATIVE_CHUNK_STUDENT_SESSION=off`。该 preset 用于复现 teacher session + ids-only 的快速路径，不改变默认 `train` / `benchmark` 行为。
 
 当前 outer-http draft/verify custom generation 只覆盖训练 rollout 路径，依赖训练 sample 的 draft chunk metadata、teacher verifier sidecar 与 ZMQ coordinator 合约；evaluation 侧没有这套 metadata/sidecar contract。因此 fast path profile 默认 `SKIP_ALL_EVAL=1`，不传 `eval-interval` / `eval-prompt-data`，避免误入 eval 后报 `ZMQ draft/verify TGSOPD custom generation does not support evaluation`。如需正式 eval，应先实现 eval fallback 或单独跑非 draft/verify eval。
 
@@ -114,6 +119,17 @@ NUM_ROLLOUT=8 \
 SGLANG_ATTENTION_BACKEND=flashinfer \
 bash examples/tgsopd/start_all.sh
 ```
+
+如需复现 native chunk paired 快速路径，使用显式 preset：
+
+```bash
+TGSOPD_RUN_PROFILE=benchmark \
+TGSOPD_SMOKE_PROFILE=native-chunk-paired-fast \
+NUM_ROLLOUT=8 \
+bash examples/tgsopd/start_all.sh
+```
+
+该 preset 默认启用 teacher `sglang-native` session 与 ids-only teacher top-K response，student native session 仍保持关闭。若当前环境默认 SGLang 不支持 ids-only response，应同时指定 `TEACHER_SGLANG_PYTHONPATH` 指向已带 ids-only patch 的 SGLang Python 树。
 
 `SGLANG_ATTENTION_BACKEND=flashinfer` 会在 smoke preset 中默认设置 `SGLANG_IS_FLASHINFER_AVAILABLE=true` 和 `FLASHINFER_DISABLE_VERSION_CHECK=0`，要求当前 Python 环境的 `flashinfer`、`flashinfer_cubin` 与 `flashinfer_jit_cache` 版本已对齐。若只想跑稳定 baseline，把 backend 改成 `triton` 即可：
 

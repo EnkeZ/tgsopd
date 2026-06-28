@@ -19,6 +19,7 @@
 #   bash examples/tgsopd/start_all.sh                               # 四卡正式训练（2 rollout/student + 1 actor + 1 teacher，no-colocate）
 #   TGSOPD_RUN_PROFILE=smoke bash examples/tgsopd/start_all.sh      # 极速冒烟（1+1 卡、triton、跳过 eval）
 #   TGSOPD_RUN_PROFILE=benchmark NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh  # 四卡 8-step benchmark
+#   TGSOPD_RUN_PROFILE=benchmark TGSOPD_SMOKE_PROFILE=native-chunk-paired-fast bash examples/tgsopd/start_all.sh  # native chunk paired fast preset
 #
 # 覆盖单项配置示例：
 #   SGLANG_ATTENTION_BACKEND=flashinfer bash examples/tgsopd/start_all.sh

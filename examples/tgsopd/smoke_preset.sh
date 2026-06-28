@@ -35,6 +35,15 @@ relax_tgsopd_apply_lifecycle_fast_path_defaults() {
     export TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY="${TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY:-0}"
 }
 
+relax_tgsopd_apply_native_chunk_paired_fast_defaults() {
+    export TGSOPD_NATIVE_CHUNK_PAIRED="${TGSOPD_NATIVE_CHUNK_PAIRED:-1}"
+    export TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE="${TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE:-sglang-native}"
+    export TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY="${TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY:-0}"
+    export TGSOPD_NATIVE_CHUNK_STUDENT_SESSION="${TGSOPD_NATIVE_CHUNK_STUDENT_SESSION:-off}"
+    export TGSOPD_NATIVE_CHUNK_SESSION_FALLBACK="${TGSOPD_NATIVE_CHUNK_SESSION_FALLBACK:-stateless}"
+    export TGSOPD_NATIVE_CHUNK_RESET_ON_REJECT="${TGSOPD_NATIVE_CHUNK_RESET_ON_REJECT:-1}"
+}
+
 relax_tgsopd_apply_backend_defaults() {
     export SGLANG_ATTENTION_BACKEND="${SGLANG_ATTENTION_BACKEND:-triton}"
     if [ "${SGLANG_ATTENTION_BACKEND}" = "flashinfer" ]; then
@@ -139,6 +148,19 @@ relax_tgsopd_apply_smoke_preset() {
         export TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-10000}"
         relax_tgsopd_apply_fast_path_defaults
         relax_tgsopd_apply_lifecycle_fast_path_defaults
+    elif [ "${_smoke_profile}" = "native-chunk-paired-fast" ]; then
+        export NUM_GPUS="${NUM_GPUS:-4}"
+        export STUDENT_GPUS="${STUDENT_GPUS:-3}"
+        export TEACHER_GPU_ID="${TEACHER_GPU_ID:-3}"
+        export MINI_BATCH_SIZE=6
+        export GLOBAL_BATCH_SIZE=6
+        export N_SAMPLES_PER_PROMPT=1
+        export MAX_RESP_LENGTH=256
+        export NUM_ROLLOUT=6
+        export TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-10000}"
+        relax_tgsopd_apply_fast_path_defaults
+        relax_tgsopd_apply_lifecycle_fast_path_defaults
+        relax_tgsopd_apply_native_chunk_paired_fast_defaults
     fi
     export SWANLAB_RUN_SUFFIX="${SWANLAB_RUN_SUFFIX:-smoke}"
     export TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-3000}"
@@ -219,6 +241,7 @@ relax_tgsopd_warn_partial_smoke_env() {
         echo "ERROR: TGSOPD_SMOKE_PROFILE is set (${TGSOPD_SMOKE_PROFILE}) but SMOKE=1 is missing."
         echo "       TGSOPD_SMOKE_PROFILE only takes effect under SMOKE=1; otherwise eval may run and draft/verify will fail."
         echo "       Use: TGSOPD_RUN_PROFILE=benchmark NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh"
+        echo "       Or:  TGSOPD_RUN_PROFILE=benchmark TGSOPD_SMOKE_PROFILE=native-chunk-paired-fast bash examples/tgsopd/start_all.sh"
         return 1
     fi
 

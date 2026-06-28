@@ -490,8 +490,53 @@ def test_start_all_exports_and_prints_native_chunk_paired_controls():
 
 def test_smoke_preset_does_not_default_enable_native_chunk_paired():
     text = SMOKE_PRESET.read_text()
+    fast_path_defaults = _shell_function_block(text, "relax_tgsopd_apply_fast_path_defaults")
+    benchmark_marker = 'elif [ "${_smoke_profile}" = "benchmark" ]; then'
+    benchmark_start = text.index(benchmark_marker)
+    benchmark_end = text.index('elif [ "${_smoke_profile}" = "native-chunk-paired-fast" ]; then', benchmark_start)
+    benchmark = text[benchmark_start:benchmark_end]
 
-    assert "TGSOPD_NATIVE_CHUNK_PAIRED" not in text
+    assert "TGSOPD_NATIVE_CHUNK_PAIRED" not in fast_path_defaults
+    assert "TGSOPD_NATIVE_CHUNK_PAIRED" not in benchmark
+
+
+def test_native_chunk_paired_fast_profile_is_explicit_opt_in():
+    text = SMOKE_PRESET.read_text()
+    defaults = _shell_function_block(text, "relax_tgsopd_apply_native_chunk_paired_fast_defaults")
+    preset = _shell_function_block(text, "relax_tgsopd_apply_smoke_preset")
+
+    assert 'elif [ "${_smoke_profile}" = "native-chunk-paired-fast" ]; then' in preset
+    assert "relax_tgsopd_apply_fast_path_defaults" in preset
+    assert "relax_tgsopd_apply_lifecycle_fast_path_defaults" in preset
+    assert "relax_tgsopd_apply_native_chunk_paired_fast_defaults" in preset
+    assert preset.index("relax_tgsopd_apply_fast_path_defaults") < preset.index(
+        "relax_tgsopd_apply_native_chunk_paired_fast_defaults"
+    )
+    assert 'export TGSOPD_NATIVE_CHUNK_PAIRED="${TGSOPD_NATIVE_CHUNK_PAIRED:-1}"' in defaults
+    assert (
+        'export TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE="${TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE:-sglang-native}"'
+        in defaults
+    )
+    assert 'export TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY="${TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY:-0}"' in defaults
+    assert (
+        'export TGSOPD_NATIVE_CHUNK_STUDENT_SESSION="${TGSOPD_NATIVE_CHUNK_STUDENT_SESSION:-off}"' in defaults
+    )
+    assert (
+        'export TGSOPD_NATIVE_CHUNK_SESSION_FALLBACK="${TGSOPD_NATIVE_CHUNK_SESSION_FALLBACK:-stateless}"'
+        in defaults
+    )
+    assert 'export TGSOPD_NATIVE_CHUNK_RESET_ON_REJECT="${TGSOPD_NATIVE_CHUNK_RESET_ON_REJECT:-1}"' in defaults
+
+
+def test_native_chunk_paired_fast_profile_is_documented():
+    start_all = START_ALL.read_text()
+    readme = (Path(__file__).parents[3] / "examples" / "tgsopd" / "README.md").read_text()
+
+    assert "TGSOPD_SMOKE_PROFILE=native-chunk-paired-fast" in start_all
+    assert "TGSOPD_SMOKE_PROFILE=native-chunk-paired-fast" in readme
+    assert "teacher session + ids-only" in readme
+    assert "student session 默认关闭" in readme
+    assert "TEACHER_SGLANG_PYTHONPATH" in readme
 
 
 def test_smoke_profile_applies_zmq_draft_fast_path_defaults():
