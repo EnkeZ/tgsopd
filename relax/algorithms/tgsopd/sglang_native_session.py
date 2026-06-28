@@ -72,12 +72,14 @@ def build_session_draft_payload(
     draft_len: int,
     sampling_params: dict[str, Any],
     rid: str | None = None,
+    append_input_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     """Build a /generate payload for a session-aware draft chunk.
 
     First chunk: normal prefill with session_params.id (no rid → SGLang creates root).
-    Append chunk: empty input_ids, session_params.rid points to previous req's RID.
-    SGLang's Session.create_req() handles full prefix concatenation.
+    Append chunk: session_params.rid points to previous req's RID and sends a batched
+    empty input_ids sentinel because SGLang's HTTP validation rejects a single-example
+    empty list before Session.create_req() can append from the previous request.
     """
     sp: dict[str, Any] = {
         "max_new_tokens": int(draft_len),
@@ -107,15 +109,23 @@ def build_session_draft_payload(
     if is_first:
         payload["input_ids"] = [int(t) for t in prefix_ids]
     else:
-        payload["input_ids"] = []
+        append_ids = [int(t) for t in (append_input_ids or [])]
+        payload["input_ids"] = append_ids if append_ids else [[]]
 
     return payload
 
 
+def normalize_generate_response(response: dict[str, Any] | list[Any]) -> dict[str, Any]:
+    if isinstance(response, list):
+        return response[0] if response and isinstance(response[0], dict) else {}
+    return response
+
+
 def extract_output_ids_and_logprobs(
-    response: dict[str, Any],
+    response: dict[str, Any] | list[Any],
 ) -> tuple[list[int], list[float]]:
     """Extract output token ids and logprobs from a standard /generate response."""
+    response = normalize_generate_response(response)
     output_ids = response.get("output_ids") or []
     logprobs: list[float] = []
     token_logprobs = (response.get("meta_info") or {}).get("output_token_logprobs") or []

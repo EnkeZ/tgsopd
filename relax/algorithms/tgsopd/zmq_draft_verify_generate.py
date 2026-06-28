@@ -684,6 +684,7 @@ def build_student_draft_payload(
     use_native_session: bool = False,
     session_id: str | None = None,
     last_session_rid: str | None = None,
+    append_input_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     if use_native_session:
         from relax.algorithms.tgsopd.sglang_native_session import build_session_draft_payload as _build_sess
@@ -696,6 +697,7 @@ def build_student_draft_payload(
             draft_len=current_draft_len,
             sampling_params=sampling_params,
             rid=rid,
+            append_input_ids=append_input_ids,
         )
     payload = {
         "input_ids": list(prefix_ids),
@@ -1355,6 +1357,8 @@ async def build_and_submit_student_draft(
 
     _native_session = is_native_session_enabled(args)
     if _native_session:
+        from relax.algorithms.tgsopd.sglang_native_session import normalize_generate_response as normalize_native_session_generate_response
+
         _last_rid = stats.get("student_native_session_last_rid")
         is_first_chunk = _last_rid is None
         if is_first_chunk:
@@ -1396,8 +1400,10 @@ async def build_and_submit_student_draft(
             fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
             route_mode=student_route.mode,
         )
-        # Track this chunk's RID for next append
-        stats["student_native_session_last_rid"] = chunk_rid
+        # Track the actual response RID for next append; SGLang adds a _0 suffix
+        # when the append sentinel uses batched empty input_ids.
+        student_response = normalize_native_session_generate_response(student_response)
+        stats["student_native_session_last_rid"] = (student_response.get("meta_info") or {}).get("id") or chunk_rid
         student_submit_end_ms = time.perf_counter() * 1000.0
     else:
         draft_rid = build_student_draft_rid(req_id, start_step, attempt=rid_attempt)

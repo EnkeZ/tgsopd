@@ -21,6 +21,7 @@ from relax.algorithms.tgsopd.sglang_native_session import (
     build_session_draft_payload,
     close_native_session,
     extract_output_ids_and_logprobs,
+    normalize_generate_response,
     open_native_session,
 )
 from relax.algorithms.tgsopd.stateful_session import (
@@ -304,9 +305,11 @@ async def measure_sglang_native_sequence(
                 draft_len=draft_len,
                 sampling_params=sampling_params,
                 rid=rid,
+                append_input_ids=None,
             )
             start = asyncio.get_running_loop().time()
             response = await post_fn(worker_url.rstrip("/") + "/generate", payload, headers=None)
+            response_obj = normalize_generate_response(response)
             latency_ms = (asyncio.get_running_loop().time() - start) * 1000.0
             output_ids, _logprobs = extract_output_ids_and_logprobs(response)
             chunk_results.append(
@@ -320,11 +323,11 @@ async def measure_sglang_native_sequence(
                     "returned_tokens": len(output_ids),
                     "output_ids": output_ids,
                     "input_tokens": len(current_prefix),
-                    "prompt_tokens": (response.get("meta_info") or {}).get("prompt_tokens"),
-                    "cached_tokens": (response.get("meta_info") or {}).get("cached_tokens"),
+                    "prompt_tokens": (response_obj.get("meta_info") or {}).get("prompt_tokens"),
+                    "cached_tokens": (response_obj.get("meta_info") or {}).get("cached_tokens"),
                 }
             )
-            last_rid = rid
+            last_rid = (response_obj.get("meta_info") or {}).get("id") or rid
             if chunk_index == int(partial_reject_at):
                 reset_count += 1
                 await close_native_session(worker_url, post_fn, session_id=session_id)
