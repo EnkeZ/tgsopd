@@ -44,7 +44,7 @@ class _Lane:
 
 PostFn = Callable[..., Awaitable[Any]]
 
-_STUDENT_DRAFT_COALESCERS: dict[tuple[int, int, int, str], "StudentDraftCoalescer"] = {}
+_STUDENT_DRAFT_COALESCERS: dict[tuple[int, int, int, int, str, str], "StudentDraftCoalescer"] = {}
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
@@ -62,6 +62,13 @@ def _get_int_config(args: Namespace, attr: str, env_name: str, default: int) -> 
         return int(value)
     except (TypeError, ValueError):
         return int(default)
+
+
+def _get_str_config(args: Namespace, attr: str, env_name: str, default: str) -> str:
+    value = getattr(args, attr, None)
+    if value is None:
+        value = os.environ.get(env_name, default)
+    return str(value or default)
 
 
 def is_student_draft_coalescer_enabled(args: Namespace) -> bool:
@@ -84,6 +91,14 @@ def get_student_draft_coalescer(args: Namespace, post_fn: PostFn) -> "StudentDra
     )
     if mode not in {"single", "batch"}:
         raise ValueError(f"Unsupported TGSOPD student draft coalescer mode: {mode}")
+    lane_key_mode = _get_str_config(
+        args,
+        "tgsopd_zmq_draft_coalesce_lane_key",
+        "TGSOPD_ZMQ_DRAFT_COALESCE_LANE_KEY",
+        "routing",
+    )
+    if lane_key_mode not in {"routing", "url"}:
+        raise ValueError(f"Unsupported TGSOPD student draft coalescer lane key mode: {lane_key_mode}")
     window_ms = _get_int_config(
         args,
         "tgsopd_zmq_draft_coalesce_window_ms",
@@ -102,7 +117,7 @@ def get_student_draft_coalescer(args: Namespace, post_fn: PostFn) -> "StudentDra
         "TGSOPD_ZMQ_DRAFT_COALESCE_MAX_INFLIGHT",
         8,
     )
-    key = (id(post_fn), max(0, window_ms), max(1, max_batch_size), max(1, max_inflight), mode)
+    key = (id(post_fn), max(0, window_ms), max(1, max_batch_size), max(1, max_inflight), mode, lane_key_mode)
     coalescer = _STUDENT_DRAFT_COALESCERS.get(key)
     if coalescer is None:
         coalescer = StudentDraftCoalescer(
@@ -111,6 +126,7 @@ def get_student_draft_coalescer(args: Namespace, post_fn: PostFn) -> "StudentDra
             max_batch_size=max_batch_size,
             max_inflight=max_inflight,
             mode=mode,
+            lane_key_mode=lane_key_mode,
         )
         _STUDENT_DRAFT_COALESCERS[key] = coalescer
     return coalescer
@@ -124,6 +140,7 @@ class StudentDraftCoalescer:
         max_batch_size: int,
         max_inflight: int,
         mode: str = "single",
+        lane_key_mode: str = "routing",
     ) -> None:
         self._post_fn = post_fn
         self._window_s = max(0, window_ms) / 1000.0
@@ -131,9 +148,17 @@ class StudentDraftCoalescer:
         self._mode = str(mode or "single")
         if self._mode not in {"single", "batch"}:
             raise ValueError(f"Unsupported TGSOPD student draft coalescer mode: {self._mode}")
+        self._lane_key_mode = str(lane_key_mode or "routing")
+        if self._lane_key_mode not in {"routing", "url"}:
+            raise ValueError(f"Unsupported TGSOPD student draft coalescer lane key mode: {self._lane_key_mode}")
         self._lanes: dict[tuple[str, str | None], _Lane] = {}
         self._lock = asyncio.Lock()
         self._semaphore = asyncio.Semaphore(max(1, max_inflight))
+
+    def _lane_key(self, request: StudentDraftRequest) -> tuple[str, str | None]:
+        if self._lane_key_mode == "url":
+            return (request.url, None)
+        return (request.url, request.routing_key)
 
     async def submit(
         self,
@@ -160,7 +185,7 @@ class StudentDraftCoalescer:
             timeout_ms=timeout_ms,
         )
         pending = _PendingRequest(request=request, future=future)
-        lane_key = (url, routing_key)
+        lane_key = self._lane_key(request)
 
         async with self._lock:
             lane = self._lanes.get(lane_key)
@@ -192,7 +217,9 @@ class StudentDraftCoalescer:
             await self._drop_pending(lane_key, future)
             raise
 
-    async def _drop_pending(self, lane_key: tuple[str, str | None], future: asyncio.Future[StudentDraftResult]) -> None:
+    async def _drop_pending(
+        self, lane_key: tuple[str, str | None], future: asyncio.Future[StudentDraftResult]
+    ) -> None:
         async with self._lock:
             lane = self._lanes.get(lane_key)
             if lane is None:
@@ -240,7 +267,7 @@ class StudentDraftCoalescer:
                 response = await self._post_fn(first_request.url, batched_payload, headers=first_request.headers)
             http_ms = (time.perf_counter() - started_at) * 1000.0
             responses = self._split_batch_response(response, active)
-        except Exception as exc:
+        except Exception:
             await asyncio.gather(*(self._post_one(item, flush_size) for item in active))
             return
         for item, item_response, item_queue_wait_ms in zip(active, responses, queue_wait_ms):
@@ -275,7 +302,9 @@ class StudentDraftCoalescer:
         started_at = time.perf_counter()
         try:
             async with self._semaphore:
-                response = await self._post_fn(pending.request.url, pending.request.payload, headers=pending.request.headers)
+                response = await self._post_fn(
+                    pending.request.url, pending.request.payload, headers=pending.request.headers
+                )
             http_ms = (time.perf_counter() - started_at) * 1000.0
             if not pending.future.cancelled():
                 pending.future.set_result(

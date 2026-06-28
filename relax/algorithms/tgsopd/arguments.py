@@ -137,7 +137,7 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
     group.add_argument(
         "--tgsopd-zmq-draft-adaptive-policy",
         type=str,
-        choices=("accept_ratio", "accepted_per_call"),
+        choices=("accept_ratio", "accepted_per_call", "latency_aware"),
         default="accept_ratio",
         help="Adaptive draft length policy for outer-http ZMQ draft/verify.",
     )
@@ -145,13 +145,19 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         "--tgsopd-zmq-draft-target-accepted-per-call",
         type=int,
         default=28,
-        help="Target accepted tokens per student HTTP call for accepted_per_call adaptive draft policy.",
+        help="Target accepted tokens per student HTTP call for accepted_per_call/latency_aware adaptive draft policy.",
     )
     group.add_argument(
         "--tgsopd-zmq-draft-latency-backoff-ms",
         type=float,
         default=800.0,
-        help="Do not increase draft length in accepted_per_call policy when student HTTP latency exceeds this ms.",
+        help="Do not increase draft length when adaptive student HTTP latency exceeds this hard backoff ms.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-target-latency-ms",
+        type=float,
+        default=0.0,
+        help="Soft per-chunk student HTTP latency target for latency_aware adaptive draft policy; 0 disables it.",
     )
     group.add_argument(
         "--tgsopd-zmq-draft-teacher-url",
@@ -186,6 +192,30 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         ),
     )
     group.add_argument(
+        "--tgsopd-native-chunk-paired",
+        action="store_true",
+        help="Opt-in: enable experimental native chunk paired-decode control-plane plumbing for TGSOPD.",
+    )
+    group.add_argument(
+        "--tgsopd-native-chunk-student-session",
+        type=str,
+        choices=("off", "stateful", "sglang-native"),
+        default="off",
+        help="Student session mode for experimental native chunk paired-decode.",
+    )
+    group.add_argument(
+        "--tgsopd-native-chunk-session-fallback",
+        type=str,
+        choices=("stateless", "fail-fast"),
+        default="stateless",
+        help="Fallback policy when experimental native chunk student session setup fails.",
+    )
+    group.add_argument(
+        "--tgsopd-native-chunk-reset-on-reject",
+        action="store_true",
+        help="Opt-in: reset the experimental native chunk student session after rejected chunks.",
+    )
+    group.add_argument(
         "--tgsopd-zmq-draft-direct-worker",
         action="store_true",
         help=(
@@ -200,6 +230,17 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         help=(
             "Opt-in: use the SGLang TGSOPD Phase 1 stateful session API for student draft calls "
             "after probing a sticky direct worker. Falls back to stateless direct-worker /generate on any failure."
+        ),
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-coalesce-lane-key",
+        type=str,
+        choices=("routing", "url"),
+        default="routing",
+        help=(
+            "Lane key used by the optional student draft coalescer. "
+            "'routing' keeps the existing per routing-key isolation; 'url' batches ready chunks by "
+            "student /generate URL, which enables per-direct-worker ready-queue micro-batching."
         ),
     )
     group.add_argument(

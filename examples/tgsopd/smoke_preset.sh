@@ -50,8 +50,12 @@ relax_tgsopd_apply_train_profile() {
     relax_tgsopd_apply_backend_defaults
     export SMOKE=0
     export NUM_GPUS="${NUM_GPUS:-4}"
-    export STUDENT_GPUS="${STUDENT_GPUS:-3}"
-    export TEACHER_GPU_ID="${TEACHER_GPU_ID:-${STUDENT_GPUS}}"
+    # 正式训练默认 4 卡 no-colocate：rollout/student 2 卡 + actor 1 卡 + teacher 1 卡。
+    export STUDENT_GPUS="${STUDENT_GPUS:-2}"
+    export ACTOR_GPUS="${ACTOR_GPUS:-1}"
+    export ROLLOUT_GPUS="${ROLLOUT_GPUS:-${STUDENT_GPUS}}"
+    export TEACHER_GPU_ID="${TEACHER_GPU_ID:-3}"
+    export TGSOPD_NO_COLOCATE="${TGSOPD_NO_COLOCATE:-1}"
     export MAX_RESP_LENGTH="${MAX_RESP_LENGTH:-7168}"
     export MAX_VAL_RESP_LENGTH="${MAX_VAL_RESP_LENGTH:-31744}"
     export MINI_BATCH_SIZE="${MINI_BATCH_SIZE:-64}"

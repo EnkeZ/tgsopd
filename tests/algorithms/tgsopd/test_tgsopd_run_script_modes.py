@@ -6,6 +6,7 @@ from pathlib import Path
 RUN_SCRIPT = Path(__file__).parents[3] / "examples" / "tgsopd" / "run-qwen3-1p7B-tgsopd-sglang.sh"
 SMOKE_PRESET = Path(__file__).parents[3] / "examples" / "tgsopd" / "smoke_preset.sh"
 START_ALL = Path(__file__).parents[3] / "examples" / "tgsopd" / "start_all.sh"
+LOCAL_ENTRYPOINT = Path(__file__).parents[3] / "scripts" / "entrypoint" / "local.sh"
 
 
 def _legacy_coordinator_branch(text: str) -> str:
@@ -53,6 +54,24 @@ def test_zmq_draft_teacher_verifier_auto_launch_cleans_stale_verifiers_first():
 
     assert "pkill -9 -f 'relax.algorithms.tgsopd.zmq_draft_teacher_verify'" in launch_block
     assert launch_block.index("pkill -9 -f 'relax.algorithms.tgsopd.zmq_draft_teacher_verify'") < marker_index
+
+
+def test_zmq_draft_teacher_verifier_exit_fails_training_launcher_fast():
+    text = RUN_SCRIPT.read_text()
+    verifier_marker = "ZMQ draft teacher verifier watcher PID"
+    verifier_index = text.index(verifier_marker)
+    watcher_block = text[text.rindex("wait", 0, verifier_index) - 200 : verifier_index + 200]
+    sync_submit_start = text.index('if [ "${MODE}" = "sync" ]; then')
+    sync_submit_end = text.index('elif [ "${MODE}" = "async" ]; then', sync_submit_start)
+    sync_submit_block = text[sync_submit_start:sync_submit_end]
+
+    assert 'ps -p "${TEACHER_DRAFT_VERIFIER_PID}" -o stat=' in watcher_block
+    assert "ZMQ draft teacher verifier exited unexpectedly" in watcher_block
+    assert 'kill "$$"' in watcher_block
+    assert '--pull-timeout-ms "${TGSOPD_ZMQ_DRAFT_TEACHER_PULL_TIMEOUT_MS:-5000}"' in text
+    assert '} 2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-${now}.log" &' in sync_submit_block
+    assert 'TRAIN_LAUNCH_PID=$!' in sync_submit_block
+    assert 'wait "${TRAIN_LAUNCH_PID}"' in sync_submit_block
 
 
 def test_legacy_zmq_auto_launch_restarts_stale_coordinator():
@@ -108,6 +127,15 @@ def test_paired_backend_env_is_forwarded_to_train_cli():
     assert 'TGSOPD_ARGS+=(--tgsopd-paired-backend-function-path "${TGSOPD_PAIRED_BACKEND_FUNCTION_PATH}")' in text
 
 
+def test_zmq_draft_coalescer_env_is_forwarded_to_train_cli():
+    text = RUN_SCRIPT.read_text()
+    start_all = START_ALL.read_text()
+
+    assert "TGSOPD_ZMQ_DRAFT_COALESCE_LANE_KEY" in start_all
+    assert '[ -n "${TGSOPD_ZMQ_DRAFT_COALESCE_LANE_KEY:-}" ]' in text
+    assert 'TGSOPD_ARGS+=(--tgsopd-zmq-draft-coalesce-lane-key "${TGSOPD_ZMQ_DRAFT_COALESCE_LANE_KEY}")' in text
+
+
 def test_tgsopd_defaults_use_tokenizer_compatible_qwen_models():
     run_script = RUN_SCRIPT.read_text()
     start_all = START_ALL.read_text()
@@ -127,9 +155,9 @@ def test_benchmark_profile_uses_four_gpu_topology_for_legacy_and_outer_http_comp
     end = text.index("export SWANLAB_RUN_SUFFIX", start)
     benchmark = text[start:end]
 
-    assert "export NUM_GPUS=4" in benchmark
-    assert "export STUDENT_GPUS=3" in benchmark
-    assert "export TEACHER_GPU_ID=3" in benchmark
+    assert 'export NUM_GPUS="${NUM_GPUS:-4}"' in benchmark
+    assert 'export STUDENT_GPUS="${STUDENT_GPUS:-3}"' in benchmark
+    assert 'export TEACHER_GPU_ID="${TEACHER_GPU_ID:-3}"' in benchmark
     assert "export MINI_BATCH_SIZE=6" in benchmark
     assert "export GLOBAL_BATCH_SIZE=6" in benchmark
     assert "export NUM_ROLLOUT=6" in benchmark
@@ -149,8 +177,7 @@ def test_fast_path_defaults_set_phase_a_accepted_per_call_target_to_24():
     fast_path_defaults = _shell_function_block(text, "relax_tgsopd_apply_fast_path_defaults")
 
     assert (
-        'export TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL='
-        '"${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL:-24}"'
+        'export TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL="${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL:-24}"'
     ) in fast_path_defaults
 
 
@@ -233,6 +260,118 @@ def test_run_profile_train_collects_outer_http_fast_path_and_eval_policy():
     assert "TGSOPD_RUN_PROFILE" in start_all
 
 
+def test_train_profile_sets_long_response_performance_defaults_without_new_profiles():
+    text = RUN_SCRIPT.read_text()
+    start_all = START_ALL.read_text()
+
+    assert 'if [ "${TGSOPD_RUN_PROFILE:-train}" = "train" ]; then' in text
+    assert 'TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-20000}"' in text
+    assert 'TGSOPD_TEACHER_DRAIN_TIMEOUT_S="${TGSOPD_TEACHER_DRAIN_TIMEOUT_S:-180}"' in text
+    assert 'OPD_TEACHER_TIMEOUT_S="${OPD_TEACHER_TIMEOUT_S:-900}"' in text
+    assert 'MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-16384}"' in text
+    assert 'LOG_PROBS_MAX_TOKENS_PER_GPU="${LOG_PROBS_MAX_TOKENS_PER_GPU:-32768}"' in text
+    assert "large-sync" not in text
+    assert "large-sync" not in start_all
+
+
+def test_train_profile_defaults_to_four_gpu_noncolocate_topology():
+    text = SMOKE_PRESET.read_text()
+    train_profile = _shell_function_block(text, "relax_tgsopd_apply_train_profile")
+
+    assert 'export NUM_GPUS="${NUM_GPUS:-4}"' in train_profile
+    assert 'export STUDENT_GPUS="${STUDENT_GPUS:-2}"' in train_profile
+    assert 'export ACTOR_GPUS="${ACTOR_GPUS:-1}"' in train_profile
+    assert 'export ROLLOUT_GPUS="${ROLLOUT_GPUS:-${STUDENT_GPUS}}"' in train_profile
+    assert 'export TEACHER_GPU_ID="${TEACHER_GPU_ID:-3}"' in train_profile
+    assert 'export TGSOPD_NO_COLOCATE="${TGSOPD_NO_COLOCATE:-1}"' in train_profile
+
+
+def test_perf_args_are_env_configurable_for_long_response_training():
+    text = RUN_SCRIPT.read_text()
+
+    assert '--micro-batch-size "${MICRO_BATCH_SIZE}"' in text
+    assert '--max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}"' in text
+    assert 'if [ "${TGSOPD_USE_DYNAMIC_BATCH_SIZE}" = "1" ]; then' in text
+    assert 'PERF_ARGS+=(--use-dynamic-batch-size)' in text
+    assert 'PERF_ARGS+=(--log-probs-max-tokens-per-gpu "${LOG_PROBS_MAX_TOKENS_PER_GPU}")' in text
+    assert '--opd-teacher-timeout-s "${OPD_TEACHER_TIMEOUT_S}"' in text
+    assert "--max-tokens-per-gpu 9216" not in text
+
+
+def test_sync_resource_overrides_and_noncolocate_expand_actor_rollout_gpus():
+    text = RUN_SCRIPT.read_text()
+
+    assert 'STUDENT_GPUS="${STUDENT_GPUS:-2}"' in text
+    assert 'ACTOR_GPUS="${ACTOR_GPUS:-1}"' in text
+    assert 'ROLLOUT_GPUS="${ROLLOUT_GPUS:-${STUDENT_GPUS}}"' in text
+    assert 'TGSOPD_NO_COLOCATE="${TGSOPD_NO_COLOCATE:-1}"' in text
+    assert 'if [ -n "${TRAIN_RESOURCE_JSON:-}" ]; then' in text
+    assert '_RESOURCE="${TRAIN_RESOURCE_JSON}"' in text
+    assert '_RESOURCE="{\\"actor\\": [1, ${ACTOR_GPUS}], \\"rollout\\": [1, ${ROLLOUT_GPUS}]}"' in text
+    assert '_RESOURCE=\'{"actor": [1, ${ACTOR_GPUS}], "rollout": [1, ${STUDENT_GPUS}]}\'' not in text
+
+
+def test_async_resource_and_on_policy_defaults_are_env_configurable():
+    text = RUN_SCRIPT.read_text()
+
+    assert 'ASYNC_RESOURCE_JSON="${ASYNC_RESOURCE_JSON:-' in text
+    assert 'MAX_STALENESS="${MAX_STALENESS:-0}"' in text
+    assert 'NUM_ITERS_PER_TRAIN_UPDATE="${NUM_ITERS_PER_TRAIN_UPDATE:-1}"' in text
+    assert 'REF_ACTOR_CONFIG_JSON="${REF_ACTOR_CONFIG_JSON:-' in text
+    assert '--resource "${ASYNC_RESOURCE_JSON}"' in text
+    assert '--max-staleness "${MAX_STALENESS}"' in text
+    assert '--num-iters-per-train-update "${NUM_ITERS_PER_TRAIN_UPDATE}"' in text
+    assert '--ref-actor-config "${REF_ACTOR_CONFIG_JSON}"' in text
+    assert "--max-staleness 2" not in text
+    assert "--num-iters-per-train-update 8" not in text
+
+
+def test_balance_data_is_not_forced_in_async_mode():
+    text = RUN_SCRIPT.read_text()
+    rollout_start = text.index("ROLLOUT_ARGS=(")
+    rollout_end = text.index(")", rollout_start)
+    rollout_array = text[rollout_start:rollout_end]
+
+    assert "--balance-data" not in rollout_array
+    assert 'if [ "${MODE:-sync}" != "async" ] || [ "${TGSOPD_ALLOW_ASYNC_BALANCE_DATA:-0}" = "1" ]; then' in text
+    assert "ROLLOUT_ARGS+=(--balance-data)" in text
+
+
+def test_start_all_uses_profile_scoped_default_log_dir():
+    text = START_ALL.read_text()
+
+    assert 'TGSOPD_LOG_DIR="${TGSOPD_LOG_DIR:-${MODEL_DIR}/logs/tgsopd/${TGSOPD_RUN_PROFILE}}"' in text
+    assert 'SWANLAB_LOGDIR="${SWANLAB_LOGDIR:-${TGSOPD_LOG_DIR}/swanlab}"' in text
+
+
+def test_run_script_uses_profile_scoped_default_log_dir_after_profile_resolution():
+    text = RUN_SCRIPT.read_text()
+
+    profile_index = text.index("relax_tgsopd_apply_run_profile")
+    log_dir_index = text.index('TGSOPD_LOG_DIR="${TGSOPD_LOG_DIR:-/root/logs/tgsopd/${TGSOPD_RUN_PROFILE}}"')
+
+    assert profile_index < log_dir_index
+    assert 'mkdir -p "${TGSOPD_LOG_DIR}"' in text[log_dir_index : log_dir_index + 300]
+    assert 'export TGSOPD_LOG_DIR' in text[log_dir_index : log_dir_index + 300]
+
+
+def test_start_all_prints_and_exports_long_response_training_controls():
+    text = START_ALL.read_text()
+
+    assert "train mode:" in text
+    assert "rollout/student GPU:" in text
+    assert "actor/rollout GPUs:" in text
+    assert "max-tokens-per-gpu:" in text
+    assert "logprobs-max-tokens:" in text
+    assert "opd_teacher=" in text
+    assert "coalescing:" in text
+    assert "manual opt-in only" in text
+    assert "export TGSOPD_STEP_TIMEOUT_MS TGSOPD_TEACHER_DRAIN_TIMEOUT_S OPD_TEACHER_TIMEOUT_S" in text
+    assert "export MODE TGSOPD_NO_COLOCATE" in text
+    assert "export ACTOR_GPUS ROLLOUT_GPUS TRAIN_RESOURCE_JSON ASYNC_RESOURCE_JSON" in text
+    assert "export MICRO_BATCH_SIZE TGSOPD_USE_DYNAMIC_BATCH_SIZE MAX_TOKENS_PER_GPU LOG_PROBS_MAX_TOKENS_PER_GPU" in text
+
+
 def test_legacy_zmq_draft_verify_outer_http_uses_rollout_router_only():
     text = RUN_SCRIPT.read_text()
     branch = _draft_verify_args_branch(text)
@@ -284,6 +423,25 @@ def test_paired_scheduler_env_is_forwarded_to_train_cli():
     assert "TGSOPD_ARGS+=(--tgsopd-paired-scheduler)" in text
 
 
+def test_native_chunk_paired_env_is_forwarded_to_train_cli():
+    text = RUN_SCRIPT.read_text()
+
+    assert 'if [ "${TGSOPD_NATIVE_CHUNK_PAIRED:-0}" = "1" ]; then' in text
+    assert "TGSOPD_ARGS+=(--tgsopd-native-chunk-paired)" in text
+    assert '[ -n "${TGSOPD_NATIVE_CHUNK_STUDENT_SESSION:-}" ]' in text
+    assert (
+        'TGSOPD_ARGS+=(--tgsopd-native-chunk-student-session "${TGSOPD_NATIVE_CHUNK_STUDENT_SESSION}")'
+        in text
+    )
+    assert '[ -n "${TGSOPD_NATIVE_CHUNK_SESSION_FALLBACK:-}" ]' in text
+    assert (
+        'TGSOPD_ARGS+=(--tgsopd-native-chunk-session-fallback "${TGSOPD_NATIVE_CHUNK_SESSION_FALLBACK}")'
+        in text
+    )
+    assert 'if [ "${TGSOPD_NATIVE_CHUNK_RESET_ON_REJECT:-0}" = "1" ]; then' in text
+    assert "TGSOPD_ARGS+=(--tgsopd-native-chunk-reset-on-reject)" in text
+
+
 def test_zmq_draft_one_step_prefetch_env_is_forwarded_to_train_cli():
     text = RUN_SCRIPT.read_text()
     branch = _draft_verify_args_branch(text)
@@ -302,6 +460,26 @@ def test_start_all_exports_stateful_session_env_and_prints_sanity_line():
     ) in text
 
 
+def test_start_all_exports_and_prints_native_chunk_paired_controls():
+    text = START_ALL.read_text()
+
+    assert "native chunk paired:" in text
+    assert "paired=${TGSOPD_NATIVE_CHUNK_PAIRED:-0}" in text
+    assert "student_session=${TGSOPD_NATIVE_CHUNK_STUDENT_SESSION:-off}" in text
+    assert "fallback=${TGSOPD_NATIVE_CHUNK_SESSION_FALLBACK:-stateless}" in text
+    assert "reset_on_reject=${TGSOPD_NATIVE_CHUNK_RESET_ON_REJECT:-0}" in text
+    assert (
+        "export TGSOPD_NATIVE_CHUNK_PAIRED TGSOPD_NATIVE_CHUNK_STUDENT_SESSION "
+        "TGSOPD_NATIVE_CHUNK_SESSION_FALLBACK TGSOPD_NATIVE_CHUNK_RESET_ON_REJECT"
+    ) in text
+
+
+def test_smoke_preset_does_not_default_enable_native_chunk_paired():
+    text = SMOKE_PRESET.read_text()
+
+    assert "TGSOPD_NATIVE_CHUNK_PAIRED" not in text
+
+
 def test_smoke_profile_applies_zmq_draft_fast_path_defaults():
     text = SMOKE_PRESET.read_text()
     block = _shell_function_block(text, "relax_tgsopd_apply_smoke_preset")
@@ -314,11 +492,55 @@ def test_zmq_draft_accepted_per_call_policy_env_is_forwarded_to_train_cli():
     text = RUN_SCRIPT.read_text()
     branch = _draft_verify_args_branch(text)
 
-    assert '[ -n "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-adaptive-policy "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY}")' in branch
-    assert '[ -n "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-target-accepted-per-call "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL}")' in branch
-    assert '[ -n "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-latency-backoff-ms "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS}")' in branch
+    assert (
+        '[ -n "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-adaptive-policy "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY}")'
+        in branch
+    )
+    assert (
+        '[ -n "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-target-accepted-per-call "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL}")'
+        in branch
+    )
+    assert (
+        '[ -n "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-latency-backoff-ms "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS}")'
+        in branch
+    )
 
 
+def test_zmq_draft_latency_aware_policy_env_is_forwarded_to_train_cli():
+    text = RUN_SCRIPT.read_text()
+    branch = _draft_verify_args_branch(text)
+
+    assert (
+        '[ -n "${TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-target-latency-ms "${TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS}")'
+        in branch
+    )
+
+
+def test_start_all_exports_and_prints_latency_aware_chunk_controls():
+    text = START_ALL.read_text()
+
+    assert "adaptive chunk:" in text
+    assert "target_latency_ms=${TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS:-off}" in text
+    assert (
+        "export TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL "
+        "TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS"
+    ) in text
+
+
+def test_sglang_cache_write_patch_env_is_exported_to_ray_workers():
+    start_all = START_ALL.read_text()
+    local_entrypoint = LOCAL_ENTRYPOINT.read_text()
+
+    assert "export TGSOPD_PATCH_SGLANG_CACHE_WRITE" in start_all
+    assert '\\"TGSOPD_PATCH_SGLANG_CACHE_WRITE\\": \\"${TGSOPD_PATCH_SGLANG_CACHE_WRITE:-0}\\"' in local_entrypoint
+
+
+def test_fast_path_defaults_do_not_default_latency_aware_policy():
+    text = SMOKE_PRESET.read_text()
+    fast_path_defaults = _shell_function_block(text, "relax_tgsopd_apply_fast_path_defaults")
+
+    assert 'export TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY="${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-accepted_per_call}"' in fast_path_defaults
+    assert "latency_aware" not in fast_path_defaults
 def test_teacher_sglang_pythonpath_is_isolated_from_ray_runtime():
     text = RUN_SCRIPT.read_text()
     source_marker = 'source "${RELAX_DIR}/scripts/entrypoint/local.sh"'
@@ -377,7 +599,7 @@ def test_run_script_registers_exit_cleanup_for_auto_launched_sidecars():
     cleanup_block = text[cleanup_start:launch_start]
 
     assert cleanup_start < launch_start
-    assert 'trap _relax_tgsopd_cleanup_auto_sidecars EXIT INT TERM' in cleanup_block
+    assert "trap _relax_tgsopd_cleanup_auto_sidecars EXIT INT TERM" in cleanup_block
     assert 'kill "${TEACHER_DRAFT_VERIFIER_PID}"' in cleanup_block
     assert 'kill "${TEACHER_PID}"' in cleanup_block
     assert 'kill "${COORD_PID}"' in cleanup_block

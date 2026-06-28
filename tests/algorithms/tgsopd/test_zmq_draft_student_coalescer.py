@@ -519,3 +519,236 @@ async def test_student_draft_coalescer_batch_mode_skips_cancelled_pending():
 
     assert calls[0]["rid"] == ["req-keep:draft:0"]
     assert kept_result.response == {"rid": "req-keep:draft:0"}
+
+
+@pytest.mark.asyncio
+async def test_student_draft_coalescer_url_lane_batches_different_routing_keys():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append({"url": url, "payload": payload, "headers": headers})
+        return [
+            {"rid": "req-1:draft:0", "text": "a"},
+            {"rid": "req-2:draft:0", "text": "b"},
+        ]
+
+    coalescer = StudentDraftCoalescer(
+        post_fn=fake_post,
+        window_ms=20,
+        max_batch_size=8,
+        max_inflight=4,
+        mode="batch",
+        lane_key_mode="url",
+    )
+
+    results = await asyncio.gather(
+        coalescer.submit(
+            url="http://worker-0/generate",
+            payload={
+                "input_ids": [1, 2],
+                "sampling_params": {"max_new_tokens": 4},
+                "return_logprob": True,
+                "rid": "req-1:draft:0",
+            },
+            headers={"X-SMG-Routing-Key": "session-a"},
+            req_id="req-1",
+            start_step=0,
+        ),
+        coalescer.submit(
+            url="http://worker-0/generate",
+            payload={
+                "input_ids": [3, 4],
+                "sampling_params": {"max_new_tokens": 8},
+                "return_logprob": True,
+                "rid": "req-2:draft:0",
+            },
+            headers={"X-SMG-Routing-Key": "session-b"},
+            req_id="req-2",
+            start_step=0,
+        ),
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["url"] == "http://worker-0/generate"
+    assert calls[0]["payload"]["rid"] == ["req-1:draft:0", "req-2:draft:0"]
+    assert [result.response["text"] for result in results] == ["a", "b"]
+    assert {result.flush_size for result in results} == {2}
+    assert {result.mode for result in results} == {"batch"}
+
+
+@pytest.mark.asyncio
+async def test_student_draft_coalescer_url_lane_keeps_worker_urls_separate():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append({"url": url, "payload": payload})
+        return [{"rid": payload["rid"][0], "url": url}]
+
+    coalescer = StudentDraftCoalescer(
+        post_fn=fake_post,
+        window_ms=20,
+        max_batch_size=8,
+        max_inflight=4,
+        mode="batch",
+        lane_key_mode="url",
+    )
+
+    results = await asyncio.gather(
+        coalescer.submit(
+            url="http://worker-0/generate",
+            payload={
+                "input_ids": [1],
+                "sampling_params": {"max_new_tokens": 4},
+                "return_logprob": True,
+                "rid": "req-1:draft:0",
+            },
+            headers={"X-SMG-Routing-Key": "session-a"},
+            req_id="req-1",
+            start_step=0,
+        ),
+        coalescer.submit(
+            url="http://worker-1/generate",
+            payload={
+                "input_ids": [2],
+                "sampling_params": {"max_new_tokens": 4},
+                "return_logprob": True,
+                "rid": "req-2:draft:0",
+            },
+            headers={"X-SMG-Routing-Key": "session-b"},
+            req_id="req-2",
+            start_step=0,
+        ),
+    )
+
+    assert len(calls) == 2
+    assert {call["url"] for call in calls} == {"http://worker-0/generate", "http://worker-1/generate"}
+    assert [result.flush_size for result in results] == [1, 1]
+    assert [result.response["url"] for result in results] == [
+        "http://worker-0/generate",
+        "http://worker-1/generate",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_student_draft_coalescer_default_routing_lane_still_separates_routing_keys():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append({"payload": payload, "headers": headers})
+        return [{"rid": payload["rid"][0], "routing": headers["X-SMG-Routing-Key"]}]
+
+    coalescer = StudentDraftCoalescer(
+        post_fn=fake_post,
+        window_ms=20,
+        max_batch_size=8,
+        max_inflight=4,
+        mode="batch",
+    )
+
+    results = await asyncio.gather(
+        coalescer.submit(
+            url="http://worker-0/generate",
+            payload={
+                "input_ids": [1],
+                "sampling_params": {"max_new_tokens": 4},
+                "return_logprob": True,
+                "rid": "req-1:draft:0",
+            },
+            headers={"X-SMG-Routing-Key": "session-a"},
+            req_id="req-1",
+            start_step=0,
+        ),
+        coalescer.submit(
+            url="http://worker-0/generate",
+            payload={
+                "input_ids": [2],
+                "sampling_params": {"max_new_tokens": 4},
+                "return_logprob": True,
+                "rid": "req-2:draft:0",
+            },
+            headers={"X-SMG-Routing-Key": "session-b"},
+            req_id="req-2",
+            start_step=0,
+        ),
+    )
+
+    assert len(calls) == 2
+    assert [result.flush_size for result in results] == [1, 1]
+    assert [result.response["routing"] for result in results] == ["session-a", "session-b"]
+
+
+def test_tgsopd_zmq_draft_coalesce_lane_key_cli_flag_defaults_to_routing():
+    import argparse
+
+    from relax.algorithms.tgsopd.arguments import add_tgsopd_arguments
+
+    parser = add_tgsopd_arguments(argparse.ArgumentParser())
+
+    args = parser.parse_args([])
+
+    assert args.tgsopd_zmq_draft_coalesce_lane_key == "routing"
+
+
+def test_tgsopd_zmq_draft_coalesce_lane_key_cli_flag_accepts_url():
+    import argparse
+
+    from relax.algorithms.tgsopd.arguments import add_tgsopd_arguments
+
+    parser = add_tgsopd_arguments(argparse.ArgumentParser())
+
+    args = parser.parse_args(["--tgsopd-zmq-draft-coalesce-lane-key", "url"])
+
+    assert args.tgsopd_zmq_draft_coalesce_lane_key == "url"
+
+
+@pytest.mark.asyncio
+async def test_get_student_draft_coalescer_uses_url_lane_from_args():
+    from argparse import Namespace
+
+    from relax.algorithms.tgsopd.zmq_draft_student_coalescer import get_student_draft_coalescer
+
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append(payload)
+        return [{"rid": rid} for rid in payload["rid"]]
+
+    args = Namespace(
+        tgsopd_zmq_draft_coalesce_mode="batch",
+        tgsopd_zmq_draft_coalesce_window_ms=20,
+        tgsopd_zmq_draft_coalesce_max_batch_size=8,
+        tgsopd_zmq_draft_coalesce_max_inflight=4,
+        tgsopd_zmq_draft_coalesce_lane_key="url",
+    )
+    coalescer = get_student_draft_coalescer(args, fake_post)
+
+    results = await asyncio.gather(
+        coalescer.submit(
+            url="http://worker-0/generate",
+            payload={
+                "input_ids": [1],
+                "sampling_params": {"max_new_tokens": 4},
+                "return_logprob": True,
+                "rid": "req-1:draft:0",
+            },
+            headers={"X-SMG-Routing-Key": "session-a"},
+            req_id="req-1",
+            start_step=0,
+        ),
+        coalescer.submit(
+            url="http://worker-0/generate",
+            payload={
+                "input_ids": [2],
+                "sampling_params": {"max_new_tokens": 4},
+                "return_logprob": True,
+                "rid": "req-2:draft:0",
+            },
+            headers={"X-SMG-Routing-Key": "session-b"},
+            req_id="req-2",
+            start_step=0,
+        ),
+    )
+
+    assert len(calls) == 1
+    assert calls[0]["rid"] == ["req-1:draft:0", "req-2:draft:0"]
+    assert [result.response["rid"] for result in results] == ["req-1:draft:0", "req-2:draft:0"]

@@ -19,6 +19,7 @@ from relax.algorithms.tgsopd.channel import (
     DraftTopKPayload,
     StudentChannel,
     TeacherChannel,
+    TGSOPDDraftAbortedError,
     _packb,
     decode_msg,
     encode_abort,
@@ -43,9 +44,11 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     build_student_draft_payload,
     build_student_draft_rid,
     compute_accept_prefix_len,
+    compute_latency_aware_draft_signals,
     extract_candidate_logprobs,
     extract_sglang_cache_metrics,
     finalize_zmq_draft_stats,
+    format_tgsopd_attribution_log_fields,
     generate_zmq_draft_verify_tgsopd,
     init_zmq_draft_stats,
     is_student_draft_direct_worker_enabled,
@@ -53,11 +56,13 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     record_student_request_metadata,
     record_zmq_draft_chunk,
     record_zmq_draft_latency,
+    resolve_native_chunk_paired_config,
     resolve_student_draft_generate_route,
     resolve_student_draft_generate_url,
     resolve_student_draft_stateful_session,
     resolve_zmq_adaptive_draft_policy,
     resolve_zmq_adaptive_draft_strategy,
+    resolve_zmq_latency_aware_draft_config,
     select_recovery_token,
     select_sticky_worker_url,
     update_adaptive_draft_len,
@@ -155,6 +160,8 @@ def test_teacher_channel_decodes_student_draft_reply():
 
 def test_teacher_channel_exchanges_draft_without_waiting_for_student_draft_reply():
     channel = TeacherChannel("tcp://127.0.0.1:1", worker_id="test-teacher")
+    channel._ctx = object()
+    channel._sock = object()
     sent = []
 
     class _Slot:
@@ -411,7 +418,7 @@ def test_teacher_channel_pull_student_draft_consumes_late_unmatched_reply_before
     assert sent == []
 
 
-def test_student_channel_exchange_draft_consumes_early_unmatched_abort_before_send():
+def test_student_channel_exchange_draft_raises_on_early_unmatched_abort_before_send():
     channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker")
     sent = []
 
@@ -426,10 +433,23 @@ def test_student_channel_exchange_draft_consumes_early_unmatched_abort_before_se
 
     assert channel._buffer_unmatched_reply({"t": "ABORT", "r": "req-aborted"}) is True
 
-    result = channel.exchange_draft("req-aborted", 0, [11, 22], prefix_ids=[1, 2, 3])
+    with pytest.raises(TGSOPDDraftAbortedError, match="req-aborted"):
+        channel.exchange_draft("req-aborted", 0, [11, 22], prefix_ids=[1, 2, 3])
 
-    assert result == DraftTopKPayload(top_k_ids_rows=[], top_k_log_probs_rows=[], metrics={})
     assert sent == []
+
+
+def test_student_channel_wait_draft_raises_on_abort_reply():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker")
+    handle = DraftSubmitHandle(req_id="req-aborted", start_step=4, key=("req-aborted", MSG_DRAFT_TOPK, 4), slot=object())
+
+    def fake_wait_slot(key, slot, req_id=None):
+        return {"t": "ABORT", "r": "req-aborted"}
+
+    channel._wait_slot = fake_wait_slot
+
+    with pytest.raises(TGSOPDDraftAbortedError, match="req-aborted"):
+        channel.wait_draft(handle)
 
 
 def test_student_channel_wait_slot_consumes_abort_buffered_after_slot_registration():
@@ -824,6 +844,7 @@ async def test_forced_replay_topk_uses_local_http_client(monkeypatch):
 class _TimeoutThenDraftChannel:
     def __init__(self):
         self.calls = 0
+        self.worker_id = "timeout-worker"
 
     def pull_student_draft(self):
         self.calls += 1
@@ -839,6 +860,17 @@ def test_pull_student_draft_with_retry_keeps_waiting_after_timeout():
 
     assert result == ("req-1", 4, [1, 2, 3], [11, 22], False)
     assert channel.calls == 2
+
+
+def test_pull_student_draft_with_retry_logs_timeout(capsys):
+    channel = _TimeoutThenDraftChannel()
+
+    result = pull_student_draft_with_retry(channel, retry_sleep_s=0.0, log_timeout=True)
+
+    captured = capsys.readouterr()
+    assert result == ("req-1", 4, [1, 2, 3], [11, 22], False)
+    assert "event=pull_timeout" in captured.out
+    assert "worker=timeout-worker" in captured.out
 
 
 def test_extract_topk_rows_from_teacher_response_uses_last_draft_positions():
@@ -882,6 +914,77 @@ def test_student_draft_direct_worker_is_disabled_by_default():
 
     assert is_student_draft_direct_worker_enabled(args) is False
     assert resolve_student_draft_generate_url(args) == "http://127.0.0.1:30000/generate"
+
+
+def test_resolve_native_chunk_paired_config_defaults_do_not_force_existing_path():
+    stats = init_zmq_draft_stats(draft_len=32)
+
+    config = resolve_native_chunk_paired_config(Namespace(), stats)
+
+    assert config["enabled"] is False
+    assert config["student_session"] == "off"
+    assert config["session_fallback"] == "stateless"
+    assert config["reset_on_reject"] is False
+    assert config["direct_worker_forced"] is False
+    assert stats["native_chunk_paired_enabled"] is False
+    assert stats["native_chunk_direct_worker_forced"] is False
+    assert stats["native_chunk_session_fallback_chunks"] == 0
+    assert stats["native_chunk_session_fallback_reasons"] == ""
+
+
+def test_resolve_native_chunk_paired_config_stateful_forces_direct_worker_and_legacy_stateful():
+    stats = init_zmq_draft_stats(draft_len=32)
+    args = Namespace(
+        tgsopd_native_chunk_paired=True,
+        tgsopd_native_chunk_student_session="stateful",
+        tgsopd_native_chunk_session_fallback="fail-fast",
+        tgsopd_native_chunk_reset_on_reject=True,
+        tgsopd_zmq_draft_direct_worker=False,
+        tgsopd_zmq_draft_stateful_session=False,
+    )
+
+    config = resolve_native_chunk_paired_config(args, stats)
+
+    assert config["enabled"] is True
+    assert config["student_session"] == "stateful"
+    assert config["session_fallback"] == "fail-fast"
+    assert config["reset_on_reject"] is True
+    assert config["direct_worker_forced"] is True
+    assert args.tgsopd_zmq_draft_direct_worker is True
+    assert args.tgsopd_zmq_draft_stateful_session is True
+    assert stats["native_chunk_paired_enabled"] is True
+    assert stats["native_chunk_student_session"] == "stateful"
+    assert stats["native_chunk_session_fallback"] == "fail-fast"
+    assert stats["native_chunk_reset_on_reject"] is True
+    assert stats["native_chunk_direct_worker_forced"] is True
+
+
+def test_resolve_native_chunk_paired_config_sglang_native_records_fallback_to_stateful():
+    stats = init_zmq_draft_stats(draft_len=32)
+    args = Namespace(
+        tgsopd_native_chunk_paired=True,
+        tgsopd_native_chunk_student_session="sglang-native",
+        tgsopd_native_chunk_session_fallback="stateless",
+        tgsopd_native_chunk_reset_on_reject=False,
+    )
+
+    config = resolve_native_chunk_paired_config(args, stats)
+
+    assert config["student_session"] == "stateful"
+    assert config["requested_student_session"] == "sglang-native"
+    assert args.tgsopd_zmq_draft_direct_worker is True
+    assert args.tgsopd_zmq_draft_stateful_session is True
+    assert stats["native_chunk_student_session"] == "sglang-native"
+    assert stats["native_chunk_effective_student_session"] == "stateful"
+    assert stats["native_chunk_session_fallback_reasons"] == "sglang_native_unsupported"
+
+
+def test_build_zmq_draft_verify_req_id_uses_metadata_base_with_unique_suffix():
+    sample = Sample(metadata={"tgsopd_req_id": "req-base"})
+
+    req_id = zmq_draft_verify_generate.build_zmq_draft_verify_req_id(sample)
+
+    assert req_id.startswith("req-base:zmq-draft:")
 
 
 @pytest.mark.asyncio
@@ -978,6 +1081,112 @@ async def test_resolve_student_draft_generate_route_falls_back_to_router_on_empt
     assert route.mode == "router_fallback"
     assert route.fallback_reason == "empty_workers"
     assert stats["student_direct_worker_empty_discovery"] == 1
+
+
+@pytest.mark.asyncio
+async def test_resolve_student_draft_generate_route_raises_on_native_chunk_discovery_error():
+    async def fake_get(url):
+        raise RuntimeError("router unavailable")
+
+    args = Namespace(
+        sglang_router_ip="127.0.0.1",
+        sglang_router_port=30000,
+        use_slime_router=True,
+        tgsopd_zmq_draft_direct_worker=True,
+    )
+    stats = init_zmq_draft_stats(draft_len=32)
+    stats["native_chunk_paired_enabled"] = True
+
+    with pytest.raises(RuntimeError, match="requires direct worker discovery"):
+        await resolve_student_draft_generate_route(args, "req-1", fake_get, stats=stats)
+
+    assert stats["student_direct_worker_discovery_attempts"] == 1
+    assert stats["student_direct_worker_discovery_errors"] == 1
+    assert stats["native_chunk_session_fallback_reasons"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_resolve_student_draft_generate_route_raises_on_native_chunk_empty_workers():
+    async def fake_get(url):
+        return {"urls": []}
+
+    args = Namespace(
+        sglang_router_ip="127.0.0.1",
+        sglang_router_port=30000,
+        use_slime_router=True,
+        tgsopd_zmq_draft_direct_worker=True,
+    )
+    stats = init_zmq_draft_stats(draft_len=32)
+    stats["native_chunk_paired_enabled"] = True
+
+    with pytest.raises(RuntimeError, match="requires at least one direct worker"):
+        await resolve_student_draft_generate_route(args, "req-1", fake_get, stats=stats)
+
+    assert stats["student_direct_worker_empty_discovery"] == 1
+    assert stats["native_chunk_session_fallback_reasons"] == "empty_workers"
+
+
+@pytest.mark.asyncio
+async def test_post_student_draft_generate_does_not_router_fallback_for_native_chunk_direct_post_error():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append(url)
+        raise RuntimeError("direct worker unavailable")
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    stats["native_chunk_paired_enabled"] = True
+
+    with pytest.raises(RuntimeError, match="direct worker unavailable"):
+        await zmq_draft_verify_generate.post_student_draft_generate(
+            Namespace(tgsopd_step_timeout_ms=10000),
+            fake_post,
+            stats,
+            "http://worker-a:30000/generate",
+            {"input_ids": [1], "sampling_params": {}},
+            None,
+            "req-1",
+            0,
+            10000,
+            fallback_url="http://router:30000/generate",
+            route_mode="direct_worker",
+        )
+
+    assert calls == ["http://worker-a:30000/generate"]
+    assert stats["student_direct_worker_post_errors"] == 1
+    assert stats["student_direct_worker_fallback_posts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_post_student_draft_generate_keeps_legacy_router_fallback_for_direct_post_error():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append(url)
+        if url == "http://router:30000/generate":
+            return {"output_ids": [21], "meta_info": {}}
+        raise RuntimeError("direct worker unavailable")
+
+    stats = init_zmq_draft_stats(draft_len=32)
+
+    result = await zmq_draft_verify_generate.post_student_draft_generate(
+        Namespace(tgsopd_step_timeout_ms=10000),
+        fake_post,
+        stats,
+        "http://worker-a:30000/generate",
+        {"input_ids": [1], "sampling_params": {}},
+        None,
+        "req-1",
+        0,
+        10000,
+        fallback_url="http://router:30000/generate",
+        route_mode="direct_worker",
+    )
+
+    assert result == {"output_ids": [21], "meta_info": {}}
+    assert calls == ["http://worker-a:30000/generate", "http://router:30000/generate"]
+    assert stats["student_direct_worker_post_errors"] == 1
+    assert stats["student_direct_worker_fallback_posts"] == 1
 
 
 @pytest.mark.asyncio
@@ -1282,6 +1491,125 @@ async def test_build_and_submit_student_draft_falls_back_to_stateless_generate_o
     assert stats["student_direct_worker_fallback_posts"] == 0
 
 
+@pytest.mark.asyncio
+async def test_resolve_student_draft_stateful_session_preserves_probe_unavailable_reason_on_fail_fast():
+    async def fake_post(url, payload, headers=None):
+        return {"available": False, "mode": "phase1_disabled", "reasons": ["missing_api", "disabled"]}
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    resolve_native_chunk_paired_config(
+        Namespace(
+            tgsopd_native_chunk_paired=True,
+            tgsopd_native_chunk_student_session="stateful",
+            tgsopd_native_chunk_session_fallback="fail-fast",
+        ),
+        stats,
+    )
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+    )
+
+    with pytest.raises(RuntimeError, match="missing_api,disabled"):
+        await resolve_student_draft_stateful_session(
+            Namespace(tgsopd_zmq_draft_stateful_session=True),
+            route,
+            "req-1",
+            fake_post,
+            stats,
+        )
+
+    assert stats["student_stateful_session_probe_errors"] == 1
+    assert stats["student_stateful_session_fallback_reason"] == "missing_api,disabled"
+    assert stats["native_chunk_session_fallback_reasons"] == "missing_api,disabled"
+
+
+@pytest.mark.asyncio
+async def test_resolve_student_draft_stateful_session_raises_on_native_chunk_fail_fast_create_error():
+    async def fake_post(url, payload, headers=None):
+        if url.endswith("/tgsopd/direct_worker/probe"):
+            return {"available": True, "mode": "phase1_session", "reasons": []}
+        raise RuntimeError("create failed")
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    resolve_native_chunk_paired_config(
+        Namespace(
+            tgsopd_native_chunk_paired=True,
+            tgsopd_native_chunk_student_session="stateful",
+            tgsopd_native_chunk_session_fallback="fail-fast",
+        ),
+        stats,
+    )
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+    )
+
+    with pytest.raises(RuntimeError, match="create failed"):
+        await resolve_student_draft_stateful_session(
+            Namespace(tgsopd_zmq_draft_stateful_session=True),
+            route,
+            "req-1",
+            fake_post,
+            stats,
+        )
+
+    assert stats["student_stateful_session_create_errors"] == 1
+    assert stats["student_stateful_session_fallback_reason"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_build_and_submit_student_draft_raises_on_native_chunk_fail_fast_session_generate_error():
+    async def fake_post(url, payload, headers=None):
+        if url.endswith("/tgsopd_session_generate"):
+            raise RuntimeError("session unavailable")
+        raise AssertionError("fail-fast should not fall back to stateless /generate")
+
+    class _Channel:
+        def submit_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            return "handle-2"
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    resolve_native_chunk_paired_config(
+        Namespace(
+            tgsopd_native_chunk_paired=True,
+            tgsopd_native_chunk_student_session="stateful",
+            tgsopd_native_chunk_session_fallback="fail-fast",
+        ),
+        stats,
+    )
+    route = StudentDraftGenerateRoute(
+        url="http://worker-a:30000/generate",
+        mode="direct_worker",
+        worker_url="http://worker-a:30000",
+    )
+    client = TgsopdStatefulSessionClient("http://worker-a:30000", "req-1", "phase1_session")
+
+    with pytest.raises(RuntimeError, match="session unavailable"):
+        await build_and_submit_student_draft(
+            args=Namespace(tgsopd_step_timeout_ms=10000),
+            post_fn=fake_post,
+            ch=_Channel(),
+            stats=stats,
+            student_url=route.url,
+            router_student_url="http://router:30000/generate",
+            student_route=route,
+            student_headers=None,
+            req_id="req-1",
+            start_step=0,
+            prefix_ids=[1, 2],
+            current_draft_len=2,
+            sampling_params={"temperature": 0.7, "top_p": 1.0, "top_k": -1},
+            stateful_session=client,
+        )
+
+    assert stats["student_stateful_session_generate_errors"] == 1
+    assert stats["student_stateful_session_fallback_chunks"] == 1
+    assert stats["student_stateful_session_fallback_reason"] == "RuntimeError"
+
+
 def test_build_student_draft_headers_uses_session_id_for_consistent_hashing():
     args = Namespace(sglang_router_policy="consistent_hashing")
     sample = Sample(session_id="session-a")
@@ -1329,6 +1657,76 @@ def test_record_zmq_draft_chunk_tracks_acceptance_and_recovery():
     assert stats["full_accept_chunks"] == 1
     assert stats["acceptance_ratio"] == 9 / 16
     assert stats["avg_accept_len"] == 4.5
+
+
+def test_finalize_zmq_draft_stats_derives_native_chunk_session_aliases():
+    stats = init_zmq_draft_stats(draft_len=12)
+    stats["student_stateful_session_enabled"] = True
+    stats["student_stateful_session_generate_chunks"] = 3
+    stats["student_stateful_session_reset_attempts"] = 2
+    stats["student_stateful_session_fallback_chunks"] = 1
+    stats["student_stateful_session_fallback_reason"] = "RuntimeError"
+
+    record_zmq_draft_chunk(stats, drafted=12, accepted=5, recovered=True)
+    record_zmq_draft_chunk(stats, drafted=4, accepted=4, recovered=False)
+    finalize_zmq_draft_stats(stats)
+
+    assert stats["student_session_enabled"] is True
+    assert stats["student_session_generate_chunks"] == 3
+    assert stats["student_session_reset_chunks"] == 2
+    assert stats["student_session_fallback_chunks"] == 1
+    assert stats["student_session_fallback_reasons"] == "RuntimeError"
+    assert stats["native_chunk_session_fallback_chunks"] == 1
+    assert stats["native_chunk_session_fallback_reasons"] == "RuntimeError"
+    assert stats["accepted_tokens_per_teacher_call"] == pytest.approx(4.5)
+
+
+def test_finalize_zmq_draft_stats_prefers_teacher_replay_chunks_for_teacher_call_average():
+    stats = init_zmq_draft_stats(draft_len=12)
+    stats["accepted_tokens"] = 12
+    stats["chunks"] = 4
+    stats["teacher_replay_chunks"] = 3
+
+    finalize_zmq_draft_stats(stats)
+
+    assert stats["accepted_tokens_per_teacher_call"] == pytest.approx(4.0)
+
+
+def test_finalize_zmq_draft_stats_keeps_teacher_call_average_zero_without_calls():
+    stats = init_zmq_draft_stats(draft_len=12)
+    stats["accepted_tokens"] = 12
+
+    finalize_zmq_draft_stats(stats)
+
+    assert stats["accepted_tokens_per_teacher_call"] == 0.0
+
+
+def test_finalize_zmq_draft_stats_merges_fallback_reasons_alias_list():
+    stats = init_zmq_draft_stats(draft_len=12)
+    stats["student_session_fallback_reasons"] = ["TimeoutError", "RuntimeError"]
+    stats["student_stateful_session_fallback_reason"] = "RuntimeError"
+
+    finalize_zmq_draft_stats(stats)
+
+    assert stats["student_session_fallback_reasons"] == "RuntimeError,TimeoutError"
+
+
+def test_init_zmq_draft_stats_includes_native_chunk_session_aliases():
+    stats = init_zmq_draft_stats(draft_len=12)
+
+    assert stats["student_session_enabled"] is False
+    assert stats["student_session_generate_chunks"] == 0
+    assert stats["student_session_reset_chunks"] == 0
+    assert stats["student_session_fallback_chunks"] == 0
+    assert stats["student_session_fallback_reasons"] == ""
+    assert stats["native_chunk_paired_enabled"] is False
+    assert stats["native_chunk_student_session"] == "off"
+    assert stats["native_chunk_session_fallback"] == "stateless"
+    assert stats["native_chunk_reset_on_reject"] is False
+    assert stats["native_chunk_direct_worker_forced"] is False
+    assert stats["native_chunk_session_fallback_chunks"] == 0
+    assert stats["native_chunk_session_fallback_reasons"] == ""
+    assert stats["accepted_tokens_per_teacher_call"] == 0.0
 
 
 def test_init_zmq_draft_stats_includes_pipeline_overlap_metrics():
@@ -1769,6 +2167,139 @@ def test_update_adaptive_draft_len_with_state_accepted_per_call_latency_backoff_
     assert state["last_effective_adjustment"] == "none"
 
 
+def test_compute_latency_aware_draft_signals_combines_acceptance_and_latency():
+    signals = compute_latency_aware_draft_signals(
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        target_accepted_per_call=24,
+        student_http_ms=700.0,
+        target_latency_ms=600.0,
+        latency_backoff_ms=900.0,
+    )
+
+    assert signals["accept_ratio"] == pytest.approx(1.0)
+    assert signals["good_accept"] is True
+    assert signals["bad_accept"] is False
+    assert signals["latency_over_target"] is True
+    assert signals["latency_too_high"] is False
+    assert signals["latency_high"] is True
+    assert signals["reason"] == "latency_over_target"
+
+
+def test_update_adaptive_draft_len_with_state_latency_aware_increases_below_latency_target():
+    state = {}
+
+    first = update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="latency_aware",
+        target_accepted_per_call=24,
+        student_http_ms=500.0,
+        target_latency_ms=600.0,
+        latency_backoff_ms=900.0,
+    )
+    second = update_adaptive_draft_len_with_state(
+        first,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="latency_aware",
+        target_accepted_per_call=24,
+        student_http_ms=550.0,
+        target_latency_ms=600.0,
+        latency_backoff_ms=900.0,
+    )
+
+    assert first == 32
+    assert second == 36
+    assert state["last_adjustment"] == "increase"
+    assert state["last_latency_scheduler_reason"] == "good_accept"
+
+
+def test_update_adaptive_draft_len_with_state_latency_aware_blocks_increase_on_single_latency_high():
+    state = {}
+
+    next_len = update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="latency_aware",
+        target_accepted_per_call=24,
+        student_http_ms=700.0,
+        target_latency_ms=600.0,
+        latency_backoff_ms=900.0,
+    )
+
+    assert next_len == 32
+    assert state["last_adjustment"] == "latency_block_increase"
+    assert state["last_latency_over_target"] is True
+    assert state["last_latency_too_high"] is False
+    assert state["latency_high_streak"] == 1
+
+
+def test_update_adaptive_draft_len_with_state_latency_aware_decreases_on_persistent_latency_high():
+    state = {}
+
+    first = update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="latency_aware",
+        target_accepted_per_call=24,
+        student_http_ms=700.0,
+        target_latency_ms=600.0,
+        latency_backoff_ms=900.0,
+    )
+    second = update_adaptive_draft_len_with_state(
+        first,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="latency_aware",
+        target_accepted_per_call=24,
+        student_http_ms=720.0,
+        target_latency_ms=600.0,
+        latency_backoff_ms=900.0,
+    )
+
+    assert first == 32
+    assert second == 28
+    assert state["last_adjustment"] == "decrease"
+    assert state["last_effective_adjustment"] == "decrease"
+    assert state["last_latency_scheduler_reason"] == "latency_decrease"
+
+
+def test_update_adaptive_draft_len_with_state_latency_aware_decreases_on_low_acceptance_low_latency():
+    state = {}
+
+    next_len = update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=12,
+        recovered=True,
+        state=state,
+        adaptive_policy="latency_aware",
+        target_accepted_per_call=24,
+        student_http_ms=300.0,
+        target_latency_ms=600.0,
+        latency_backoff_ms=900.0,
+    )
+
+    assert next_len == 28
+    assert state["last_adjustment"] == "decrease"
+    assert state["last_latency_scheduler_reason"] == "low_accept"
+
+
 def test_record_zmq_draft_chunk_tracks_rejections_and_recovery_chunks():
     stats = init_zmq_draft_stats(draft_len=32)
 
@@ -1820,6 +2351,31 @@ def test_record_adaptive_draft_state_records_last_policy_signals_for_attribution
     assert stats["draft_len_last_latency_backoff_ms"] == pytest.approx(800.0)
     assert stats["draft_len_last_latency_too_high"] is True
     assert stats["draft_len_last_adjustment"] == "latency_backoff"
+
+
+def test_record_adaptive_draft_state_records_latency_aware_signals_for_attribution():
+    stats = init_zmq_draft_stats(draft_len=32)
+    state = {}
+
+    update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="latency_aware",
+        target_accepted_per_call=24,
+        student_http_ms=700.0,
+        target_latency_ms=600.0,
+        latency_backoff_ms=900.0,
+    )
+    record_adaptive_draft_state(stats, state)
+
+    assert stats["draft_len_last_target_latency_ms"] == pytest.approx(600.0)
+    assert stats["draft_len_last_latency_over_target"] is True
+    assert stats["draft_len_last_latency_too_high"] is False
+    assert stats["draft_len_latency_high_streak_max"] == 1
+    assert stats["draft_len_last_scheduler_reason"] == "latency_over_target"
 
 
 def test_record_adaptive_draft_state_keeps_last_effective_adjustment_across_cooldown():
@@ -1931,6 +2487,49 @@ def test_resolve_zmq_adaptive_draft_strategy_reads_accepted_per_call_config():
     assert resolve_zmq_adaptive_draft_strategy(_Args()) == ("accepted_per_call", 32, 1200.0)
 
 
+def test_resolve_zmq_adaptive_draft_strategy_accepts_latency_aware_policy():
+    class _Args:
+        tgsopd_zmq_draft_adaptive_policy = "latency_aware"
+        tgsopd_zmq_draft_target_accepted_per_call = 24
+        tgsopd_zmq_draft_latency_backoff_ms = 900
+
+    assert resolve_zmq_adaptive_draft_strategy(_Args()) == ("latency_aware", 24, 900.0)
+
+
+def test_resolve_zmq_latency_aware_draft_config_clamps_negative_and_reads_positive_values():
+    class _DefaultArgs:
+        pass
+
+    class _NegativeArgs:
+        tgsopd_zmq_draft_target_latency_ms = -1
+
+    class _PositiveArgs:
+        tgsopd_zmq_draft_target_latency_ms = 600
+
+    assert resolve_zmq_latency_aware_draft_config(_DefaultArgs()) == 0.0
+    assert resolve_zmq_latency_aware_draft_config(_NegativeArgs()) == 0.0
+    assert resolve_zmq_latency_aware_draft_config(_PositiveArgs()) == 600.0
+
+
+def test_tgsopd_latency_aware_adaptive_chunk_arguments_parse():
+    parser = add_tgsopd_arguments(ArgumentParser())
+
+    default_args = parser.parse_args([])
+    enabled_args = parser.parse_args(
+        [
+            "--tgsopd-zmq-draft-adaptive-policy",
+            "latency_aware",
+            "--tgsopd-zmq-draft-target-latency-ms",
+            "600",
+        ]
+    )
+
+    assert default_args.tgsopd_zmq_draft_adaptive_policy == "accept_ratio"
+    assert default_args.tgsopd_zmq_draft_target_latency_ms == 0.0
+    assert enabled_args.tgsopd_zmq_draft_adaptive_policy == "latency_aware"
+    assert enabled_args.tgsopd_zmq_draft_target_latency_ms == 600.0
+
+
 def test_tgsopd_one_step_prefetch_argument_defaults_off_and_can_enable():
     parser = add_tgsopd_arguments(ArgumentParser())
 
@@ -2005,7 +2604,12 @@ async def test_zmq_draft_verify_uses_consistent_hashing_header_for_student_draft
     )
 
     assert result.tokens == [1, 2, 10]
-    assert calls == [({"X-SMG-Routing-Key": "session-a"}, "req-1:draft:0")]
+    assert len(calls) == 1
+    headers, rid = calls[0]
+    assert headers == {"X-SMG-Routing-Key": "session-a"}
+    assert rid.startswith("req-1:zmq-draft:")
+    assert rid.endswith(":draft:0")
+    assert rid != "req-1:draft:0"
     stats = result.metadata["tgsopd_zmq_draft_verify"]
     assert stats["student_rid_chunks"] == 1
     assert stats["student_sticky_header_chunks"] == 1
@@ -2283,10 +2887,12 @@ async def test_zmq_draft_verify_one_step_prefetch_adopts_full_accept_next_draft(
 
     assert result.tokens == [1, 2, 10, 20]
     assert [call["payload"]["input_ids"] for call in calls] == [[1, 2], [1, 2, 10]]
-    assert [call["payload"]["rid"] for call in calls] == ["req-1:draft:0", "req-1:draft:1"]
+    req_id = channel_holder["channel"].submitted[0]["req_id"]
+    assert req_id.startswith("req-1:zmq-draft:")
+    assert [call["payload"]["rid"] for call in calls] == [f"{req_id}:draft:0", f"{req_id}:draft:1"]
     assert channel_holder["channel"].submitted == [
-        {"req_id": "req-1", "start_step": 0, "draft_token_ids": [10], "prefix_ids": [1, 2]},
-        {"req_id": "req-1", "start_step": 1, "draft_token_ids": [20], "prefix_ids": [1, 2, 10]},
+        {"req_id": req_id, "start_step": 0, "draft_token_ids": [10], "prefix_ids": [1, 2]},
+        {"req_id": req_id, "start_step": 1, "draft_token_ids": [20], "prefix_ids": [1, 2, 10]},
     ]
     stats = result.metadata["tgsopd_zmq_draft_verify"]
     assert stats["pipeline_one_step_prefetch_enabled"] is True
@@ -2623,22 +3229,24 @@ async def test_zmq_draft_verify_uses_student_coalescer_when_enabled(monkeypatch)
     )
 
     assert result.tokens == [1, 2, 10]
-    assert coalescer.calls == [
-        {
-            "url": "http://127.0.0.1:30000/generate",
-            "payload": {
-                "input_ids": [1, 2],
-                "sampling_params": {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
-                "return_logprob": True,
-                "rid": "req-1:draft:0",
-            },
-            "headers": {"X-SMG-Routing-Key": "session-a"},
-            "req_id": "req-1",
-            "start_step": 0,
-            "routing_key": "session-a",
-            "timeout_ms": 10000,
-        }
-    ]
+    assert len(coalescer.calls) == 1
+    call = coalescer.calls[0]
+    req_id = call["req_id"]
+    assert req_id.startswith("req-1:zmq-draft:")
+    assert call == {
+        "url": "http://127.0.0.1:30000/generate",
+        "payload": {
+            "input_ids": [1, 2],
+            "sampling_params": {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+            "return_logprob": True,
+            "rid": f"{req_id}:draft:0",
+        },
+        "headers": {"X-SMG-Routing-Key": "session-a"},
+        "req_id": req_id,
+        "start_step": 0,
+        "routing_key": "session-a",
+        "timeout_ms": 10000,
+    }
     stats = result.metadata["tgsopd_zmq_draft_verify"]
     assert stats["student_coalescer_enabled"] is True
     assert stats["student_coalescer_mode"] == "single"
@@ -2737,8 +3345,11 @@ async def test_zmq_draft_verify_direct_worker_posts_same_payload_rid_and_headers
         {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
     )
 
-    expected_worker = select_sticky_worker_url(["http://worker-a:30000", "http://worker-b:30000"], "req-1")
+    expected_worker = select_sticky_worker_url(["http://worker-a:30000", "http://worker-b:30000"], calls[0]["payload"]["rid"].rsplit(":draft:", 1)[0])
     assert result.tokens == [1, 2, 10]
+    assert len(calls) == 1
+    req_id = calls[0]["payload"]["rid"].rsplit(":draft:", 1)[0]
+    assert req_id.startswith("req-1:zmq-draft:")
     assert calls == [
         {
             "url": f"{expected_worker}/generate",
@@ -2746,7 +3357,7 @@ async def test_zmq_draft_verify_direct_worker_posts_same_payload_rid_and_headers
                 "input_ids": [1, 2],
                 "sampling_params": {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
                 "return_logprob": True,
-                "rid": "req-1:draft:0",
+                "rid": f"{req_id}:draft:0",
             },
             "headers": {"X-SMG-Routing-Key": "session-a"},
         }
@@ -2822,7 +3433,8 @@ async def test_zmq_draft_verify_direct_worker_post_failure_falls_back_to_router(
         {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
     )
 
-    expected_worker = select_sticky_worker_url(["http://worker-a:30000", "http://worker-b:30000"], "req-1")
+    req_id = calls[0]["payload"]["rid"].rsplit(":draft:", 1)[0]
+    expected_worker = select_sticky_worker_url(["http://worker-a:30000", "http://worker-b:30000"], req_id)
     assert result.tokens == [1, 2, 10]
     assert [call["url"] for call in calls] == [f"{expected_worker}/generate", "http://127.0.0.1:30000/generate"]
     assert calls[0]["payload"] == calls[1]["payload"]
@@ -2925,27 +3537,91 @@ async def test_zmq_draft_verify_uses_student_coalescer_with_direct_worker_url(mo
         {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
     )
 
-    expected_worker = select_sticky_worker_url(["http://worker-a:30000", "http://worker-b:30000"], "req-1")
     assert result.tokens == [1, 2, 10]
-    assert coalescer.calls == [
-        {
-            "url": f"{expected_worker}/generate",
-            "payload": {
-                "input_ids": [1, 2],
-                "sampling_params": {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
-                "return_logprob": True,
-                "rid": "req-1:draft:0",
-            },
-            "headers": {"X-SMG-Routing-Key": "session-a"},
-            "req_id": "req-1",
-            "start_step": 0,
-            "routing_key": "session-a",
-            "timeout_ms": 10000,
-        }
-    ]
+    assert len(coalescer.calls) == 1
+    call = coalescer.calls[0]
+    req_id = call["req_id"]
+    expected_worker = select_sticky_worker_url(["http://worker-a:30000", "http://worker-b:30000"], req_id)
+    assert req_id.startswith("req-1:zmq-draft:")
+    assert call == {
+        "url": f"{expected_worker}/generate",
+        "payload": {
+            "input_ids": [1, 2],
+            "sampling_params": {"max_new_tokens": 1, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+            "return_logprob": True,
+            "rid": f"{req_id}:draft:0",
+        },
+        "headers": {"X-SMG-Routing-Key": "session-a"},
+        "req_id": req_id,
+        "start_step": 0,
+        "routing_key": "session-a",
+        "timeout_ms": 10000,
+    }
     stats = result.metadata["tgsopd_zmq_draft_verify"]
     assert stats["student_coalescer_enabled"] is True
     assert stats["student_direct_worker_chunks"] == 1
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_teacher_abort_does_not_return_empty_training_sample(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    class _AbortStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            self.notified = False
+            self.closed = False
+
+        def connect(self):
+            pass
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            raise TGSOPDDraftAbortedError(f"TGSOPD student draft aborted for req={req_id}")
+
+        def notify_eos(self, req_id):
+            self.notified = True
+
+        def close(self):
+            self.closed = True
+
+    async def fake_post(url, payload, headers=None):
+        assert payload["input_ids"] == [1, 2]
+        return {"output_ids": [10, 11], "meta_info": {"output_token_logprobs": [(-0.1, 10), (-0.2, 11)]}}
+
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AbortStudentChannel)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+
+    sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
+    result = await generate_zmq_draft_verify_tgsopd(
+        Namespace(
+            load="/tmp/model",
+            model_path=None,
+            sglang_router_ip="127.0.0.1",
+            sglang_router_port=30000,
+            tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+            tgsopd_zmq_draft_len=2,
+            tgsopd_step_timeout_ms=10000,
+        ),
+        sample,
+        {"max_new_tokens": 4, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert result.status == Sample.Status.ABORTED
+    assert result.remove_sample is True
+    assert result.tokens == [1, 2]
+    assert result.rollout_tokens == [1, 2]
+    assert result.response_length == 0
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["aborted"] is True
+    assert stats["abort_phase"] == "teacher_draft_abort"
+    assert stats["error_type"] == "TGSOPDDraftAbortedError"
+    log_fields = format_tgsopd_attribution_log_fields(stats)
+    assert "aborted=1" in log_fields
+    assert "abort_phase=teacher_draft_abort" in log_fields
+    assert "error_type=TGSOPDDraftAbortedError" in log_fields
+    assert stats["generated_tokens"] == 0
 
 
 @pytest.mark.asyncio
@@ -3002,6 +3678,11 @@ async def test_zmq_draft_verify_timeout_returns_aborted_partial_sample(monkeypat
     assert stats["abort_phase"] == "teacher_draft_exchange"
     assert stats["error_type"] == "TimeoutError"
     assert "TGSOPD channel RECV timeout" in stats["error_message"]
+    log_fields = format_tgsopd_attribution_log_fields(stats)
+    assert "aborted=1" in log_fields
+    assert "abort_phase=teacher_draft_exchange" in log_fields
+    assert "error_type=TimeoutError" in log_fields
+    assert "error_message=TGSOPD channel RECV timeout" in log_fields
     assert stats["generated_tokens"] == 0
 
 

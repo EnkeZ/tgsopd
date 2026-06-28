@@ -13,6 +13,7 @@ from argparse import Namespace
 from dataclasses import dataclass
 from typing import Any
 
+from relax.algorithms.tgsopd.channel import TGSOPDDraftAbortedError
 from relax.algorithms.tgsopd.critical_path_trace import (
     TgsopdSampleTrace,
     finalize_sample_trace,
@@ -100,6 +101,7 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "teacher_replay_ms_per_chunk": 0.0,
         "verifier_queue_ms_per_chunk": 0.0,
         "accepted_tokens_per_student_http_call": 0.0,
+        "accepted_tokens_per_teacher_call": 0.0,
         "draft_len_low_accept_streak_max": 0,
         "draft_len_high_accept_streak_max": 0,
         "draft_len_adjustment_cooldown_chunks": 0,
@@ -117,6 +119,11 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "draft_len_last_student_http_ms": 0.0,
         "draft_len_last_latency_backoff_ms": 0.0,
         "draft_len_last_latency_too_high": False,
+        "draft_len_target_latency_ms": 0.0,
+        "draft_len_last_target_latency_ms": 0.0,
+        "draft_len_last_latency_over_target": False,
+        "draft_len_latency_high_streak_max": 0,
+        "draft_len_last_scheduler_reason": "",
         "student_draft_ms_sum": 0.0,
         "student_draft_ms_max": 0.0,
         "student_http_ms_sum": 0.0,
@@ -210,6 +217,19 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "student_stateful_session_close_errors": 0,
         "student_stateful_session_fallback_chunks": 0,
         "student_stateful_session_fallback_reason": "",
+        "student_session_enabled": False,
+        "student_session_generate_chunks": 0,
+        "student_session_reset_chunks": 0,
+        "student_session_fallback_chunks": 0,
+        "student_session_fallback_reasons": "",
+        "native_chunk_paired_enabled": False,
+        "native_chunk_student_session": "off",
+        "native_chunk_effective_student_session": "off",
+        "native_chunk_session_fallback": "stateless",
+        "native_chunk_reset_on_reject": False,
+        "native_chunk_direct_worker_forced": False,
+        "native_chunk_session_fallback_chunks": 0,
+        "native_chunk_session_fallback_reasons": "",
         "student_stateful_session_probe_ms_sum": 0.0,
         "student_stateful_session_create_ms_sum": 0.0,
         "student_stateful_session_generate_ms_sum": 0.0,
@@ -270,6 +290,8 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
         "straggler_slowest_chunk_id",
         "draft_len_last_accepted_per_call",
         "draft_len_last_latency_too_high",
+        "draft_len_last_latency_over_target",
+        "aborted",
     )
     float_fields = (
         "student_response_parse_ms_sum",
@@ -277,11 +299,16 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
         "straggler_cost_per_progress_token",
         "draft_len_last_student_http_ms",
         "draft_len_last_latency_backoff_ms",
+        "draft_len_last_target_latency_ms",
     )
     ratio_fields = ("draft_len_last_accept_ratio",)
     string_fields = (
         "student_worker_hash",
         "straggler_slowest_chunk_route_mode",
+        "draft_len_last_scheduler_reason",
+        "abort_phase",
+        "error_type",
+        "error_message",
     )
     parts = [f"{field}={_coerce_int_metric(stats.get(field, 0))}" for field in int_fields]
     parts.extend(f"{field}={_coerce_float_metric(stats.get(field, 0.0)):.2f}" for field in float_fields)
@@ -469,12 +496,77 @@ def resolve_student_draft_generate_url(args: Namespace) -> str:
 
 
 def is_student_draft_direct_worker_enabled(args: Namespace) -> bool:
+    if bool(getattr(args, "tgsopd_native_chunk_paired", False)):
+        return True
     value = getattr(args, "tgsopd_zmq_draft_direct_worker", None)
     if value is None:
         return _env_flag("TGSOPD_ZMQ_DRAFT_DIRECT_WORKER", default=False)
     if isinstance(value, str):
         return value.strip().lower() in {"1", "true", "yes", "on"}
     return bool(value)
+
+
+def _add_native_chunk_fallback_reason(stats: dict[str, Any], reason: str) -> None:
+    reason = str(reason or "")
+    if not reason:
+        return
+    reasons = stats.get("native_chunk_session_fallback_reasons", "")
+    if isinstance(reasons, str):
+        reason_set = {item for item in reasons.split(",") if item}
+    elif isinstance(reasons, (list, tuple, set)):
+        reason_set = {str(item) for item in reasons if item}
+    elif reasons:
+        reason_set = {str(reasons)}
+    else:
+        reason_set = set()
+    reason_set.add(reason)
+    stats["native_chunk_session_fallback_reasons"] = ",".join(sorted(reason_set))
+
+
+def resolve_native_chunk_paired_config(args: Namespace, stats: dict[str, Any]) -> dict[str, Any]:
+    enabled = bool(getattr(args, "tgsopd_native_chunk_paired", False))
+    requested_session = str(getattr(args, "tgsopd_native_chunk_student_session", "off") or "off")
+    if requested_session not in {"off", "stateful", "sglang-native"}:
+        requested_session = "off"
+    session_fallback = str(getattr(args, "tgsopd_native_chunk_session_fallback", "stateless") or "stateless")
+    if session_fallback not in {"stateless", "fail-fast"}:
+        session_fallback = "stateless"
+    reset_on_reject = bool(getattr(args, "tgsopd_native_chunk_reset_on_reject", False))
+    direct_worker_forced = bool(enabled and not bool(getattr(args, "tgsopd_zmq_draft_direct_worker", False)))
+    effective_session = requested_session
+    if enabled:
+        setattr(args, "tgsopd_zmq_draft_direct_worker", True)
+        if requested_session == "stateful":
+            setattr(args, "tgsopd_zmq_draft_stateful_session", True)
+        elif requested_session == "sglang-native":
+            effective_session = "stateful"
+            setattr(args, "tgsopd_zmq_draft_stateful_session", True)
+            _add_native_chunk_fallback_reason(stats, "sglang_native_unsupported")
+            logger.warning(
+                "[TGSOPD][zmq-draft] native chunk sglang-native student session is not implemented; "
+                "falling back to stateful session path"
+            )
+
+    stats["native_chunk_paired_enabled"] = enabled
+    stats["native_chunk_student_session"] = requested_session
+    stats["native_chunk_effective_student_session"] = effective_session if enabled else "off"
+    stats["native_chunk_session_fallback"] = session_fallback
+    stats["native_chunk_reset_on_reject"] = reset_on_reject
+    stats["native_chunk_direct_worker_forced"] = direct_worker_forced
+    return {
+        "enabled": enabled,
+        "student_session": effective_session if enabled else requested_session,
+        "requested_student_session": requested_session,
+        "session_fallback": session_fallback,
+        "reset_on_reject": reset_on_reject,
+        "direct_worker_forced": direct_worker_forced,
+    }
+
+
+def is_native_chunk_fail_fast_session_fallback(stats: dict[str, Any]) -> bool:
+    return bool(stats.get("native_chunk_paired_enabled", False)) and str(
+        stats.get("native_chunk_session_fallback", "stateless")
+    ) == "fail-fast"
 
 
 async def discover_student_draft_worker_urls(args: Namespace, get_fn: Any) -> list[str]:
@@ -504,6 +596,7 @@ async def resolve_student_draft_generate_route(
     stats: dict[str, Any] | None = None,
 ) -> StudentDraftGenerateRoute:
     router_url = resolve_student_draft_generate_url(args)
+    native_chunk_enabled = bool((stats or {}).get("native_chunk_paired_enabled", False))
     if not is_student_draft_direct_worker_enabled(args):
         return StudentDraftGenerateRoute(url=router_url, mode="router")
 
@@ -513,14 +606,21 @@ async def resolve_student_draft_generate_route(
     try:
         worker_urls = await discover_student_draft_worker_urls(args, get_fn)
     except Exception as exc:
+        reason = type(exc).__name__
         if stats is not None:
             stats["student_direct_worker_discovery_errors"] += 1
+            _add_native_chunk_fallback_reason(stats, reason)
+        if native_chunk_enabled:
+            raise RuntimeError(f"native chunk paired requires direct worker discovery: {reason}") from exc
         logger.warning("[TGSOPD][zmq-draft] direct worker discovery failed; fallback to router: %s", exc)
-        return StudentDraftGenerateRoute(url=router_url, mode="router_fallback", fallback_reason=type(exc).__name__)
+        return StudentDraftGenerateRoute(url=router_url, mode="router_fallback", fallback_reason=reason)
 
     if not worker_urls:
         if stats is not None:
             stats["student_direct_worker_empty_discovery"] += 1
+            _add_native_chunk_fallback_reason(stats, "empty_workers")
+        if native_chunk_enabled:
+            raise RuntimeError("native chunk paired requires at least one direct worker")
         logger.warning("[TGSOPD][zmq-draft] direct worker discovery returned no workers; fallback to router")
         return StudentDraftGenerateRoute(url=router_url, mode="router_fallback", fallback_reason="empty_workers")
 
@@ -552,6 +652,20 @@ def build_student_draft_headers(args: Namespace, sample: Sample, req_id: str) ->
     if not routing_key:
         return None
     return {"X-SMG-Routing-Key": str(routing_key)}
+
+
+def build_zmq_draft_verify_req_id(sample: Sample) -> str:
+    base = None
+    metadata = getattr(sample, "metadata", None)
+    if isinstance(metadata, dict):
+        base = metadata.get("tgsopd_req_id")
+    if not base:
+        base = getattr(sample, "session_id", None)
+    if not base:
+        base = getattr(sample, "uid", None) or getattr(sample, "id", None)
+    if not base:
+        base = "sample"
+    return f"{base}:zmq-draft:{uuid.uuid4().hex}"
 
 
 def build_student_draft_rid(req_id: str, start_step: int, attempt: int = 0) -> str:
@@ -635,6 +749,9 @@ async def resolve_student_draft_stateful_session(
         stats["student_stateful_session_enabled"] = False
         stats["student_stateful_session_mode"] = "direct_worker_required"
         stats["student_stateful_session_fallback_reason"] = "direct_worker_required"
+        _add_native_chunk_fallback_reason(stats, "direct_worker_required")
+        if is_native_chunk_fail_fast_session_fallback(stats):
+            raise RuntimeError("native chunk paired stateful session requires direct worker route")
         return None
 
     worker_url = route.worker_url.rstrip("/")
@@ -646,6 +763,12 @@ async def resolve_student_draft_stateful_session(
         if not available:
             stats["student_stateful_session_mode"] = mode
             stats["student_stateful_session_fallback_reason"] = ",".join(reasons) or "probe_unavailable"
+            _add_native_chunk_fallback_reason(stats, stats["student_stateful_session_fallback_reason"])
+            if is_native_chunk_fail_fast_session_fallback(stats):
+                raise RuntimeError(
+                    f"native chunk paired stateful session unavailable: "
+                    f"{stats['student_stateful_session_fallback_reason']}"
+                )
             return None
 
         create_start = time.perf_counter()
@@ -661,9 +784,14 @@ async def resolve_student_draft_stateful_session(
         else:
             stats["student_stateful_session_probe_errors"] += 1
         stats["student_stateful_session_enabled"] = False
+        previous_reason = str(stats.get("student_stateful_session_fallback_reason", "") or "")
         stats["student_stateful_session_mode"] = "fallback_stateless"
-        stats["student_stateful_session_fallback_reason"] = type(exc).__name__
+        if not previous_reason:
+            stats["student_stateful_session_fallback_reason"] = type(exc).__name__
+            _add_native_chunk_fallback_reason(stats, type(exc).__name__)
         logger.warning("[TGSOPD][zmq-draft] stateful session setup failed for req=%s: %s", req_id, exc)
+        if is_native_chunk_fail_fast_session_fallback(stats):
+            raise
         return None
 
 
@@ -701,7 +829,7 @@ async def post_student_draft_generate(
             stats["student_coalescer_errors"] += 1
         if route_mode == "direct_worker":
             stats["student_direct_worker_post_errors"] += 1
-            if fallback_url:
+            if fallback_url and not bool(stats.get("native_chunk_paired_enabled", False)):
                 stats["student_direct_worker_fallback_posts"] += 1
                 logger.warning(
                     "[TGSOPD][zmq-draft] direct student POST failed for req=%s step=%s; fallback to router",
@@ -799,6 +927,13 @@ def record_adaptive_draft_state(stats: dict[str, Any], state: dict[str, Any]) ->
     stats["draft_len_last_student_http_ms"] = float(state.get("last_student_http_ms", 0.0) or 0.0)
     stats["draft_len_last_latency_backoff_ms"] = float(state.get("last_latency_backoff_ms", 0.0) or 0.0)
     stats["draft_len_last_latency_too_high"] = bool(state.get("last_latency_too_high", False))
+    stats["draft_len_last_target_latency_ms"] = float(state.get("last_target_latency_ms", 0.0) or 0.0)
+    stats["draft_len_last_latency_over_target"] = bool(state.get("last_latency_over_target", False))
+    stats["draft_len_latency_high_streak_max"] = max(
+        int(stats.get("draft_len_latency_high_streak_max", 0) or 0),
+        int(state.get("latency_high_streak", 0) or 0),
+    )
+    stats["draft_len_last_scheduler_reason"] = str(state.get("last_latency_scheduler_reason", "") or "")
 
 
 def finalize_zmq_draft_stats(stats: dict[str, Any]) -> None:
@@ -820,6 +955,39 @@ def finalize_zmq_draft_stats(stats: dict[str, Any]) -> None:
     stats["accepted_tokens_per_student_http_call"] = (
         float(stats.get("accepted_tokens", 0) or 0) / float(student_calls) if student_calls else 0.0
     )
+    teacher_calls = int(stats.get("teacher_replay_chunks", 0) or 0) or chunks
+    stats["accepted_tokens_per_teacher_call"] = (
+        float(stats.get("accepted_tokens", 0) or 0) / float(teacher_calls) if teacher_calls else 0.0
+    )
+    stats["student_session_enabled"] = bool(stats.get("student_stateful_session_enabled", False))
+    stats["student_session_generate_chunks"] = int(stats.get("student_stateful_session_generate_chunks", 0) or 0)
+    stats["student_session_reset_chunks"] = int(stats.get("student_stateful_session_reset_attempts", 0) or 0)
+    stats["student_session_fallback_chunks"] = int(stats.get("student_stateful_session_fallback_chunks", 0) or 0)
+    fallback_reasons = stats.get("student_session_fallback_reasons", "")
+    if fallback_reasons is None:
+        reason_set = set()
+    elif isinstance(fallback_reasons, str):
+        reason_set = {reason for reason in fallback_reasons.split(",") if reason}
+    elif isinstance(fallback_reasons, (list, tuple, set)):
+        reason_set = {str(reason) for reason in fallback_reasons if reason}
+    else:
+        reason_set = {str(fallback_reasons)}
+    stateful_reason = str(stats.get("student_stateful_session_fallback_reason", "") or "")
+    if stateful_reason:
+        reason_set.update(reason for reason in stateful_reason.split(",") if reason)
+    stats["student_session_fallback_reasons"] = ",".join(sorted(reason_set))
+    stats["native_chunk_session_fallback_chunks"] = int(stats.get("student_session_fallback_chunks", 0) or 0)
+    native_reasons = stats.get("native_chunk_session_fallback_reasons", "")
+    if isinstance(native_reasons, str):
+        native_reason_set = {reason for reason in native_reasons.split(",") if reason}
+    elif isinstance(native_reasons, (list, tuple, set)):
+        native_reason_set = {str(reason) for reason in native_reasons if reason}
+    elif native_reasons:
+        native_reason_set = {str(native_reasons)}
+    else:
+        native_reason_set = set()
+    native_reason_set.update(reason_set)
+    stats["native_chunk_session_fallback_reasons"] = ",".join(sorted(native_reason_set))
     stats["rejected_ratio"] = float(stats.get("rejected_tokens", 0) or 0) / float(drafted_tokens) if drafted_tokens else 0.0
     pipeline_denominator_ms = float(stats.get("student_draft_ms_sum", 0.0) or 0.0) + float(
         stats.get("teacher_replay_ms_sum", 0.0) or 0.0
@@ -887,6 +1055,49 @@ def update_adaptive_draft_len(
     return max(int(min_len), min(int(max_len), next_len))
 
 
+def compute_latency_aware_draft_signals(
+    *,
+    drafted: int,
+    accepted: int,
+    recovered: bool,
+    target_accepted_per_call: int,
+    student_http_ms: float,
+    target_latency_ms: float,
+    latency_backoff_ms: float,
+) -> dict[str, object]:
+    drafted = int(drafted)
+    accepted = int(accepted)
+    target = max(1, int(target_accepted_per_call))
+    accept_ratio = float(accepted) / float(drafted) if drafted > 0 else 0.0
+    latency_backoff = max(0.0, float(latency_backoff_ms))
+    target_latency = max(0.0, float(target_latency_ms))
+    student_latency = max(0.0, float(student_http_ms))
+    latency_too_high = latency_backoff > 0 and student_latency > latency_backoff
+    latency_over_target = target_latency > 0 and student_latency > target_latency
+    latency_high = latency_too_high or latency_over_target
+    good_accept = drafted > 0 and accepted == drafted and accepted >= target
+    bad_accept = bool(accepted < target * 0.6 or (recovered and accept_ratio < 0.75))
+    if bad_accept:
+        reason = "low_accept"
+    elif good_accept and latency_too_high:
+        reason = "latency_backoff"
+    elif good_accept and latency_over_target:
+        reason = "latency_over_target"
+    elif good_accept:
+        reason = "good_accept"
+    else:
+        reason = "hold"
+    return {
+        "accept_ratio": accept_ratio,
+        "good_accept": good_accept,
+        "bad_accept": bad_accept,
+        "latency_over_target": latency_over_target,
+        "latency_too_high": latency_too_high,
+        "latency_high": latency_high,
+        "reason": reason,
+    }
+
+
 def update_adaptive_draft_len_with_state(
     current_draft_len: int,
     *,
@@ -906,6 +1117,7 @@ def update_adaptive_draft_len_with_state(
     target_accepted_per_call: int = 28,
     student_http_ms: float = 0.0,
     latency_backoff_ms: float = 800.0,
+    target_latency_ms: float = 0.0,
 ) -> int:
     min_len = int(min_len)
     max_len = int(max_len)
@@ -923,9 +1135,44 @@ def update_adaptive_draft_len_with_state(
     state["last_student_http_ms"] = float(student_http_ms)
     state["last_latency_backoff_ms"] = float(latency_backoff_ms)
     state["last_latency_too_high"] = False
+    state["last_target_latency_ms"] = max(0.0, float(target_latency_ms))
+    state["last_latency_over_target"] = False
+    state.setdefault("latency_high_streak", 0)
+    state["last_latency_scheduler_reason"] = ""
 
     policy = str(adaptive_policy or "accept_ratio")
-    if policy == "accepted_per_call":
+    if policy == "latency_aware":
+        signals = compute_latency_aware_draft_signals(
+            drafted=drafted,
+            accepted=accepted,
+            recovered=recovered,
+            target_accepted_per_call=target_accepted_per_call,
+            student_http_ms=student_http_ms,
+            target_latency_ms=target_latency_ms,
+            latency_backoff_ms=latency_backoff_ms,
+        )
+        state["last_accept_ratio"] = float(signals["accept_ratio"])
+        state["last_latency_too_high"] = bool(signals["latency_too_high"])
+        state["last_latency_over_target"] = bool(signals["latency_over_target"])
+        state["last_latency_scheduler_reason"] = str(signals["reason"])
+        high_accept = bool(signals["good_accept"] and not signals["latency_high"])
+        low_accept = bool(signals["bad_accept"])
+        if signals["latency_high"]:
+            state["latency_high_streak"] = int(state.get("latency_high_streak", 0) or 0) + 1
+        else:
+            state["latency_high_streak"] = 0
+        if bool(signals["good_accept"] and signals["latency_high"]):
+            state["high_accept_streak"] = 0
+            if int(state["latency_high_streak"]) >= max(2, int(low_accept_streak_required)):
+                low_accept = True
+                state["last_latency_scheduler_reason"] = "latency_decrease"
+            else:
+                state["low_accept_streak"] = 0
+                state["last_adjustment"] = "latency_block_increase"
+                state.setdefault("last_effective_adjustment", "none")
+                state["draft_len_cooldown"] = 0
+                return current
+    elif policy == "accepted_per_call":
         target = max(1, int(target_accepted_per_call))
         latency_backoff = float(latency_backoff_ms)
         latency_too_high = latency_backoff > 0 and float(student_http_ms) > latency_backoff
@@ -1009,11 +1256,15 @@ def resolve_zmq_adaptive_draft_policy(args: Namespace, draft_len: int) -> tuple[
 
 def resolve_zmq_adaptive_draft_strategy(args: Namespace) -> tuple[str, int, float]:
     policy = str(getattr(args, "tgsopd_zmq_draft_adaptive_policy", "accept_ratio") or "accept_ratio")
-    if policy not in {"accept_ratio", "accepted_per_call"}:
+    if policy not in {"accept_ratio", "accepted_per_call", "latency_aware"}:
         policy = "accept_ratio"
     target_accepted_per_call = max(1, int(getattr(args, "tgsopd_zmq_draft_target_accepted_per_call", 28)))
     latency_backoff_ms = max(0.0, float(getattr(args, "tgsopd_zmq_draft_latency_backoff_ms", 800.0)))
     return policy, target_accepted_per_call, latency_backoff_ms
+
+
+def resolve_zmq_latency_aware_draft_config(args: Namespace) -> float:
+    return max(0.0, float(getattr(args, "tgsopd_zmq_draft_target_latency_ms", 0.0) or 0.0))
 
 
 async def cancel_prefetch_task(prefetch_task: asyncio.Task | None) -> None:
@@ -1130,7 +1381,10 @@ async def build_and_submit_student_draft(
                 stats["student_stateful_session_generate_errors"] += 1
                 stats["student_stateful_session_fallback_chunks"] += 1
                 stats["student_stateful_session_fallback_reason"] = type(exc).__name__
+                _add_native_chunk_fallback_reason(stats, type(exc).__name__)
                 logger.warning("[TGSOPD][zmq-draft] stateful session generate failed for req=%s: %s", req_id, exc)
+                if is_native_chunk_fail_fast_session_fallback(stats):
+                    raise
                 student_response = await post_student_draft_generate(
                     args,
                     post_fn,
@@ -1200,7 +1454,7 @@ async def build_and_submit_student_draft(
                     draft_token_ids=candidate_token_ids,
                     prefix_ids=prefix_ids,
                 )
-            except TimeoutError as exc:
+            except (TimeoutError, TGSOPDDraftAbortedError) as exc:
                 draft_error = exc
     return {
         "start_step": int(start_step),
@@ -1266,16 +1520,19 @@ async def generate_zmq_draft_verify_tgsopd(
         args, draft_len
     )
     adaptive_policy, target_accepted_per_call, latency_backoff_ms = resolve_zmq_adaptive_draft_strategy(args)
+    target_latency_ms = resolve_zmq_latency_aware_draft_config(args)
     max_new_tokens = int(sampling_params.get("max_new_tokens", 1))
     eos_token_id = getattr(args, "eos_token_id", None)
     eos_token_id = int(eos_token_id) if eos_token_id is not None else None
-    req_id = str((getattr(sample, "metadata", {}) or {}).get("tgsopd_req_id") or uuid.uuid4())
+    req_id = build_zmq_draft_verify_req_id(sample)
     router_student_url = resolve_student_draft_generate_url(args)
     student_headers = build_student_draft_headers(args, sample, req_id)
     stats = init_zmq_draft_stats(draft_len, draft_len_min=adaptive_min_len, draft_len_max=adaptive_max_len)
     stats["draft_len_adaptive_policy"] = adaptive_policy
     stats["draft_len_target_accepted_per_call"] = target_accepted_per_call
     stats["draft_len_latency_backoff_ms"] = latency_backoff_ms
+    stats["draft_len_target_latency_ms"] = target_latency_ms
+    resolve_native_chunk_paired_config(args, stats)
     one_step_prefetch_enabled = is_zmq_draft_one_step_prefetch_enabled(args)
     stats["pipeline_one_step_prefetch_enabled"] = one_step_prefetch_enabled
     stats["pipeline_prefetch_mode"] = "optimistic_full_draft" if one_step_prefetch_enabled else "off"
@@ -1317,6 +1574,8 @@ async def generate_zmq_draft_verify_tgsopd(
                     except Exception as exc:
                         stats["pipeline_prefetch_errors"] += 1
                         stats["pipeline_prefetch_discarded_chunks"] += 1
+                        if is_native_chunk_fail_fast_session_fallback(stats):
+                            raise
                         logger.warning(
                             "[TGSOPD][zmq-draft] one-step prefetch failed for req=%s: %s",
                             req_id,
@@ -1338,6 +1597,8 @@ async def generate_zmq_draft_verify_tgsopd(
                     except Exception as exc:
                         stats["pipeline_prefetch_errors"] += 1
                         stats["pipeline_prefetch_discarded_chunks"] += 1
+                        if is_native_chunk_fail_fast_session_fallback(stats):
+                            raise
                         logger.warning(
                             "[TGSOPD][zmq-draft] one-step prefetch failed for req=%s: %s",
                             req_id,
@@ -1481,7 +1742,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     draft_topk = draft_request["draft_topk"]
                 else:
                     draft_topk = await asyncio.to_thread(ch.wait_draft, draft_request["handle"])
-            except TimeoutError as exc:
+            except (TimeoutError, TGSOPDDraftAbortedError) as exc:
                 record_zmq_draft_latency(
                     stats,
                     student_draft_ms=student_draft_ms,
@@ -1492,10 +1753,16 @@ async def generate_zmq_draft_verify_tgsopd(
                 stats["outer_student_http_calls"] += 1
                 stats["drafted_tokens"] += len(candidate_token_ids)
                 stats["aborted"] = True
-                stats["abort_phase"] = "teacher_draft_exchange"
+                stats["abort_phase"] = (
+                    "teacher_draft_abort" if isinstance(exc, TGSOPDDraftAbortedError) else "teacher_draft_exchange"
+                )
                 stats["error_type"] = type(exc).__name__
                 stats["error_message"] = str(exc)[:500]
-                sample.status = Sample.Status.TRUNCATED
+                if isinstance(exc, TGSOPDDraftAbortedError):
+                    sample.status = Sample.Status.ABORTED
+                    sample.remove_sample = True
+                else:
+                    sample.status = Sample.Status.TRUNCATED
                 break
             teacher_replay_ms = (time.perf_counter() - teacher_start) * 1000.0
             teacher_wait_end_ms = time.perf_counter() * 1000.0
@@ -1628,6 +1895,7 @@ async def generate_zmq_draft_verify_tgsopd(
                 target_accepted_per_call=target_accepted_per_call,
                 student_http_ms=student_http_ms,
                 latency_backoff_ms=latency_backoff_ms,
+                target_latency_ms=target_latency_ms,
             )
             record_adaptive_draft_state(stats, adaptive_state)
             if next_adaptive_draft_len > adaptive_draft_len:

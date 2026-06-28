@@ -72,12 +72,6 @@ source "${RELAX_DIR}/scripts/entrypoint/detect_nic.sh"
 _relax_ensure_socket_ifname
 echo "[TGSOPD] GLOO/TP socket ifname: ${GLOO_SOCKET_IFNAME}"
 
-# 日志目录：容器内 /root/logs/tgsopd 对应宿主机 /mnt/sda/ubuntu/zek/logs/tgsopd
-TGSOPD_LOG_DIR="${TGSOPD_LOG_DIR:-/root/logs/tgsopd}"
-mkdir -p "${TGSOPD_LOG_DIR}"
-export TGSOPD_LOG_DIR
-echo "[TGSOPD] log dir: ${TGSOPD_LOG_DIR}"
-
 # 统一 profile 须在读取超参默认值之前强制应用（run 脚本也可被直接调用）
 # shellcheck source=/dev/null
 source "${SCRIPT_DIR}/smoke_preset.sh"
@@ -91,6 +85,12 @@ TGSOPD_MODE="${TGSOPD_MODE:-legacy-zmq}"
 if ! relax_tgsopd_validate_mode; then
     exit 1
 fi
+
+# 日志目录：默认按 run profile 分目录，便于区分 train/smoke/benchmark。
+TGSOPD_LOG_DIR="${TGSOPD_LOG_DIR:-/root/logs/tgsopd/${TGSOPD_RUN_PROFILE}}"
+mkdir -p "${TGSOPD_LOG_DIR}"
+export TGSOPD_LOG_DIR
+echo "[TGSOPD] log dir: ${TGSOPD_LOG_DIR}"
 
 # Auto-source local environment when not launched via an external entrypoint.
 #
@@ -207,12 +207,30 @@ EVAL_TEMPERATURE="${EVAL_TEMPERATURE:-0.7}"   # 对齐 val_kwargs.temperature=0.
 EVAL_TOP_P="${EVAL_TOP_P:-0.95}"              # 对齐 val_kwargs.top_p=0.95
 SKIP_EVAL_BEFORE_TRAIN="${SKIP_EVAL_BEFORE_TRAIN:-1}"  # 1=跳过训练前 AIME eval
 
+# 正式训练长 response 默认值：保留 train/benchmark/smoke 语义，只增强 train 的安全 timeout 与 token budget。
+if [ "${TGSOPD_RUN_PROFILE:-train}" = "train" ]; then
+    TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-20000}"
+    TGSOPD_TEACHER_DRAIN_TIMEOUT_S="${TGSOPD_TEACHER_DRAIN_TIMEOUT_S:-180}"
+    OPD_TEACHER_TIMEOUT_S="${OPD_TEACHER_TIMEOUT_S:-900}"
+    MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-16384}"
+    LOG_PROBS_MAX_TOKENS_PER_GPU="${LOG_PROBS_MAX_TOKENS_PER_GPU:-32768}"
+else
+    TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-5000}"
+    TGSOPD_TEACHER_DRAIN_TIMEOUT_S="${TGSOPD_TEACHER_DRAIN_TIMEOUT_S:-60}"
+    MAX_TOKENS_PER_GPU="${MAX_TOKENS_PER_GPU:-9216}"
+fi
+MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-1}"
+TGSOPD_USE_DYNAMIC_BATCH_SIZE="${TGSOPD_USE_DYNAMIC_BATCH_SIZE:-1}"
+export TGSOPD_STEP_TIMEOUT_MS TGSOPD_TEACHER_DRAIN_TIMEOUT_S OPD_TEACHER_TIMEOUT_S
+export MAX_TOKENS_PER_GPU LOG_PROBS_MAX_TOKENS_PER_GPU MICRO_BATCH_SIZE TGSOPD_USE_DYNAMIC_BATCH_SIZE
+
 # ==========================================================================
 # Auto-launched sidecar cleanup
 # ==========================================================================
 _relax_tgsopd_cleanup_auto_sidecars() {
     [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ] && return 0
 
+    [ -n "${TEACHER_DRAFT_VERIFIER_WATCHER_PID:-}" ] && kill "${TEACHER_DRAFT_VERIFIER_WATCHER_PID}" 2>/dev/null || true
     [ -n "${TEACHER_DRAFT_VERIFIER_PID:-}" ] && kill "${TEACHER_DRAFT_VERIFIER_PID}" 2>/dev/null || true
     [ -n "${TEACHER_PID:-}" ] && kill "${TEACHER_PID}" 2>/dev/null || true
     [ -n "${COORD_PID:-}" ] && kill "${COORD_PID}" 2>/dev/null || true
@@ -230,8 +248,6 @@ TGSOPD_COORD_BIND_ENDPOINT="${TGSOPD_COORD_BIND_ENDPOINT:-tcp://0.0.0.0:${TGSOPD
 TGSOPD_COORD_ADVERTISE_HOST="${TGSOPD_COORD_ADVERTISE_HOST:-${MASTER_ADDR:-127.0.0.1}}"
 TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT:-tcp://${TGSOPD_COORD_ADVERTISE_HOST}:${TGSOPD_COORD_PORT}}"
 export TGSOPD_COORD_PORT TGSOPD_COORD_BIND_ENDPOINT TGSOPD_COORD_ADVERTISE_HOST TGSOPD_COORD_ENDPOINT
-TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-5000}"
-export TGSOPD_STEP_TIMEOUT_MS
 COORD_LOG="${TGSOPD_LOG_DIR}/tgsopd_coord_${now}.log"
 
 if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_COORDINATOR" ]; then
@@ -249,14 +265,21 @@ if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_COORDINATOR" ]; then
         > "${COORD_LOG}" 2>&1 &
     COORD_PID=$!
     echo "[auto-launch] coordinator PID=${COORD_PID}, log=${COORD_LOG}"
-    sleep 2
-    if ! nc -z 127.0.0.1 "${TGSOPD_COORD_PORT}" 2>/dev/null; then
+    COORD_READY=0
+    for i in {1..30}; do
+        if nc -z 127.0.0.1 "${TGSOPD_COORD_PORT}" 2>/dev/null; then
+            COORD_READY=1
+            break
+        fi
+        if ! kill -0 "${COORD_PID}" 2>/dev/null; then
+            echo "ERROR: 协调器进程已退出"
+            tail -n 30 "${COORD_LOG}" 2>/dev/null || true
+            exit 1
+        fi
+        sleep 1
+    done
+    if [ "${COORD_READY}" -ne 1 ]; then
         echo "ERROR: 协调器启动失败，端口 ${TGSOPD_COORD_PORT} 未监听"
-        tail -n 30 "${COORD_LOG}" 2>/dev/null || true
-        exit 1
-    fi
-    if ! pgrep -f "start_coordinator.py.*${TGSOPD_COORD_BIND_ENDPOINT}" > /dev/null; then
-        echo "ERROR: 协调器进程已退出"
         tail -n 30 "${COORD_LOG}" 2>/dev/null || true
         exit 1
     fi
@@ -269,8 +292,8 @@ fi
 TEACHER_HOST="${TEACHER_HOST:-127.0.0.1}"
 TEACHER_PORT="${TEACHER_PORT:-30010}"
 TEACHER_TP="${TEACHER_TP:-1}"
-# 教师默认独占最后一张 GPU（3 卡学生时 → GPU 3），避免与学生 rollout 抢 GPU 0
-TEACHER_GPU_ID="${TEACHER_GPU_ID:-${STUDENT_GPUS}}"
+# 教师默认独占 GPU 3（正式训练默认 2 卡 rollout/student + 1 卡 actor + 1 卡 teacher）
+TEACHER_GPU_ID="${TEACHER_GPU_ID:-3}"
 TEACHER_MEM_FRACTION_STATIC="${TEACHER_MEM_FRACTION_STATIC:-0.75}"
 TEACHER_LOG="${TGSOPD_LOG_DIR}/tgsopd_teacher_${now}.log"
 TEACHER_DRAFT_VERIFIER_LOG="${TGSOPD_LOG_DIR}/tgsopd_zmq_draft_teacher_${now}.log"
@@ -303,7 +326,7 @@ if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_TEACHER" ]; then
     # 关键 env：让教师 SGLang 子进程内的 LP 知道协调器 endpoint + role；CUDA_VISIBLE_DEVICES 绑定独占 GPU
     TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT}" \
     TGSOPD_ROLE=teacher \
-    TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS:-5000}" \
+    TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS}" \
     CUDA_VISIBLE_DEVICES="${TEACHER_GPU_ID}" \
     PYTHONPATH="${TEACHER_SGLANG_PYTHONPATH:+${TEACHER_SGLANG_PYTHONPATH}:}${PYTHONPATH:-}" \
     nohup /usr/bin/python3 -m sglang.launch_server \
@@ -356,12 +379,27 @@ if [ "${TGSOPD_MODE}" = "legacy-zmq" ] \
         --coord-endpoint "${TGSOPD_COORD_ENDPOINT}" \
         --teacher-url "http://${TEACHER_HOST}:${TEACHER_PORT}" \
         --top-k "${LOG_PROB_TOP_K}" \
-        --timeout-ms "${TGSOPD_STEP_TIMEOUT_MS:-5000}" \
+        --timeout-ms "${TGSOPD_STEP_TIMEOUT_MS}" \
+        --pull-timeout-ms "${TGSOPD_ZMQ_DRAFT_TEACHER_PULL_TIMEOUT_MS:-5000}" \
         --concurrency "${TGSOPD_ZMQ_DRAFT_TEACHER_CONCURRENCY:-2}" \
         "${TGSOPD_ZMQ_DRAFT_TEACHER_EXTRA_ARGS[@]}" \
         > "${TEACHER_DRAFT_VERIFIER_LOG}" 2>&1 &
     TEACHER_DRAFT_VERIFIER_PID=$!
     echo "[auto-launch] ZMQ draft teacher verifier PID=${TEACHER_DRAFT_VERIFIER_PID}, log=${TEACHER_DRAFT_VERIFIER_LOG}"
+    (
+        while true; do
+            verifier_stat="$(ps -p "${TEACHER_DRAFT_VERIFIER_PID}" -o stat= 2>/dev/null || true)"
+            if [ -z "${verifier_stat}" ] || [[ "${verifier_stat}" == *Z* ]]; then
+                break
+            fi
+            sleep "${TGSOPD_ZMQ_DRAFT_TEACHER_WATCH_INTERVAL_S:-5}"
+        done
+        echo "ERROR: ZMQ draft teacher verifier exited unexpectedly; see ${TEACHER_DRAFT_VERIFIER_LOG}" >&2
+        tail -n 50 "${TEACHER_DRAFT_VERIFIER_LOG}" >&2 || true
+        kill "$$" 2>/dev/null || true
+    ) &
+    TEACHER_DRAFT_VERIFIER_WATCHER_PID=$!
+    echo "[auto-launch] ZMQ draft teacher verifier watcher PID=${TEACHER_DRAFT_VERIFIER_WATCHER_PID}"
 fi
 # ============================================================================
 # Step 3: 学生 Rollout / 训练参数（对齐 OPD verl 脚本）
@@ -389,9 +427,11 @@ ROLLOUT_ARGS=(
     --rollout-temperature "${TEMPERATURE}"               # 对齐 TEMPERATURE=1.0
 
     --global-batch-size "${GLOBAL_BATCH_SIZE}"
-    --balance-data
     --use-fault-tolerance
 )
+if [ "${MODE:-sync}" != "async" ] || [ "${TGSOPD_ALLOW_ASYNC_BALANCE_DATA:-0}" = "1" ]; then
+    ROLLOUT_ARGS+=(--balance-data)
+fi
 
 # === TGSOPD 关键参数 ===
 TGSOPD_ARGS=(
@@ -402,8 +442,8 @@ TGSOPD_ARGS=(
     --tgsopd-coord-endpoint "${TGSOPD_COORD_ENDPOINT}"
     --tgsopd-teacher-router-url "http://${TEACHER_HOST}:${TEACHER_PORT}"
     --tgsopd-teacher-load "${TEACHER_MODEL}"
-    --tgsopd-step-timeout-ms "${TGSOPD_STEP_TIMEOUT_MS:-5000}"
-    --tgsopd-teacher-drain-timeout-s "${TGSOPD_TEACHER_DRAIN_TIMEOUT_S:-60}"
+    --tgsopd-step-timeout-ms "${TGSOPD_STEP_TIMEOUT_MS}"
+    --tgsopd-teacher-drain-timeout-s "${TGSOPD_TEACHER_DRAIN_TIMEOUT_S}"
 )
 
 if [ "${TGSOPD_PAIRED_SCHEDULER:-0}" = "1" ]; then
@@ -414,6 +454,18 @@ if [ -n "${TGSOPD_PAIRED_BACKEND_FUNCTION_PATH:-}" ]; then
 fi
 if [ -n "${TGSOPD_PAIRED_STUDENT_WORKER_URL:-}" ]; then
     TGSOPD_ARGS+=(--tgsopd-paired-student-worker-url "${TGSOPD_PAIRED_STUDENT_WORKER_URL}")
+fi
+if [ "${TGSOPD_NATIVE_CHUNK_PAIRED:-0}" = "1" ]; then
+    TGSOPD_ARGS+=(--tgsopd-native-chunk-paired)
+fi
+if [ -n "${TGSOPD_NATIVE_CHUNK_STUDENT_SESSION:-}" ]; then
+    TGSOPD_ARGS+=(--tgsopd-native-chunk-student-session "${TGSOPD_NATIVE_CHUNK_STUDENT_SESSION}")
+fi
+if [ -n "${TGSOPD_NATIVE_CHUNK_SESSION_FALLBACK:-}" ]; then
+    TGSOPD_ARGS+=(--tgsopd-native-chunk-session-fallback "${TGSOPD_NATIVE_CHUNK_SESSION_FALLBACK}")
+fi
+if [ "${TGSOPD_NATIVE_CHUNK_RESET_ON_REJECT:-0}" = "1" ]; then
+    TGSOPD_ARGS+=(--tgsopd-native-chunk-reset-on-reject)
 fi
 
 if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ] && [ "${TGSOPD_MODE}" != "legacy-zmq" ]; then
@@ -436,6 +488,7 @@ if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ]; then
     [ -n "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-adaptive-policy "${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY}")
     [ -n "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-target-accepted-per-call "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL}")
     [ -n "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-latency-backoff-ms "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS}")
+    [ -n "${TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-target-latency-ms "${TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS}")
     if [ "${TGSOPD_ZMQ_DRAFT_DIRECT_WORKER:-0}" = "1" ]; then
         TGSOPD_ARGS+=(--tgsopd-zmq-draft-direct-worker)
     fi
@@ -444,6 +497,9 @@ if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ]; then
     fi
     if [ "${TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH:-0}" = "1" ]; then
         TGSOPD_ARGS+=(--tgsopd-zmq-draft-one-step-prefetch)
+    fi
+    if [ -n "${TGSOPD_ZMQ_DRAFT_COALESCE_LANE_KEY:-}" ]; then
+        TGSOPD_ARGS+=(--tgsopd-zmq-draft-coalesce-lane-key "${TGSOPD_ZMQ_DRAFT_COALESCE_LANE_KEY}")
     fi
     TGSOPD_ARGS+=(--tgsopd-zmq-draft-teacher-url "http://${TEACHER_HOST}:${TEACHER_PORT}")
     CUSTOM_GENERATE_FUNCTION_PATH="relax.algorithms.tgsopd.zmq_draft_verify_generate.generate_zmq_draft_verify_tgsopd"
@@ -459,6 +515,7 @@ OPD_REUSE_ARGS=(
     --opd-type sglang
     --opd-kl-coef "${OPD_KL_COEF}"
     --opd-log-prob-top-k "${LOG_PROB_TOP_K}"              # 对齐 LOG_PROB_TOP_K=16
+    --opd-teacher-timeout-s "${OPD_TEACHER_TIMEOUT_S}"
     --rm-url "http://${TEACHER_HOST}:${TEACHER_PORT}/generate"
 )
 
@@ -483,20 +540,28 @@ else
 fi
 
 PERF_ARGS=(
-    --tensor-model-parallel-size 1                        # 对齐 PARALLEL_SIZE=1
-    --sequence-parallel
-    --pipeline-model-parallel-size 1
-    --context-parallel-size 1
-    --expert-model-parallel-size 1
-    --expert-tensor-parallel-size 1
+    --tensor-model-parallel-size "${TENSOR_MODEL_PARALLEL_SIZE:-1}"  # 对齐 PARALLEL_SIZE=1
+    --pipeline-model-parallel-size "${PIPELINE_MODEL_PARALLEL_SIZE:-1}"
+    --context-parallel-size "${CONTEXT_PARALLEL_SIZE:-1}"
+    --expert-model-parallel-size "${EXPERT_MODEL_PARALLEL_SIZE:-1}"
+    --expert-tensor-parallel-size "${EXPERT_TENSOR_PARALLEL_SIZE:-1}"
 
-    --recompute-granularity full
-    --recompute-method uniform
-    --recompute-num-layers 1
+    --recompute-granularity "${RECOMPUTE_GRANULARITY:-full}"
+    --recompute-method "${RECOMPUTE_METHOD:-uniform}"
+    --recompute-num-layers "${RECOMPUTE_NUM_LAYERS:-1}"
 
-    --use-dynamic-batch-size
-    --max-tokens-per-gpu 9216
+    --micro-batch-size "${MICRO_BATCH_SIZE}"
+    --max-tokens-per-gpu "${MAX_TOKENS_PER_GPU}"
 )
+if [ "${SEQUENCE_PARALLEL:-1}" = "1" ]; then
+    PERF_ARGS+=(--sequence-parallel)
+fi
+if [ "${TGSOPD_USE_DYNAMIC_BATCH_SIZE}" = "1" ]; then
+    PERF_ARGS+=(--use-dynamic-batch-size)
+fi
+if [ -n "${LOG_PROBS_MAX_TOKENS_PER_GPU:-}" ]; then
+    PERF_ARGS+=(--log-probs-max-tokens-per-gpu "${LOG_PROBS_MAX_TOKENS_PER_GPU}")
+fi
 
 # === GRPO loss 配置（对齐 OPD: USE_KL=False，但保留 KL 通路系数=0）===
 GRPO_ARGS=(
@@ -556,7 +621,7 @@ _build_experiment_name() {
     name="stu-${stu_tag}_tch-${tch_tag}_data-${data_tag}"
     name="${name}_k${LOG_PROB_TOP_K}_lr${LR}_rbs${MINI_BATCH_SIZE}_ns${N_SAMPLES_PER_PROMPT}"
     name="${name}_gbs${GLOBAL_BATCH_SIZE}_resp${MAX_RESP_LENGTH}_T${TEMPERATURE}_tt${TEACHER_TEMPERATURE}"
-    name="${name}_opd${OPD_KL_COEF:-1.0}_sg${STUDENT_GPUS:-3}"
+    name="${name}_opd${OPD_KL_COEF:-1.0}_sg${STUDENT_GPUS:-2}"
     if [ -n "${SWANLAB_RUN_SUFFIX:-}" ]; then
         name="${name}_${SWANLAB_RUN_SUFFIX}"
     fi
@@ -569,7 +634,7 @@ _build_swanlab_description() {
     data_tag="$(_model_short_name "${PROMPT_SET}")"
     data_tag="${data_tag%.jsonl}"
     cat <<EOF
-TGSOPD+OPD | student=${stu_tag} | teacher=${tch_tag} | data=${data_tag} | k=${LOG_PROB_TOP_K} | lr=${LR} | rbs=${MINI_BATCH_SIZE} | ns=${N_SAMPLES_PER_PROMPT} | gbs=${GLOBAL_BATCH_SIZE} | max_resp=${MAX_RESP_LENGTH} | T=${TEMPERATURE} | tch_T=${TEACHER_TEMPERATURE} | opd_kl=${OPD_KL_COEF:-1.0} | student_gpus=${STUDENT_GPUS:-3} | eval_n=${EVAL_N_SAMPLES} | num_rollout=${NUM_ROLLOUT}
+TGSOPD+OPD | student=${stu_tag} | teacher=${tch_tag} | data=${data_tag} | k=${LOG_PROB_TOP_K} | lr=${LR} | rbs=${MINI_BATCH_SIZE} | ns=${N_SAMPLES_PER_PROMPT} | gbs=${GLOBAL_BATCH_SIZE} | max_resp=${MAX_RESP_LENGTH} | T=${TEMPERATURE} | tch_T=${TEACHER_TEMPERATURE} | opd_kl=${OPD_KL_COEF:-1.0} | student_gpus=${STUDENT_GPUS:-2} | eval_n=${EVAL_N_SAMPLES} | num_rollout=${NUM_ROLLOUT}
 EOF
 }
 EXPERIMENT_NAME="${SWANLAB_EXPERIMENT_NAME:-$(_build_experiment_name)}"
@@ -633,57 +698,74 @@ MISC_ARGS=(
 )
 
 # ============================================================================
-# Step 4: 启动 Relax 训练（对齐 OPD trainer.n_gpus_per_node=4 + colocate）
+# Step 4: 启动 Relax 训练（正式训练默认 no-colocate：2 卡 rollout/student + 1 卡 actor + 1 卡 teacher）
 # ============================================================================
 echo "[$(date)] starting Relax training (use-tgsopd=True)..."
 
 MODE=${MODE:-"sync"}
-# 对齐 OPD trainer.n_gpus_per_node=4：actor + rollout colocate 在 4 张卡上
-# 剩下的 GPU 给教师 SGLang server（1.5B 教师 TP=1 用 1 张卡）
-STUDENT_GPUS="${STUDENT_GPUS:-3}"
-	ACTOR_GPUS="${ACTOR_GPUS:-${STUDENT_GPUS}}"
+# 正式训练默认 4 卡 no-colocate：rollout/student 2 卡 + actor 1 卡 + teacher 1 卡。
+STUDENT_GPUS="${STUDENT_GPUS:-2}"
+ACTOR_GPUS="${ACTOR_GPUS:-1}"
+ROLLOUT_GPUS="${ROLLOUT_GPUS:-${STUDENT_GPUS}}"
+TGSOPD_NO_COLOCATE="${TGSOPD_NO_COLOCATE:-1}"
 
 if [ "${MODE}" = "sync" ]; then
-	if [ "${TGSOPD_NO_COLOCATE:-0}" = "1" ]; then
-		_COLO_FLAG=""
-		_RESOURCE='{"actor": [1, ${ACTOR_GPUS}], "rollout": [1, ${STUDENT_GPUS}]}'
-	else
-		_COLO_FLAG="--colocate"
-		_RESOURCE='{"actor": [1, ${STUDENT_GPUS}], "rollout": [1, ${STUDENT_GPUS}]}'
-	fi
-    ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOB_ADDRESS:-http://127.0.0.1:${RELAX_RAY_DASHBOARD_PORT:-8265}}" \
-        --working-dir "${WORKING_DIR}" \
-        --runtime-env-json="${RUNTIME_ENV_JSON}" \
-        -- python3 -m relax.entrypoints.train \
-        --resource "${_RESOURCE}" \
-        --max-staleness 0 \
-        --num-data-storage-units 1 \
-        ${_COLO_FLAG} \
-        "${MODEL_ARGS[@]}" \
-        "${CKPT_ARGS[@]}" \
-        "${ROLLOUT_ARGS[@]}" \
-        "${TGSOPD_ARGS[@]}" \
-        "${OPD_REUSE_ARGS[@]}" \
-        "${OPTIMIZER_ARGS[@]}" \
-        "${GRPO_ARGS[@]}" \
-        "${WANDB_ARGS[@]}" \
-        "${SWANLAB_ARGS[@]}" \
-        "${PERF_ARGS[@]}" \
-        "${EVAL_ARGS[@]}" \
-        "${SGLANG_ARGS[@]}" \
-        "${CUSTOM_GENERATE_ARGS[@]}" \
-        "${MISC_ARGS[@]}" \
-        2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-${now}.log"
+    if [ -n "${TRAIN_RESOURCE_JSON:-}" ]; then
+        _RESOURCE="${TRAIN_RESOURCE_JSON}"
+        if [ "${TGSOPD_NO_COLOCATE:-0}" = "1" ]; then
+            _COLO_FLAG=""
+        else
+            _COLO_FLAG="--colocate"
+        fi
+    elif [ "${TGSOPD_NO_COLOCATE:-0}" = "1" ]; then
+        _COLO_FLAG=""
+        _RESOURCE="{\"actor\": [1, ${ACTOR_GPUS}], \"rollout\": [1, ${ROLLOUT_GPUS}]}"
+    else
+        _COLO_FLAG="--colocate"
+        _RESOURCE="{\"actor\": [1, ${STUDENT_GPUS}], \"rollout\": [1, ${STUDENT_GPUS}]}"
+    fi
+    echo "[TGSOPD] train mode=${MODE}, colocate_flag=${_COLO_FLAG:-none}, resource=${_RESOURCE}"
+    {
+        ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOB_ADDRESS:-http://127.0.0.1:${RELAX_RAY_DASHBOARD_PORT:-8265}}" \
+            --working-dir "${WORKING_DIR}" \
+            --runtime-env-json="${RUNTIME_ENV_JSON}" \
+            -- python3 -m relax.entrypoints.train \
+            --resource "${_RESOURCE}" \
+            --max-staleness 0 \
+            --num-data-storage-units 1 \
+            ${_COLO_FLAG} \
+            "${MODEL_ARGS[@]}" \
+            "${CKPT_ARGS[@]}" \
+            "${ROLLOUT_ARGS[@]}" \
+            "${TGSOPD_ARGS[@]}" \
+            "${OPD_REUSE_ARGS[@]}" \
+            "${OPTIMIZER_ARGS[@]}" \
+            "${GRPO_ARGS[@]}" \
+            "${WANDB_ARGS[@]}" \
+            "${SWANLAB_ARGS[@]}" \
+            "${PERF_ARGS[@]}" \
+            "${EVAL_ARGS[@]}" \
+            "${SGLANG_ARGS[@]}" \
+            "${CUSTOM_GENERATE_ARGS[@]}" \
+            "${MISC_ARGS[@]}"
+    } 2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-${now}.log" &
+    TRAIN_LAUNCH_PID=$!
+    wait "${TRAIN_LAUNCH_PID}"
 elif [ "${MODE}" = "async" ]; then
+    ASYNC_RESOURCE_JSON="${ASYNC_RESOURCE_JSON:-{\"actor\": [1, 2], \"rollout\": [1, 4], \"reference\": [1, 1], \"actor_fwd\": [1, 1], \"advantages\": [1, 0]}}"
+    MAX_STALENESS="${MAX_STALENESS:-0}"
+    NUM_ITERS_PER_TRAIN_UPDATE="${NUM_ITERS_PER_TRAIN_UPDATE:-1}"
+    REF_ACTOR_CONFIG_JSON="${REF_ACTOR_CONFIG_JSON:-{\"tensor_model_parallel_size\": 1, \"max_tokens_per_gpu\": 16384, \"sequence_parallel\": false, \"only_load_weight\": true}}"
+    echo "[TGSOPD] train mode=${MODE}, resource=${ASYNC_RESOURCE_JSON}, max_staleness=${MAX_STALENESS}, num_iters_per_train_update=${NUM_ITERS_PER_TRAIN_UPDATE}"
     ray job submit ${RAY_NO_WAIT:+--no-wait} --address="${RAY_JOB_ADDRESS:-http://127.0.0.1:${RELAX_RAY_DASHBOARD_PORT:-8265}}" \
         --working-dir "${WORKING_DIR}" \
         --runtime-env-json="${RUNTIME_ENV_JSON}" \
         -- python3 -m relax.entrypoints.train \
-        --resource '{"actor": [1, 2], "rollout": [1, 4], "reference": [1, 1], "actor_fwd": [1, 1], "advantages": [1, 0]}' \
-        --max-staleness 2 \
+        --resource "${ASYNC_RESOURCE_JSON}" \
+        --max-staleness "${MAX_STALENESS}" \
         --num-data-storage-units 1 \
-        --num-iters-per-train-update 8 \
-        --ref-actor-config '{"tensor_model_parallel_size": 1, "max_tokens_per_gpu": 16384, "sequence_parallel": false, "only_load_weight": true}' \
+        --num-iters-per-train-update "${NUM_ITERS_PER_TRAIN_UPDATE}" \
+        --ref-actor-config "${REF_ACTOR_CONFIG_JSON}" \
         --fully-async \
         "${MODEL_ARGS[@]}" \
         "${CKPT_ARGS[@]}" \
