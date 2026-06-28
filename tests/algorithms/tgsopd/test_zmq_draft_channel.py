@@ -56,6 +56,7 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     record_student_request_metadata,
     record_zmq_draft_chunk,
     record_zmq_draft_latency,
+    reset_student_session_after_reject,
     resolve_native_chunk_paired_config,
     resolve_student_draft_generate_route,
     resolve_student_draft_generate_url,
@@ -1608,6 +1609,148 @@ async def test_build_and_submit_student_draft_raises_on_native_chunk_fail_fast_s
     assert stats["student_stateful_session_generate_errors"] == 1
     assert stats["student_stateful_session_fallback_chunks"] == 1
     assert stats["student_stateful_session_fallback_reason"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_reset_student_session_after_reject_respects_disabled_flag(monkeypatch):
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        return {"success": True}
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    stats["native_chunk_reset_on_reject"] = False
+    client = TgsopdStatefulSessionClient("http://worker-a:30000", "req-1", "phase1_session")
+
+    await reset_student_session_after_reject(
+        args=Namespace(),
+        post_fn=fake_post,
+        stats=stats,
+        req_id="req-1",
+        student_url="http://worker-a:30000/generate",
+        stateful_session=client,
+    )
+
+    assert calls == []
+    assert stats["student_stateful_session_reset_attempts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_reset_student_session_after_reject_resets_stateful_session_when_enabled():
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        return {"success": True}
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    stats["native_chunk_reset_on_reject"] = True
+    client = TgsopdStatefulSessionClient("http://worker-a:30000", "req-1", "phase1_session")
+
+    await reset_student_session_after_reject(
+        args=Namespace(),
+        post_fn=fake_post,
+        stats=stats,
+        req_id="req-1",
+        student_url="http://worker-a:30000/generate",
+        stateful_session=client,
+    )
+
+    assert calls == [("http://worker-a:30000/tgsopd_session_reset", {"session_id": "req-1"}, None)]
+    assert stats["student_stateful_session_reset_attempts"] == 1
+    assert stats["student_stateful_session_reset_errors"] == 0
+
+
+@pytest.mark.asyncio
+async def test_reset_student_session_after_reject_records_stateless_fallback_on_reset_failure():
+    async def fake_post(url, payload, headers=None):
+        return {"success": False}
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    resolve_native_chunk_paired_config(
+        Namespace(
+            tgsopd_native_chunk_paired=True,
+            tgsopd_native_chunk_student_session="stateful",
+            tgsopd_native_chunk_session_fallback="stateless",
+            tgsopd_native_chunk_reset_on_reject=True,
+        ),
+        stats,
+    )
+    client = TgsopdStatefulSessionClient("http://worker-a:30000", "req-1", "phase1_session")
+
+    await reset_student_session_after_reject(
+        args=Namespace(),
+        post_fn=fake_post,
+        stats=stats,
+        req_id="req-1",
+        student_url="http://worker-a:30000/generate",
+        stateful_session=client,
+    )
+
+    assert stats["student_stateful_session_reset_attempts"] == 1
+    assert stats["student_stateful_session_reset_errors"] == 1
+    assert stats["student_stateful_session_fallback_reason"] == "reset_failed"
+    assert stats["native_chunk_session_fallback_reasons"] == "reset_failed"
+
+
+@pytest.mark.asyncio
+async def test_reset_student_session_after_reject_raises_on_fail_fast_reset_failure():
+    async def fake_post(url, payload, headers=None):
+        return {"success": False}
+
+    stats = init_zmq_draft_stats(draft_len=32)
+    resolve_native_chunk_paired_config(
+        Namespace(
+            tgsopd_native_chunk_paired=True,
+            tgsopd_native_chunk_student_session="stateful",
+            tgsopd_native_chunk_session_fallback="fail-fast",
+            tgsopd_native_chunk_reset_on_reject=True,
+        ),
+        stats,
+    )
+    client = TgsopdStatefulSessionClient("http://worker-a:30000", "req-1", "phase1_session")
+
+    with pytest.raises(RuntimeError, match="stateful session reset failed"):
+        await reset_student_session_after_reject(
+            args=Namespace(),
+            post_fn=fake_post,
+            stats=stats,
+            req_id="req-1",
+            student_url="http://worker-a:30000/generate",
+            stateful_session=client,
+        )
+
+    assert stats["student_stateful_session_reset_attempts"] == 1
+    assert stats["student_stateful_session_reset_errors"] == 2
+    assert stats["student_stateful_session_fallback_reason"] == "RuntimeError"
+
+
+@pytest.mark.asyncio
+async def test_reset_student_session_after_reject_closes_native_session_for_recreate(monkeypatch):
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        return {"success": True}
+
+    monkeypatch.setenv("TGSOPD_NATIVE_SESSION", "1")
+    stats = init_zmq_draft_stats(draft_len=32)
+    stats["native_chunk_reset_on_reject"] = True
+    stats["student_native_session_last_rid"] = "req-1:chunk-0"
+
+    await reset_student_session_after_reject(
+        args=Namespace(),
+        post_fn=fake_post,
+        stats=stats,
+        req_id="req-1",
+        student_url="http://worker-a:30000/generate",
+        stateful_session=None,
+    )
+
+    assert calls == [("http://worker-a:30000/close_session", {"session_id": "req-1"}, None)]
+    assert stats["student_stateful_session_reset_attempts"] == 1
+    assert "student_native_session_last_rid" not in stats
 
 
 def test_build_student_draft_headers_uses_session_id_for_consistent_hashing():

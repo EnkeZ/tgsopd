@@ -18,6 +18,18 @@ from relax.algorithms.tgsopd.stateful_session import (
 )
 
 
+def _load_bench_stateful_session_module():
+    import importlib.util
+    from pathlib import Path
+
+    script_path = Path(__file__).resolve().parents[3] / "examples" / "tgsopd" / "bench_stateful_session.py"
+    spec = importlib.util.spec_from_file_location("bench_stateful_session", script_path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_stateful_session_is_disabled_by_default(monkeypatch):
     monkeypatch.delenv("TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION", raising=False)
     args = Namespace()
@@ -441,14 +453,7 @@ async def test_measure_stateful_session_once_closes_session_after_generate_failu
 
 
 def test_bench_stateful_session_summarize_reports_errors():
-    import importlib.util
-    from pathlib import Path
-
-    script_path = Path(__file__).resolve().parents[3] / "examples" / "tgsopd" / "bench_stateful_session.py"
-    spec = importlib.util.spec_from_file_location("bench_stateful_session", script_path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
+    module = _load_bench_stateful_session_module()
 
     summary = module.summarize(
         [
@@ -463,14 +468,7 @@ def test_bench_stateful_session_summarize_reports_errors():
 
 
 def test_bench_stateful_session_summarize_reports_percentiles_and_cache_metrics():
-    import importlib.util
-    from pathlib import Path
-
-    script_path = Path(__file__).resolve().parents[3] / "examples" / "tgsopd" / "bench_stateful_session.py"
-    spec = importlib.util.spec_from_file_location("bench_stateful_session", script_path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
+    module = _load_bench_stateful_session_module()
 
     summary = module.summarize(
         [
@@ -506,25 +504,159 @@ def test_bench_stateful_session_summarize_reports_percentiles_and_cache_metrics(
 
 
 def test_bench_stateful_session_parse_args_defaults():
-    import importlib.util
-    from pathlib import Path
-
-    script_path = Path(__file__).resolve().parents[3] / "examples" / "tgsopd" / "bench_stateful_session.py"
-    spec = importlib.util.spec_from_file_location("bench_stateful_session", script_path)
-    module = importlib.util.module_from_spec(spec)
-    assert spec.loader is not None
-    spec.loader.exec_module(module)
+    module = _load_bench_stateful_session_module()
 
     args = module.parse_args(["--worker-url", "http://worker-a:30000", "--input-ids", "1,2,3"])
 
     assert args.worker_url == "http://worker-a:30000"
     assert args.input_ids == "1,2,3"
     assert args.draft_len == 32
+    assert args.chunks == 1
+    assert args.modes == "stateless,stateful"
+    assert args.partial_reject_at == -1
+    assert args.accept_tokens == 0
+    assert args.recovery_token_id is None
     assert args.repeat == 3
     assert args.timeout_ms == 30000
     assert args.temperature == 1.0
     assert args.top_p == 1.0
     assert args.top_k == -1
+
+
+
+def test_bench_stateful_session_parse_modes_normalizes_aliases_and_deduplicates():
+    module = _load_bench_stateful_session_module()
+
+    assert module.parse_modes("stateless_generate,stateful_session,native,sglang_native,native") == [
+        "stateless",
+        "stateful",
+        "sglang-native",
+    ]
+
+
+def test_bench_stateful_session_parse_modes_rejects_unknown_mode():
+    module = _load_bench_stateful_session_module()
+
+    with pytest.raises(ValueError, match="Unsupported benchmark mode"):
+        module.parse_modes("stateless,unknown")
+
+
+def test_bench_stateful_session_summarize_reports_sequence_metrics():
+    module = _load_bench_stateful_session_module()
+
+    summary = module.summarize(
+        [
+            {
+                "ok": True,
+                "mode": "stateful_session",
+                "latency_ms": 10.0,
+                "chunks": 3,
+                "input_tokens": 6,
+                "fallback_count": 1,
+                "reset_count": 1,
+            },
+            {
+                "ok": True,
+                "mode": "stateful_session",
+                "latency_ms": 20.0,
+                "chunks": 2,
+                "input_tokens": 4,
+                "fallback_count": 0,
+                "reset_count": 1,
+            },
+        ],
+        "stateful_session",
+    )
+
+    assert summary["fallback_count"] == 1
+    assert summary["reset_count"] == 2
+    assert summary["chunks_avg"] == 2.5
+    assert summary["input_tokens_avg"] == 5.0
+
+
+@pytest.mark.asyncio
+async def test_bench_stateful_sequence_resets_after_partial_reject():
+    module = _load_bench_stateful_session_module()
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        if url.endswith("/tgsopd_session_create"):
+            return {"success": True, "session_id": payload["session_id"], "mode": "phase1_fallback_only"}
+        if url.endswith("/tgsopd_session_generate"):
+            return {
+                "success": True,
+                "session_id": payload["session_id"],
+                "mode": "phase1_fallback_only",
+                "output": {"output_ids": [10 + len(calls), 20 + len(calls)], "meta_info": {"prompt_tokens": 3}},
+            }
+        if url.endswith("/tgsopd_session_reset"):
+            return {"success": True}
+        if url.endswith("/tgsopd_session_close"):
+            return {"success": True}
+        raise AssertionError(f"unexpected url {url}")
+
+    result = await module.measure_stateful_sequence(
+        worker_url="http://worker-a:30000",
+        post_fn=fake_post,
+        session_id="sess-1",
+        prefix_ids=[1, 2, 3],
+        chunks=2,
+        draft_len=2,
+        sampling_params={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
+        partial_reject_at=0,
+        accept_tokens=1,
+        recovery_token_id=99,
+    )
+
+    assert result["ok"] is True
+    assert result["reset_count"] == 1
+    assert result["fallback_count"] == 0
+    assert any(url == "http://worker-a:30000/tgsopd_session_reset" for url, _, _ in calls)
+    generate_payloads = [payload for url, payload, _ in calls if url.endswith("/tgsopd_session_generate")]
+    assert generate_payloads[0]["input_ids"] == [1, 2, 3]
+    assert generate_payloads[1]["input_ids"][-1] == 99
+
+
+@pytest.mark.asyncio
+async def test_bench_sglang_native_sequence_reopens_after_partial_reject():
+    module = _load_bench_stateful_session_module()
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append((url, payload, headers))
+        if url.endswith("/open_session"):
+            return {"success": True}
+        if url.endswith("/close_session"):
+            return {"success": True}
+        if url.endswith("/generate"):
+            return {"output_ids": [7 + len(calls), 8 + len(calls)], "meta_info": {"cached_tokens": 1}}
+        raise AssertionError(f"unexpected url {url}")
+
+    result = await module.measure_sglang_native_sequence(
+        worker_url="http://worker-a:30000",
+        post_fn=fake_post,
+        session_id="native-1",
+        prefix_ids=[1, 2, 3],
+        chunks=2,
+        draft_len=2,
+        sampling_params={"temperature": 1.0, "top_p": 1.0, "top_k": -1},
+        partial_reject_at=0,
+        accept_tokens=0,
+        recovery_token_id=88,
+    )
+
+    assert result["ok"] is True
+    assert result["reset_count"] == 1
+    open_calls = [call for call in calls if call[0] == "http://worker-a:30000/open_session"]
+    close_calls = [call for call in calls if call[0] == "http://worker-a:30000/close_session"]
+    generate_payloads = [payload for url, payload, _ in calls if url.endswith("/generate")]
+    assert len(open_calls) == 2
+    assert len(close_calls) == 2
+    assert generate_payloads[0]["session_params"]["id"] == "native-1"
+    assert "last_rid" not in generate_payloads[0]["session_params"]
+    assert "last_rid" not in generate_payloads[1]["session_params"]
+    assert generate_payloads[1]["input_ids"][-1] == 88
 
 
 def test_bench_stateful_session_can_run_help_without_pythonpath(tmp_path):

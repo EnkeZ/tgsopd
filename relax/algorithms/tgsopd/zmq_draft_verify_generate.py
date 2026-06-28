@@ -1279,6 +1279,58 @@ async def cancel_prefetch_task(prefetch_task: asyncio.Task | None) -> None:
         logger.warning("[TGSOPD][zmq-draft] one-step prefetch failed while cancelling: %s", exc)
 
 
+async def reset_student_session_after_reject(
+    *,
+    args: Namespace,
+    post_fn: Any,
+    stats: dict[str, Any],
+    req_id: str,
+    student_url: str,
+    stateful_session: TgsopdStatefulSessionClient | None,
+) -> None:
+    if not bool(stats.get("native_chunk_reset_on_reject", False)):
+        return
+
+    if stateful_session is not None:
+        try:
+            stats["student_stateful_session_reset_attempts"] += 1
+            reset_ok = await reset_tgsopd_stateful_session(stateful_session, post_fn)
+            if not reset_ok:
+                stats["student_stateful_session_reset_errors"] += 1
+                stats["student_stateful_session_fallback_reason"] = "reset_failed"
+                _add_native_chunk_fallback_reason(stats, "reset_failed")
+                if is_native_chunk_fail_fast_session_fallback(stats):
+                    raise RuntimeError("TGSOPD stateful session reset failed")
+        except Exception as exc:
+            stats["student_stateful_session_reset_errors"] += 1
+            stats["student_stateful_session_fallback_reason"] = type(exc).__name__
+            _add_native_chunk_fallback_reason(stats, type(exc).__name__)
+            logger.warning("[TGSOPD][zmq-draft] stateful session reset failed for req=%s: %s", req_id, exc)
+            if is_native_chunk_fail_fast_session_fallback(stats):
+                raise
+
+    if stats.get("student_native_session_last_rid") is not None:
+        from relax.algorithms.tgsopd.sglang_native_session import close_native_session, is_native_session_enabled
+
+        if is_native_session_enabled(args):
+            try:
+                stats["student_stateful_session_reset_attempts"] += 1
+                await close_native_session(
+                    student_url.rsplit("/generate", 1)[0] if "/generate" in student_url else student_url,
+                    post_fn,
+                    session_id=req_id,
+                )
+            except Exception as exc:
+                stats["student_stateful_session_reset_errors"] += 1
+                stats["student_stateful_session_fallback_reason"] = type(exc).__name__
+                _add_native_chunk_fallback_reason(stats, type(exc).__name__)
+                logger.warning("[TGSOPD][zmq-draft] native session close-on-reject failed for req=%s: %s", req_id, exc)
+                if is_native_chunk_fail_fast_session_fallback(stats):
+                    raise
+            finally:
+                stats.pop("student_native_session_last_rid", None)
+
+
 async def build_and_submit_student_draft(
     *,
     args: Namespace,
@@ -1841,17 +1893,14 @@ async def generate_zmq_draft_verify_tgsopd(
                 break
 
             if accept_len < len(candidate_token_ids) and len(generated_ids) < max_new_tokens:
-                if stateful_session is not None:
-                    try:
-                        stats["student_stateful_session_reset_attempts"] += 1
-                        reset_ok = await reset_tgsopd_stateful_session(stateful_session, post)
-                        if not reset_ok:
-                            stats["student_stateful_session_reset_errors"] += 1
-                    except Exception as exc:
-                        stats["student_stateful_session_reset_errors"] += 1
-                        logger.warning(
-                            "[TGSOPD][zmq-draft] stateful session reset failed for req=%s: %s", req_id, exc
-                        )
+                await reset_student_session_after_reject(
+                    args=args,
+                    post_fn=post,
+                    stats=stats,
+                    req_id=req_id,
+                    student_url=student_url,
+                    stateful_session=stateful_session,
+                )
                 if prefetch_task is not None and not prefetch_task.done():
                     if prefetch_start_step is not None:
                         discarded_prefetch_attempts[int(prefetch_start_step)] = (
@@ -1870,8 +1919,9 @@ async def generate_zmq_draft_verify_tgsopd(
                     stats,
                     recovery_ms=recovery_end_ms - recovery_start_ms,
                 )
-                # Phase 1B: recovery invalidates session KV, reset for next chunk
-                stats.pop("student_native_session_last_rid", None)
+                # Phase 1B: recovery invalidates native session KV; next chunk must recreate from full prefix.
+                if not bool(stats.get("native_chunk_reset_on_reject", False)):
+                    stats.pop("student_native_session_last_rid", None)
                 generated_ids.append(rec_token)
                 prefix_ids.append(rec_token)
                 teacher_topk_token_ids.append(recovery_topk)
