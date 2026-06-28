@@ -835,6 +835,36 @@ async def abort(args: Namespace, rollout_id: int) -> tuple[list[list[Sample]], l
     return aborted_samples, completed_protected_samples
 
 
+def _group_has_aborted_sample(group: list[Sample]) -> bool:
+    return any(sample.status == Sample.Status.ABORTED for sample in group)
+
+
+def _record_completed_rollout_group(
+    group: list[Sample],
+    *,
+    rollout_id: int,
+    data: list[list[Sample]],
+    batch_to_transfer: list[list[Sample]],
+    aborted_samples: list[list[Sample]],
+    state: GenerateState,
+    target_data_size: int,
+) -> int:
+    """Record a completed generation group and return trainable group count added."""
+    if _group_has_aborted_sample(group):
+        for sample in group:
+            if sample.response and "start_rollout_id" not in sample.metadata:
+                sample.metadata["start_rollout_id"] = rollout_id
+        aborted_samples.append(group)
+        state.remaining_batch_size -= 1
+        return 0
+
+    if len(data) < target_data_size:
+        batch_to_transfer.append(group)
+        data.append(group)
+        return 1
+    return 0
+
+
 async def generate_rollout_async(
     args: Namespace, rollout_id: int, data_source: Callable[[int], list[list[Sample]]], data_system_client: Any
 ) -> tuple[RolloutFnTrainOutput, list[list[Sample]]]:
@@ -929,19 +959,17 @@ async def generate_rollout_async(
                 state.remaining_batch_size -= 1
                 continue
 
-            # add the samples to the data
-            # NOTE: here we have not stored all the unused samples back to the data buffer.
-            if any(sample.status == Sample.Status.ABORTED for sample in group):
-                for sample in group:
-                    if sample.response and "start_rollout_id" not in sample.metadata:
-                        sample.metadata["start_rollout_id"] = rollout_id
-                aborted_samples.append(group)
-            elif len(data) < target_data_size:
-                batch_to_transfer.append(group)
-                total_transfer_samples += 1
-
-            if len(data) < target_data_size:
-                data.append(group)
+            added_trainable_groups = _record_completed_rollout_group(
+                group,
+                rollout_id=rollout_id,
+                data=data,
+                batch_to_transfer=batch_to_transfer,
+                aborted_samples=aborted_samples,
+                state=state,
+                target_data_size=target_data_size,
+            )
+            total_transfer_samples += added_trainable_groups
+            if added_trainable_groups:
                 pbar.update(args.n_samples_per_prompt)
                 # When batch is ready, spawn background transfer task (don't block generator)
                 # Create background task for transfer (don't await here!)

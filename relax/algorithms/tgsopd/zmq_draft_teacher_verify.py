@@ -49,12 +49,24 @@ def extract_topk_rows_from_teacher_response(
 
 
 def pull_student_draft_with_retry(
-    channel: Any, retry_sleep_s: float = 0.1
+    channel: Any,
+    retry_sleep_s: float = 0.1,
+    *,
+    log_timeout: bool = False,
 ) -> tuple[str, int, list[int], list[int], bool]:
+    timeout_count = 0
     while True:
         try:
             return channel.pull_student_draft()
-        except TimeoutError:
+        except TimeoutError as exc:
+            timeout_count += 1
+            if log_timeout:
+                print(
+                    f"[TGSOPD][zmq-draft-teacher] event=pull_timeout "
+                    f"worker={getattr(channel, 'worker_id', 'unknown')} "
+                    f"count={timeout_count} error={str(exc)[:300]}",
+                    flush=True,
+                )
             if retry_sleep_s > 0:
                 time.sleep(retry_sleep_s)
 
@@ -95,12 +107,28 @@ def build_verifier_draft_event_message(
     prefix_len: int,
     draft_len: int,
     queue_size: int,
+    *,
+    verifier_queue_ms: float | None = None,
+    verifier_total_ms: float | None = None,
+    teacher_http_ms: float | None = None,
+    teacher_topk_rows: int | None = None,
+    verifier_error: str | None = None,
 ) -> dict[str, Any]:
     message = (
         "[TGSOPD][zmq-draft-teacher] "
         f"event={event} req={req_id} start={start_step} "
         f"prefix_len={prefix_len} draft_len={draft_len} queue_size={queue_size}"
     )
+    if verifier_queue_ms is not None:
+        message += f" verifier_queue_ms={float(verifier_queue_ms):.2f}"
+    if verifier_total_ms is not None:
+        message += f" verifier_total_ms={float(verifier_total_ms):.2f}"
+    if teacher_http_ms is not None:
+        message += f" teacher_http_ms={float(teacher_http_ms):.2f}"
+    if teacher_topk_rows is not None:
+        message += f" teacher_topk_rows={int(teacher_topk_rows)}"
+    if verifier_error:
+        message += f" verifier_error={str(verifier_error)[:300]}"
     return {"message": message, "args": (message,), "flush": True}
 
 
@@ -192,18 +220,28 @@ async def forced_replay_topk(
     payload = build_teacher_replay_payload(prefix_ids, draft_token_ids, top_k, ids_only=ids_only)
     teacher_payload_bytes = compute_teacher_json_payload_size(payload)
     teacher_start = time.perf_counter()
-    try:
-        teacher_response, teacher_response_parse_ms = await post_teacher_generate(
-            client,
-            teacher_url.rstrip("/") + "/generate",
-            payload,
-            return_parse_ms=True,
-        )
-    except TypeError as exc:
-        if "return_parse_ms" not in str(exc):
-            raise
-        teacher_response = await post_teacher_generate(client, teacher_url.rstrip("/") + "/generate", payload)
-        teacher_response_parse_ms = 0.0
+    teacher_retry_count = 0
+    teacher_response_parse_ms = 0.0
+    while True:
+        try:
+            try:
+                teacher_response, teacher_response_parse_ms = await post_teacher_generate(
+                    client,
+                    teacher_url.rstrip("/") + "/generate",
+                    payload,
+                    return_parse_ms=True,
+                )
+            except TypeError as exc:
+                if "return_parse_ms" not in str(exc):
+                    raise
+                teacher_response = await post_teacher_generate(client, teacher_url.rstrip("/") + "/generate", payload)
+                teacher_response_parse_ms = 0.0
+            break
+        except httpx.TransportError:
+            teacher_retry_count += 1
+            if teacher_retry_count > 3:
+                raise
+            await asyncio.sleep(0.05 * teacher_retry_count)
     teacher_http_ms = (time.perf_counter() - teacher_start) * 1000.0
     topk_rows, logprob_rows = extract_topk_rows_from_teacher_response(
         teacher_response, draft_len=len(draft_token_ids), top_k=top_k
@@ -211,6 +249,7 @@ async def forced_replay_topk(
     metrics: dict[str, Any] = extract_teacher_cache_metrics(teacher_response)
     metrics.update(extract_teacher_ids_only_metrics(payload, teacher_response))
     metrics["teacher_http_ms"] = teacher_http_ms
+    metrics["teacher_retry_count"] = teacher_retry_count
     metrics["teacher_payload_bytes"] = teacher_payload_bytes
     metrics["teacher_response_bytes"] = compute_teacher_json_payload_size(teacher_response)
     metrics["teacher_response_parse_ms"] = teacher_response_parse_ms
@@ -264,9 +303,22 @@ async def process_teacher_draft_request(
     queued_at: float,
     ids_only: bool = True,
     consistency_check: bool = False,
+    event_queue_size: int | None = None,
 ) -> None:
     verifier_start = time.perf_counter()
     verifier_queue_ms = (verifier_start - queued_at) * 1000.0
+    print(
+        *build_verifier_draft_event_message(
+            event="processing",
+            req_id=req_id,
+            start_step=start_step,
+            prefix_len=len(prefix_ids),
+            draft_len=len(draft_token_ids),
+            queue_size=0 if event_queue_size is None else int(event_queue_size),
+            verifier_queue_ms=verifier_queue_ms,
+        )["args"],
+        flush=True,
+    )
     try:
         if consistency_check:
             topk_rows, logprob_rows, metrics = await forced_replay_topk_with_consistency_check(
@@ -292,6 +344,23 @@ async def process_teacher_draft_request(
     metrics["verifier_queue_ms"] = verifier_queue_ms
     metrics["verifier_total_ms"] = (time.perf_counter() - verifier_start) * 1000.0
     await asyncio.to_thread(ch.exchange_draft, req_id, start_step, topk_rows, logprob_rows, metrics)
+    event = "error" if metrics.get("verifier_error") else "sent"
+    print(
+        *build_verifier_draft_event_message(
+            event=event,
+            req_id=req_id,
+            start_step=start_step,
+            prefix_len=len(prefix_ids),
+            draft_len=len(draft_token_ids),
+            queue_size=0 if event_queue_size is None else int(event_queue_size),
+            verifier_queue_ms=metrics.get("verifier_queue_ms", verifier_queue_ms),
+            verifier_total_ms=metrics.get("verifier_total_ms", 0.0),
+            teacher_http_ms=metrics.get("teacher_http_ms", 0.0),
+            teacher_topk_rows=metrics.get("teacher_topk_rows", len(topk_rows)),
+            verifier_error=metrics.get("verifier_error"),
+        )["args"],
+        flush=True,
+    )
 
 
 def main() -> None:
@@ -305,7 +374,9 @@ def main() -> None:
     parser.add_argument("--teacher-url", required=True)
     parser.add_argument("--top-k", type=int, default=16)
     parser.add_argument("--timeout-ms", type=int, default=30000)
+    parser.add_argument("--pull-timeout-ms", type=int, default=5000)
     parser.add_argument("--concurrency", type=int, default=2)
+    parser.add_argument("--pullers", type=int, default=None)
     parser.add_argument("--disable-ids-only", action="store_true")
     parser.add_argument("--ids-only-consistency-check", action="store_true")
     args = parser.parse_args()
@@ -318,6 +389,8 @@ def main() -> None:
             timeout_ms=args.timeout_ms,
         )
         ch.connect()
+        pull_timeout_ms = min(int(args.timeout_ms), max(1000, int(args.pull_timeout_ms)))
+        teacher_http_timeout_ms = int(args.timeout_ms)
         print(
             *build_verifier_startup_message(
                 coord_endpoint=args.coord_endpoint,
@@ -330,15 +403,35 @@ def main() -> None:
             flush=True,
         )
         try:
-            queue: asyncio.Queue[tuple[str, int, list[int], list[int], float]] = asyncio.Queue(
-                maxsize=max(1, int(args.concurrency) * 2)
+            pull_channel = TeacherChannel(
+                args.coord_endpoint,
+                worker_id=f"{worker_id}_pull",
+                timeout_ms=pull_timeout_ms,
+            )
+            pull_channel.connect()
+            exchange_channels: list[TeacherChannel] = []
+            exchange_count = max(1, int(args.concurrency))
+            for worker_index in range(exchange_count):
+                worker_ch = TeacherChannel(
+                    args.coord_endpoint,
+                    worker_id=f"{worker_id}_{worker_index}",
+                    timeout_ms=args.timeout_ms,
+                )
+                worker_ch.connect()
+                exchange_channels.append(worker_ch)
+            draft_queue: asyncio.Queue[tuple[str, int, list[int], list[int], bool, float]] = asyncio.Queue(
+                maxsize=exchange_count
             )
 
-            async def _producer() -> None:
+            async def _puller() -> None:
                 while True:
                     req_id, start_step, prefix_ids, draft_token_ids, is_abort = await asyncio.to_thread(
-                        pull_student_draft_with_retry, ch
+                        pull_student_draft_with_retry,
+                        pull_channel,
+                        0.1,
+                        log_timeout=True,
                     )
+                    queued_at = time.perf_counter()
                     if is_abort:
                         print(
                             *build_verifier_draft_event_message(
@@ -347,12 +440,11 @@ def main() -> None:
                                 start_step=start_step,
                                 prefix_len=len(prefix_ids),
                                 draft_len=len(draft_token_ids),
-                                queue_size=queue.qsize(),
+                                queue_size=draft_queue.qsize(),
                             )["args"],
                             flush=True,
                         )
                         continue
-                    await queue.put((req_id, start_step, prefix_ids, draft_token_ids, time.perf_counter()))
                     print(
                         *build_verifier_draft_event_message(
                             event="pulled",
@@ -360,17 +452,18 @@ def main() -> None:
                             start_step=start_step,
                             prefix_len=len(prefix_ids),
                             draft_len=len(draft_token_ids),
-                            queue_size=queue.qsize(),
+                            queue_size=draft_queue.qsize(),
                         )["args"],
                         flush=True,
                     )
+                    await draft_queue.put((req_id, start_step, prefix_ids, draft_token_ids, is_abort, queued_at))
 
-            async def _worker(client: httpx.AsyncClient) -> None:
+            async def _worker(client: httpx.AsyncClient, worker_ch: TeacherChannel) -> None:
                 while True:
-                    req_id, start_step, prefix_ids, draft_token_ids, queued_at = await queue.get()
+                    req_id, start_step, prefix_ids, draft_token_ids, _is_abort, queued_at = await draft_queue.get()
                     try:
                         await process_teacher_draft_request(
-                            ch=ch,
+                            ch=worker_ch,
                             client=client,
                             teacher_url=args.teacher_url,
                             req_id=req_id,
@@ -381,16 +474,23 @@ def main() -> None:
                             queued_at=queued_at,
                             ids_only=not args.disable_ids_only,
                             consistency_check=args.ids_only_consistency_check,
+                            event_queue_size=draft_queue.qsize(),
                         )
                     finally:
-                        queue.task_done()
+                        draft_queue.task_done()
 
             limits = httpx.Limits(**build_teacher_http_limits_kwargs(args.concurrency))
-            async with httpx.AsyncClient(timeout=build_teacher_http_timeout(args.timeout_ms), limits=limits) as client:
-                workers = [asyncio.create_task(_worker(client)) for _ in range(max(1, int(args.concurrency)))]
-                producer = asyncio.create_task(_producer())
-                await asyncio.gather(producer, *workers)
+            async with httpx.AsyncClient(
+                timeout=build_teacher_http_timeout(teacher_http_timeout_ms), limits=limits
+            ) as client:
+                puller = asyncio.create_task(_puller())
+                workers = [asyncio.create_task(_worker(client, worker_ch)) for worker_ch in exchange_channels]
+                await asyncio.gather(puller, *workers)
         finally:
+            for worker_ch in locals().get("exchange_channels", []):
+                worker_ch.close()
+            if "pull_channel" in locals():
+                pull_channel.close()
             ch.close()
 
     asyncio.run(_loop())

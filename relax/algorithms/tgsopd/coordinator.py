@@ -210,6 +210,8 @@ class TGSOPDCoordinator:
         self._ctx = zmq.Context.instance()
         sock = self._ctx.socket(zmq.ROUTER)
         sock.setsockopt(zmq.LINGER, 0)
+        sock.setsockopt(zmq.SNDHWM, int(os.environ.get("TGSOPD_ZMQ_SNDHWM", "0") or 0))
+        sock.setsockopt(zmq.RCVHWM, int(os.environ.get("TGSOPD_ZMQ_RCVHWM", "0") or 0))
         sock.bind(self.endpoint)
         self._sock = sock
         self._stop_flag.clear()

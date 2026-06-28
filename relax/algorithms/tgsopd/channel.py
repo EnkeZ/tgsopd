@@ -38,6 +38,10 @@ from typing import Any, Hashable, List, Optional, Sequence, Tuple
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("TGSOPD_LOG_LEVEL", "WARN"))
 
+
+class TGSOPDDraftAbortedError(RuntimeError):
+    """Raised when coordinator aborts a submitted student draft before teacher top-k arrives."""
+
 try:
     import zmq
 except ImportError as e:  # pragma: no cover
@@ -315,6 +319,10 @@ class _DealerChannel:
         sock = self._ctx.socket(zmq.DEALER)
         sock.setsockopt(zmq.IDENTITY, self.worker_id.encode("utf-8"))
         sock.setsockopt(zmq.LINGER, 0)
+        # Draft/verify 长响应会产生大量 per-chunk DRAFT_TOPK 消息；默认 HWM=1000
+        # 在长尾 step 中可能触发 EAGAIN，静默丢 top-k 会让 student 永远等不到回复。
+        sock.setsockopt(zmq.SNDHWM, int(os.environ.get("TGSOPD_ZMQ_SNDHWM", "0") or 0))
+        sock.setsockopt(zmq.RCVHWM, int(os.environ.get("TGSOPD_ZMQ_RCVHWM", "0") or 0))
         # 注意：不要在 socket 上设 RCVTIMEO，否则 background poll 会一直 raise
         sock.setsockopt(zmq.SNDTIMEO, self.timeout_ms)
         sock.connect(self.endpoint)
@@ -566,8 +574,11 @@ class _DealerChannel:
         with self._send_lock:
             try:
                 self._sock.send(payload)
+            except zmq.Again as e:
+                raise TimeoutError(f"TGSOPD channel SEND timeout for role={self.role}") from e
             except Exception as e:
                 logger.warning(f"[TGSOPD][{self.role}] _send_nowait failed: {e}")
+                raise
 
     def _wait_all_slots(self, slots: Sequence[tuple]) -> List[dict]:
         """Wait for multiple reply slots concurrently (batch-safe, lower tail
@@ -626,7 +637,7 @@ class StudentChannel(_DealerChannel):
     def _decode_draft_topk_reply(self, req_id: str, reply: dict) -> DraftTopKPayload:
         t = reply.get("t")
         if t == MSG_ABORT:
-            return DraftTopKPayload(top_k_ids_rows=[], top_k_log_probs_rows=[])
+            raise TGSOPDDraftAbortedError(f"TGSOPD student draft aborted for req={req_id}: {reply}")
         if t != MSG_DRAFT_TOPK or reply.get("r") != req_id:
             raise RuntimeError(f"TGSOPD student draft unexpected reply: {reply}")
         return DraftTopKPayload(
@@ -764,6 +775,8 @@ class TeacherChannel(_DealerChannel):
         logprob_rows: Sequence[Sequence[float]],
         metrics: Optional[dict[str, Any]] = None,
     ) -> Tuple[List[int], bool]:
+        if self._ctx is None or self._sock is None:
+            return [], True
         self._send_nowait(encode_teacher_draft(req_id, start_step, topk_rows, logprob_rows, metrics=metrics))
         return [], False
 

@@ -13,6 +13,7 @@ from relax.algorithms.tgsopd.critical_path_trace import (
 )
 from relax.engine.rollout.sglang_rollout import (
     _attach_rollout_batch_active_state,
+    _record_completed_rollout_group,
     _run_sample_generation_with_active_state,
 )
 
@@ -128,6 +129,77 @@ def test_aggregate_rollout_timing_keeps_timing_metrics_without_tgsopd_metadata()
     assert metrics["perf_detail/rollout/get_samples_time/total"] == 4.0
     assert metrics["perf_detail/rollout/get_samples_time/mean"] == 2.0
     assert not any(key.startswith("tgsopd_tail/") for key in metrics)
+
+
+class SampleStatus:
+    COMPLETED = "completed"
+    ABORTED = "aborted"
+
+
+class RolloutSampleStub:
+    def __init__(self, status=SampleStatus.COMPLETED, response="response"):
+        self.status = status
+        self.response = response
+        self.metadata = {}
+
+
+class RolloutStateStub:
+    def __init__(self, remaining_batch_size):
+        self.remaining_batch_size = remaining_batch_size
+
+
+def test_record_completed_rollout_group_counts_only_trainable_samples(monkeypatch):
+    from relax.engine.rollout import sglang_rollout
+
+    monkeypatch.setattr(sglang_rollout.Sample, "Status", SampleStatus)
+    state = RolloutStateStub(remaining_batch_size=2)
+    data = []
+    batch_to_transfer = []
+    aborted_samples = []
+
+    added = _record_completed_rollout_group(
+        [RolloutSampleStub()],
+        rollout_id=0,
+        data=data,
+        batch_to_transfer=batch_to_transfer,
+        aborted_samples=aborted_samples,
+        state=state,
+        target_data_size=2,
+    )
+
+    assert added == 1
+    assert len(data) == 1
+    assert len(batch_to_transfer) == 1
+    assert aborted_samples == []
+    assert state.remaining_batch_size == 2
+
+
+def test_record_completed_rollout_group_excludes_aborted_samples_from_data(monkeypatch):
+    from relax.engine.rollout import sglang_rollout
+
+    monkeypatch.setattr(sglang_rollout.Sample, "Status", SampleStatus)
+    state = RolloutStateStub(remaining_batch_size=2)
+    data = []
+    batch_to_transfer = []
+    aborted_samples = []
+    group = [RolloutSampleStub(status=SampleStatus.ABORTED)]
+
+    added = _record_completed_rollout_group(
+        group,
+        rollout_id=3,
+        data=data,
+        batch_to_transfer=batch_to_transfer,
+        aborted_samples=aborted_samples,
+        state=state,
+        target_data_size=2,
+    )
+
+    assert added == 0
+    assert data == []
+    assert batch_to_transfer == []
+    assert aborted_samples == [group]
+    assert group[0].metadata["start_rollout_id"] == 3
+    assert state.remaining_batch_size == 1
 
 
 @pytest.mark.asyncio

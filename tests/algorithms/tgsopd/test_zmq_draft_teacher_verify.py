@@ -65,10 +65,41 @@ def test_build_verifier_draft_event_message_includes_request_shape_and_flush():
     assert "queue_size=1" in message_kwargs["message"]
     assert message_kwargs["flush"] is True
 
-    assert build_teacher_http_limits_kwargs(concurrency=8) == {
-        "max_connections": 8,
-        "max_keepalive_connections": 8,
-    }
+def test_build_verifier_draft_event_message_includes_completion_metrics_and_flush():
+    message_kwargs = build_verifier_draft_event_message(
+        event="sent",
+        req_id="req-1",
+        start_step=7,
+        prefix_len=11,
+        draft_len=32,
+        queue_size=1,
+        verifier_queue_ms=12.34,
+        verifier_total_ms=56.78,
+        teacher_http_ms=45.67,
+        teacher_topk_rows=32,
+    )
+
+    assert "event=sent" in message_kwargs["message"]
+    assert "verifier_queue_ms=12.34" in message_kwargs["message"]
+    assert "verifier_total_ms=56.78" in message_kwargs["message"]
+    assert "teacher_http_ms=45.67" in message_kwargs["message"]
+    assert "teacher_topk_rows=32" in message_kwargs["message"]
+    assert message_kwargs["flush"] is True
+
+
+def test_build_verifier_draft_event_message_includes_error_summary():
+    message_kwargs = build_verifier_draft_event_message(
+        event="error",
+        req_id="req-1",
+        start_step=7,
+        prefix_len=11,
+        draft_len=32,
+        queue_size=1,
+        verifier_error="TimeoutError: teacher replay timed out",
+    )
+
+    assert "event=error" in message_kwargs["message"]
+    assert "verifier_error=TimeoutError: teacher replay timed out" in message_kwargs["message"]
 
 
 def test_build_teacher_http_limits_kwargs_clamps_to_one():
