@@ -461,7 +461,10 @@ def extract_student_token_logprobs(meta_info: object, candidate_token_ids: list[
         if isinstance(row, (list, tuple)) and row:
             value = _coerce_float_or_none(row[0])
         elif isinstance(row, dict):
-            value = _coerce_float_or_none(row.get("logprob") or row.get("log_prob"))
+            if "logprob" in row:
+                value = _coerce_float_or_none(row.get("logprob"))
+            else:
+                value = _coerce_float_or_none(row.get("log_prob"))
         else:
             value = _coerce_float_or_none(row)
         if value is None:

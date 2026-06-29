@@ -2383,6 +2383,12 @@ def test_extract_student_token_logprobs_reads_pair_rows():
     assert extract_student_token_logprobs(meta_info, [10, 11, 12]) == pytest.approx([-0.1, -0.2, -0.3])
 
 
+def test_extract_student_token_logprobs_preserves_zero_logprob_dict_rows():
+    meta_info = {"output_token_logprobs": [{"logprob": 0.0}, {"logprob": -0.2}]}
+
+    assert extract_student_token_logprobs(meta_info, [10, 11]) == pytest.approx([0.0, -0.2])
+
+
 def test_record_zmq_draft_chunk_handles_empty_drafts():
     stats = init_zmq_draft_stats(draft_len=8)
 
