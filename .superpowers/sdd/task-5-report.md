@@ -56,7 +56,7 @@ DONE
   - Result: no output.
 
 ### Commit hash
-`9f66670`
+`2e3f61d`
 
 ### Self-review findings
 - Pending one-step prefetch requests submitted before risk is known are cancelled when their submitted draft length exceeds the capped next draft length.
