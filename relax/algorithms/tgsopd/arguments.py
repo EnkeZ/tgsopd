@@ -160,6 +160,42 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         help="Soft per-chunk student HTTP latency target for latency_aware adaptive draft policy; 0 disables it.",
     )
     group.add_argument(
+        "--tgsopd-zmq-draft-risk-attribution",
+        action="store_true",
+        help="Opt-in: log student confidence/risk attribution metrics for ZMQ draft/verify chunks.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-risk-scheduler",
+        type=str,
+        choices=("off", "cap", "two_speed"),
+        default="off",
+        help="Opt-in risk-aware scheduler mode for ZMQ draft/verify chunks.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-risk-low-conf-threshold",
+        type=float,
+        default=-5.0,
+        help="Logprob threshold used to count low-confidence student draft tokens for risk scheduling.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-risk-tail-tokens",
+        type=int,
+        default=8,
+        help="Number of trailing student draft tokens used for tail confidence risk metrics.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-risk-red-cap",
+        type=int,
+        default=28,
+        help="Maximum next draft length when risk scheduler classifies a chunk as red.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-risk-yellow-cap",
+        type=int,
+        default=40,
+        help="Maximum next draft length when risk scheduler classifies a chunk as yellow.",
+    )
+    group.add_argument(
         "--tgsopd-zmq-draft-teacher-url",
         type=str,
         default="http://127.0.0.1:30010",

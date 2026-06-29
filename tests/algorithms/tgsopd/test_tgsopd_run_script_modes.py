@@ -686,3 +686,32 @@ def test_run_script_registers_exit_cleanup_for_auto_launched_sidecars():
     assert 'kill "${COORD_PID}"' in cleanup_block
     assert '_relax_cleanup_force_free_teacher_port "${TEACHER_PORT}"' in cleanup_block
     assert '[ -n "${KEEP_EXTERNAL_PROCESSES:-}" ] && return 0' in cleanup_block
+
+
+def test_zmq_draft_risk_scheduler_env_is_forwarded_to_train_cli():
+    text = RUN_SCRIPT.read_text()
+    start_all = START_ALL.read_text()
+
+    assert "risk_scheduler=${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-off}" in start_all
+    assert '[ -n "${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-}" ]' in text
+    assert (
+        'TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-scheduler "${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER}")'
+        in text
+    )
+    assert (
+        'TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-low-conf-threshold "${TGSOPD_ZMQ_DRAFT_RISK_LOW_CONF_THRESHOLD}")'
+        in text
+    )
+    assert (
+        'TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-red-cap "${TGSOPD_ZMQ_DRAFT_RISK_RED_CAP}")'
+        in text
+    )
+
+
+def test_zmq_draft_risk_attribution_env_is_forwarded_to_train_cli():
+    text = RUN_SCRIPT.read_text()
+    start_all = START_ALL.read_text()
+
+    assert "risk_attribution=${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-0}" in start_all
+    assert 'if [ "${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-0}" = "1" ]; then' in text
+    assert "TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-attribution)" in text

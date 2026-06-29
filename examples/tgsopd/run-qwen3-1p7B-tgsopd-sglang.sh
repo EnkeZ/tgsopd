@@ -493,6 +493,14 @@ if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ]; then
     [ -n "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-target-accepted-per-call "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL}")
     [ -n "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-latency-backoff-ms "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS}")
     [ -n "${TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-target-latency-ms "${TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS}")
+    if [ "${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-0}" = "1" ]; then
+        TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-attribution)
+    fi
+    [ -n "${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-scheduler "${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER}")
+    [ -n "${TGSOPD_ZMQ_DRAFT_RISK_LOW_CONF_THRESHOLD:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-low-conf-threshold "${TGSOPD_ZMQ_DRAFT_RISK_LOW_CONF_THRESHOLD}")
+    [ -n "${TGSOPD_ZMQ_DRAFT_RISK_TAIL_TOKENS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-tail-tokens "${TGSOPD_ZMQ_DRAFT_RISK_TAIL_TOKENS}")
+    [ -n "${TGSOPD_ZMQ_DRAFT_RISK_RED_CAP:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-red-cap "${TGSOPD_ZMQ_DRAFT_RISK_RED_CAP}")
+    [ -n "${TGSOPD_ZMQ_DRAFT_RISK_YELLOW_CAP:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-yellow-cap "${TGSOPD_ZMQ_DRAFT_RISK_YELLOW_CAP}")
     if [ "${TGSOPD_ZMQ_DRAFT_DIRECT_WORKER:-0}" = "1" ]; then
         TGSOPD_ARGS+=(--tgsopd-zmq-draft-direct-worker)
     fi
