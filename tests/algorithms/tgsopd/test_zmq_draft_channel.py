@@ -54,6 +54,7 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     finalize_zmq_draft_stats,
     format_tgsopd_attribution_log_fields,
     generate_zmq_draft_verify_tgsopd,
+    init_risk_scheduler_stats,
     init_zmq_draft_stats,
     is_student_draft_direct_worker_enabled,
     record_adaptive_draft_state,
@@ -78,6 +79,7 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     update_adaptive_draft_len,
     update_adaptive_draft_len_with_state,
     update_gated_prefetch_full_accept_streak,
+    update_risk_attribution_stats,
 )
 from relax.utils.types import Sample
 
@@ -2339,6 +2341,22 @@ def test_extract_candidate_logprobs_accepts_tuple_dict_and_missing_entries():
     }
 
     assert extract_candidate_logprobs(meta_info, candidate_count=4) == [-0.1, -0.2, 0.0, 0.0]
+
+
+def test_update_risk_attribution_stats_records_last_confidence_values():
+    stats = init_risk_scheduler_stats(attribution_enabled=True, scheduler_mode="off")
+    summary = summarize_student_confidence([-0.2, -6.0, -0.5], low_conf_threshold=-5.0, tail_tokens=2)
+
+    update_risk_attribution_stats(stats, summary)
+
+    assert stats["risk_attribution_enabled"] is True
+    assert stats["risk_scheduler_mode"] == "off"
+    assert stats["risk_confidence_chunks"] == 1
+    assert stats["risk_confidence_min_last"] == pytest.approx(-6.0)
+    assert stats["risk_confidence_tail_min_last"] == pytest.approx(-6.0)
+    assert stats["risk_low_conf_count_last"] == 1
+    assert stats["risk_tail_low_conf_count_last"] == 1
+    assert stats["risk_first_low_conf_pos_last"] == 1
 
 
 def test_summarize_student_confidence_tracks_tail_and_low_confidence():

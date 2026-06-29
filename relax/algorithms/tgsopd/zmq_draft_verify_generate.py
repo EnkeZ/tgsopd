@@ -361,6 +361,17 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
     parts.extend(f"{field}={_coerce_float_metric(stats.get(field, 0.0)):.2f}" for field in float_fields)
     parts.extend(f"{field}={_coerce_float_metric(stats.get(field, 0.0)):.3f}" for field in ratio_fields)
     parts.extend(f"{field}={str(stats.get(field, '') or '')}" for field in string_fields)
+    parts.extend(
+        (
+            f"risk_attr={stats.get('risk_attribution_enabled')}",
+            f"risk_mode={stats.get('risk_scheduler_mode')}",
+            f"risk_conf_chunks={stats.get('risk_confidence_chunks')}",
+            f"risk_tail_min={stats.get('risk_confidence_tail_min_last')}",
+            f"risk_low={stats.get('risk_low_conf_count_last')}",
+            f"risk_tail_low={stats.get('risk_tail_low_conf_count_last')}",
+            f"risk_first_low={stats.get('risk_first_low_conf_pos_last')}",
+        )
+    )
     return " ".join(parts)
 
 
@@ -508,6 +519,42 @@ def summarize_student_confidence(
         "tail_low_conf_count": tail_low_count,
         "first_low_conf_pos": low_positions[0] if low_positions else -1,
     }
+
+
+def init_risk_scheduler_stats(*, attribution_enabled: bool, scheduler_mode: str) -> dict[str, object]:
+    return {
+        "risk_attribution_enabled": bool(attribution_enabled),
+        "risk_scheduler_mode": str(scheduler_mode or "off"),
+        "risk_confidence_chunks": 0,
+        "risk_confidence_min_last": 0.0,
+        "risk_confidence_avg_last": 0.0,
+        "risk_confidence_tail_min_last": 0.0,
+        "risk_confidence_tail_avg_last": 0.0,
+        "risk_low_conf_count_last": 0,
+        "risk_tail_low_conf_count_last": 0,
+        "risk_first_low_conf_pos_last": -1,
+        "risk_level_last": "off",
+        "risk_reason_last": "off",
+        "risk_score_last": 0.0,
+        "risk_cap_last": 0,
+        "risk_cap_applied": 0,
+        "risk_green_chunks": 0,
+        "risk_yellow_chunks": 0,
+        "risk_red_chunks": 0,
+    }
+
+
+def update_risk_attribution_stats(stats: dict[str, object], confidence_summary: dict[str, object]) -> None:
+    if not bool(confidence_summary.get("has_confidence", False)):
+        return
+    stats["risk_confidence_chunks"] = int(stats.get("risk_confidence_chunks", 0) or 0) + 1
+    stats["risk_confidence_min_last"] = float(confidence_summary.get("confidence_min", 0.0) or 0.0)
+    stats["risk_confidence_avg_last"] = float(confidence_summary.get("confidence_avg", 0.0) or 0.0)
+    stats["risk_confidence_tail_min_last"] = float(confidence_summary.get("confidence_tail_min", 0.0) or 0.0)
+    stats["risk_confidence_tail_avg_last"] = float(confidence_summary.get("confidence_tail_avg", 0.0) or 0.0)
+    stats["risk_low_conf_count_last"] = int(confidence_summary.get("low_conf_count", 0) or 0)
+    stats["risk_tail_low_conf_count_last"] = int(confidence_summary.get("tail_low_conf_count", 0) or 0)
+    stats["risk_first_low_conf_pos_last"] = int(confidence_summary.get("first_low_conf_pos", -1))
 
 
 def estimate_draft_risk(
@@ -1975,6 +2022,7 @@ async def build_and_submit_student_draft(
         "current_draft_len": int(current_draft_len),
         "candidate_token_ids": candidate_token_ids,
         "candidate_logprobs": candidate_logprobs,
+        "meta_info": student_response.get("meta_info", {}) or {},
         "student_http_ms": student_http_ms,
         "student_parse_ms": student_parse_ms,
         "student_logprob_parse_ms": student_logprob_parse_ms,
@@ -2096,6 +2144,14 @@ async def generate_zmq_draft_verify_tgsopd(
     router_student_url = resolve_student_draft_generate_url(args)
     student_headers = build_student_draft_headers(args, sample, req_id)
     stats = init_zmq_draft_stats(draft_len, draft_len_min=adaptive_min_len, draft_len_max=adaptive_max_len)
+    risk_attribution_enabled = bool(getattr(args, "tgsopd_zmq_draft_risk_attribution", False))
+    risk_scheduler_mode = str(getattr(args, "tgsopd_zmq_draft_risk_scheduler", "off") or "off")
+    stats.update(
+        init_risk_scheduler_stats(
+            attribution_enabled=risk_attribution_enabled,
+            scheduler_mode=risk_scheduler_mode,
+        )
+    )
     stats["draft_len_adaptive_policy"] = adaptive_policy
     stats["draft_len_target_accepted_per_call"] = target_accepted_per_call
     stats["draft_len_latency_backoff_ms"] = latency_backoff_ms
@@ -2266,6 +2322,14 @@ async def generate_zmq_draft_verify_tgsopd(
                 current_draft_len = int(draft_request.get("current_draft_len", current_draft_len) or current_draft_len)
             candidate_token_ids = draft_request["candidate_token_ids"]
             candidate_logprobs = draft_request["candidate_logprobs"]
+            student_meta_info = draft_request.get("meta_info", {}) if isinstance(draft_request, dict) else {}
+            risk_confidence_summary = summarize_student_confidence(
+                extract_student_token_logprobs(student_meta_info, candidate_token_ids),
+                low_conf_threshold=float(getattr(args, "tgsopd_zmq_draft_risk_low_conf_threshold", -5.0)),
+                tail_tokens=int(getattr(args, "tgsopd_zmq_draft_risk_tail_tokens", 8)),
+            )
+            if risk_attribution_enabled or risk_scheduler_mode != "off":
+                update_risk_attribution_stats(stats, risk_confidence_summary)
             student_http_ms = draft_request["student_http_ms"]
             student_parse_ms = draft_request["student_parse_ms"]
             student_logprob_parse_ms = draft_request["student_logprob_parse_ms"]
