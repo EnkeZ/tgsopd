@@ -379,6 +379,10 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
             f"risk_green={stats.get('risk_green_chunks')}",
             f"risk_yellow={stats.get('risk_yellow_chunks')}",
             f"risk_red={stats.get('risk_red_chunks')}",
+            f"risk_mode_last={stats.get('risk_mode_last')}",
+            f"risk_prefetch_blocked={stats.get('risk_prefetch_blocked')}",
+            f"risk_guarded={stats.get('risk_guarded_chunks')}",
+            f"risk_fast={stats.get('risk_fast_chunks')}",
         )
     )
     return " ".join(parts)
@@ -550,6 +554,38 @@ def init_risk_scheduler_stats(*, attribution_enabled: bool, scheduler_mode: str)
         "risk_green_chunks": 0,
         "risk_yellow_chunks": 0,
         "risk_red_chunks": 0,
+        "risk_mode_last": "off",
+        "risk_prefetch_blocked": 0,
+        "risk_guarded_chunks": 0,
+        "risk_fast_chunks": 0,
+    }
+
+
+def resolve_two_speed_scheduler_decision(
+    risk: dict[str, object],
+    *,
+    base_prefetch_enabled: bool,
+) -> dict[str, object]:
+    level = str(risk.get("risk_level", "yellow") or "yellow")
+    if level == "red":
+        return {
+            "risk_mode": "guarded",
+            "prefetch_allowed": False,
+            "verify_priority": "high",
+            "verify_batch_deadline_ms": 0.0,
+        }
+    if level == "green":
+        return {
+            "risk_mode": "fast",
+            "prefetch_allowed": bool(base_prefetch_enabled),
+            "verify_priority": "normal",
+            "verify_batch_deadline_ms": 1.0,
+        }
+    return {
+        "risk_mode": "normal",
+        "prefetch_allowed": bool(base_prefetch_enabled),
+        "verify_priority": "normal",
+        "verify_batch_deadline_ms": 0.0,
     }
 
 
@@ -2208,6 +2244,12 @@ async def generate_zmq_draft_verify_tgsopd(
     student_url = student_route.url
     stateful_session = await resolve_student_draft_stateful_session(args, student_route, req_id, post, stats)
     adaptive_state: dict[str, Any] = {}
+    risk_scheduler_decision = {
+        "risk_mode": "off",
+        "prefetch_allowed": bool(one_step_prefetch_enabled),
+        "verify_priority": "normal",
+        "verify_batch_deadline_ms": 0.0,
+    }
 
     ch = StudentChannel(
         coord_endpoint,
@@ -2387,9 +2429,14 @@ async def generate_zmq_draft_verify_tgsopd(
             has_eos_in_candidate = eos_token_id is not None and eos_token_id in candidate_token_ids
             optimistic_start_step = len(generated_ids) + len(candidate_token_ids)
             if (
+                one_step_prefetch_enabled
+                and not bool(risk_scheduler_decision.get("prefetch_allowed", one_step_prefetch_enabled))
+            ):
+                stats["risk_prefetch_blocked"] = int(stats.get("risk_prefetch_blocked", 0) or 0) + 1
+            if (
                 prefetch_task is None
                 and should_submit_gated_one_step_prefetch(
-                    enabled=one_step_prefetch_enabled,
+                    enabled=bool(risk_scheduler_decision.get("prefetch_allowed", one_step_prefetch_enabled)),
                     stats=stats,
                     candidate_token_ids=candidate_token_ids,
                     eos_token_id=eos_token_id,
@@ -2614,6 +2661,16 @@ async def generate_zmq_draft_verify_tgsopd(
                     max_len=adaptive_max_len,
                 )
                 update_risk_scheduler_stats(stats, risk, cap_applied=capped_draft_len < next_adaptive_draft_len)
+                if risk_scheduler_mode == "two_speed":
+                    risk_scheduler_decision = resolve_two_speed_scheduler_decision(
+                        risk,
+                        base_prefetch_enabled=bool(one_step_prefetch_enabled),
+                    )
+                    stats["risk_mode_last"] = str(risk_scheduler_decision["risk_mode"])
+                    if risk_scheduler_decision["risk_mode"] == "guarded":
+                        stats["risk_guarded_chunks"] = int(stats.get("risk_guarded_chunks", 0) or 0) + 1
+                    elif risk_scheduler_decision["risk_mode"] == "fast":
+                        stats["risk_fast_chunks"] = int(stats.get("risk_fast_chunks", 0) or 0) + 1
                 next_adaptive_draft_len = capped_draft_len
                 if prefetch_task is not None and prefetch_draft_len is not None and prefetch_draft_len > capped_draft_len:
                     if prefetch_start_step is not None:

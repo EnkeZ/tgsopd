@@ -66,6 +66,7 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     reset_student_session_after_reject,
     resolve_native_chunk_paired_config,
     resolve_student_draft_generate_route,
+    resolve_two_speed_scheduler_decision,
     resolve_student_draft_generate_url,
     resolve_student_draft_stateful_session,
     resolve_zmq_adaptive_draft_policy,
@@ -886,6 +887,44 @@ def test_pull_student_draft_with_retry_logs_timeout(capsys):
     assert result == ("req-1", 4, [1, 2, 3], [11, 22], False)
     assert "event=pull_timeout" in captured.out
     assert "worker=timeout-worker" in captured.out
+
+
+def test_resolve_two_speed_scheduler_decision_blocks_prefetch_for_red():
+    decision = resolve_two_speed_scheduler_decision(
+        {"risk_level": "red", "risk_reason": "low_conf_tail"},
+        base_prefetch_enabled=True,
+    )
+
+    assert decision == {
+        "risk_mode": "guarded",
+        "prefetch_allowed": False,
+        "verify_priority": "high",
+        "verify_batch_deadline_ms": 0.0,
+    }
+
+
+def test_resolve_two_speed_scheduler_decision_allows_prefetch_for_green_when_base_enabled():
+    decision = resolve_two_speed_scheduler_decision(
+        {"risk_level": "green", "risk_reason": "stable_full_accept"},
+        base_prefetch_enabled=True,
+    )
+
+    assert decision == {
+        "risk_mode": "fast",
+        "prefetch_allowed": True,
+        "verify_priority": "normal",
+        "verify_batch_deadline_ms": 1.0,
+    }
+
+
+def test_resolve_two_speed_scheduler_decision_keeps_prefetch_disabled_when_base_disabled():
+    decision = resolve_two_speed_scheduler_decision(
+        {"risk_level": "green", "risk_reason": "stable_full_accept"},
+        base_prefetch_enabled=False,
+    )
+
+    assert decision["risk_mode"] == "fast"
+    assert decision["prefetch_allowed"] is False
 
 
 def test_update_risk_scheduler_stats_counts_levels_and_caps():
