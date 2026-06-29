@@ -79,6 +79,7 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     update_adaptive_draft_len,
     update_adaptive_draft_len_with_state,
     update_gated_prefetch_full_accept_streak,
+    update_prefetch_cap_invariant_stats,
     update_risk_attribution_stats,
     update_risk_scheduler_stats,
 )
@@ -901,6 +902,21 @@ def test_update_risk_scheduler_stats_counts_levels_and_caps():
     assert stats["risk_red_chunks"] == 1
     assert stats["risk_yellow_chunks"] == 0
     assert stats["risk_green_chunks"] == 0
+
+
+def test_update_prefetch_cap_invariant_stats_discards_over_cap_prefetch():
+    stats = init_zmq_draft_stats(draft_len=4)
+
+    keep = update_prefetch_cap_invariant_stats(
+        stats,
+        prefetched={"candidate_token_ids": [1, 2, 3, 4]},
+        capped_next_draft_len=3,
+        risk_scheduler_mode="cap",
+    )
+
+    assert keep is False
+    assert stats["pipeline_prefetch_discarded_chunks"] == 1
+    assert stats["risk_prefetch_cap_discarded_chunks"] == 1
 
 
 def test_extract_topk_rows_from_teacher_response_uses_last_draft_positions():

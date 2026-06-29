@@ -277,6 +277,7 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "pipeline_prefetch_errors": 0,
         "pipeline_prefetch_wait_ms_sum": 0.0,
         "pipeline_prefetch_wait_ms_max": 0.0,
+        "risk_prefetch_cap_discarded_chunks": 0,
     }
 
 
@@ -655,6 +656,22 @@ def apply_risk_cap_to_draft_len(
         return base
     capped = min(base, cap_value)
     return max(int(min_len), min(int(max_len), capped))
+
+
+def update_prefetch_cap_invariant_stats(
+    stats: dict[str, Any],
+    prefetched: dict[str, Any] | None,
+    *,
+    capped_next_draft_len: int,
+    risk_scheduler_mode: str,
+) -> bool:
+    if risk_scheduler_mode not in ("cap", "two_speed") or prefetched is None:
+        return True
+    if len(prefetched.get("candidate_token_ids", []) or []) <= int(capped_next_draft_len):
+        return True
+    stats["pipeline_prefetch_discarded_chunks"] += 1
+    stats["risk_prefetch_cap_discarded_chunks"] = int(stats.get("risk_prefetch_cap_discarded_chunks", 0) or 0) + 1
+    return False
 
 
 def record_student_http_timing(stats: dict[str, Any], timing: dict[str, Any] | None) -> None:
@@ -2208,6 +2225,7 @@ async def generate_zmq_draft_verify_tgsopd(
     )
     prefetch_task = None
     prefetch_start_step = None
+    prefetch_draft_len = None
     prefetched = None
     discarded_prefetch_attempts: dict[int, int] = {}
     try:
@@ -2236,6 +2254,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     finally:
                         prefetch_task = None
                         prefetch_start_step = None
+                        prefetch_draft_len = None
                         prefetch_wait_ms = (time.perf_counter() - prefetch_wait_start) * 1000.0
                         stats["pipeline_prefetch_wait_ms_sum"] += prefetch_wait_ms
                         stats["pipeline_prefetch_wait_ms_max"] = max(
@@ -2259,6 +2278,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     finally:
                         prefetch_task = None
                         prefetch_start_step = None
+                        prefetch_draft_len = None
                         prefetch_wait_ms = (time.perf_counter() - prefetch_wait_start) * 1000.0
                         stats["pipeline_prefetch_wait_ms_sum"] += prefetch_wait_ms
                         stats["pipeline_prefetch_wait_ms_max"] = max(
@@ -2274,6 +2294,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     await cancel_prefetch_task(prefetch_task)
                     prefetch_task = None
                     prefetch_start_step = None
+                    prefetch_draft_len = None
                     prefetched = None
             remaining = max_new_tokens - len(generated_ids)
             current_draft_len = min(adaptive_draft_len, remaining)
@@ -2323,6 +2344,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     await cancel_prefetch_task(prefetch_task)
                     prefetch_task = None
                     prefetch_start_step = None
+                    prefetch_draft_len = None
                     prefetched = None
                 student_submit_start_ms = time.perf_counter() * 1000.0
                 draft_request = await build_and_submit_student_draft(
@@ -2380,6 +2402,7 @@ async def generate_zmq_draft_verify_tgsopd(
                 if next_draft_len > 0:
                     stats["pipeline_prefetch_submitted_chunks"] += 1
                     prefetch_start_step = optimistic_start_step
+                    prefetch_draft_len = next_draft_len
                     prefetch_task = asyncio.create_task(
                         build_and_submit_student_draft(
                             args=args,
@@ -2534,6 +2557,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     await cancel_prefetch_task(prefetch_task)
                     prefetch_task = None
                     prefetch_start_step = None
+                    prefetch_draft_len = None
                 recovery_topk = topk_rows[accept_len]
                 recovery_start = time.perf_counter()
                 recovery_start_ms = recovery_start * 1000.0
@@ -2591,6 +2615,27 @@ async def generate_zmq_draft_verify_tgsopd(
                 )
                 update_risk_scheduler_stats(stats, risk, cap_applied=capped_draft_len < next_adaptive_draft_len)
                 next_adaptive_draft_len = capped_draft_len
+                if prefetch_task is not None and prefetch_draft_len is not None and prefetch_draft_len > capped_draft_len:
+                    if prefetch_start_step is not None:
+                        discarded_prefetch_attempts[int(prefetch_start_step)] = (
+                            discarded_prefetch_attempts.get(int(prefetch_start_step), 0) + 1
+                        )
+                    stats["pipeline_prefetch_discarded_chunks"] += 1
+                    stats["pipeline_prefetch_cancelled_chunks"] += 1
+                    stats["risk_prefetch_cap_discarded_chunks"] = int(
+                        stats.get("risk_prefetch_cap_discarded_chunks", 0) or 0
+                    ) + 1
+                    await cancel_prefetch_task(prefetch_task)
+                    prefetch_task = None
+                    prefetch_start_step = None
+                    prefetch_draft_len = None
+                if not update_prefetch_cap_invariant_stats(
+                    stats,
+                    prefetched,
+                    capped_next_draft_len=capped_draft_len,
+                    risk_scheduler_mode=risk_scheduler_mode,
+                ):
+                    prefetched = None
             record_adaptive_draft_state(stats, adaptive_state)
             if next_adaptive_draft_len > adaptive_draft_len:
                 stats["draft_len_increase_chunks"] += 1
