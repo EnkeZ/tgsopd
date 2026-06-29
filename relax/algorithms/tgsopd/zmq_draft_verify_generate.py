@@ -710,6 +710,26 @@ def update_prefetch_cap_invariant_stats(
     return False
 
 
+def should_keep_one_step_prefetch_for_risk_decision(
+    stats: dict[str, Any],
+    *,
+    prefetch_task_present: bool,
+    prefetched: dict[str, Any] | None,
+    risk_scheduler_mode: str,
+    risk_scheduler_decision: dict[str, object],
+) -> bool:
+    if risk_scheduler_mode != "two_speed" or bool(risk_scheduler_decision.get("prefetch_allowed", True)):
+        return True
+    if not prefetch_task_present and prefetched is None:
+        return True
+    if prefetched is not None or prefetch_task_present:
+        stats["pipeline_prefetch_discarded_chunks"] += 1
+    if prefetch_task_present:
+        stats["pipeline_prefetch_cancelled_chunks"] += 1
+    stats["risk_prefetch_blocked"] = int(stats.get("risk_prefetch_blocked", 0) or 0) + 1
+    return False
+
+
 def record_student_http_timing(stats: dict[str, Any], timing: dict[str, Any] | None) -> None:
     timing = timing or {}
     metric_pairs = (
@@ -2671,6 +2691,28 @@ async def generate_zmq_draft_verify_tgsopd(
                         stats["risk_guarded_chunks"] = int(stats.get("risk_guarded_chunks", 0) or 0) + 1
                     elif risk_scheduler_decision["risk_mode"] == "fast":
                         stats["risk_fast_chunks"] = int(stats.get("risk_fast_chunks", 0) or 0) + 1
+                    if not should_keep_one_step_prefetch_for_risk_decision(
+                        stats,
+                        prefetch_task_present=prefetch_task is not None,
+                        prefetched=prefetched,
+                        risk_scheduler_mode=risk_scheduler_mode,
+                        risk_scheduler_decision=risk_scheduler_decision,
+                    ):
+                        if prefetched is not None:
+                            prefetched_start_step = int(prefetched.get("start_step", start_step))
+                            discarded_prefetch_attempts[prefetched_start_step] = (
+                                discarded_prefetch_attempts.get(prefetched_start_step, 0) + 1
+                            )
+                        if prefetch_task is not None:
+                            if prefetch_start_step is not None:
+                                discarded_prefetch_attempts[int(prefetch_start_step)] = (
+                                    discarded_prefetch_attempts.get(int(prefetch_start_step), 0) + 1
+                                )
+                            await cancel_prefetch_task(prefetch_task)
+                            prefetch_task = None
+                            prefetch_start_step = None
+                            prefetch_draft_len = None
+                        prefetched = None
                 next_adaptive_draft_len = capped_draft_len
                 if prefetch_task is not None and prefetch_draft_len is not None and prefetch_draft_len > capped_draft_len:
                     if prefetch_start_step is not None:

@@ -75,6 +75,7 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     resolve_zmq_latency_aware_draft_config,
     select_recovery_token,
     select_sticky_worker_url,
+    should_keep_one_step_prefetch_for_risk_decision,
     should_submit_gated_one_step_prefetch,
     summarize_student_confidence,
     update_adaptive_draft_len,
@@ -926,6 +927,28 @@ def test_resolve_two_speed_scheduler_decision_keeps_prefetch_disabled_when_base_
     assert decision["risk_mode"] == "fast"
     assert decision["prefetch_allowed"] is False
 
+
+def test_guarded_two_speed_decision_drops_pending_or_completed_prefetch():
+    stats = init_zmq_draft_stats(draft_len=4)
+    decision = {
+        "risk_mode": "guarded",
+        "prefetch_allowed": False,
+        "verify_priority": "high",
+        "verify_batch_deadline_ms": 0.0,
+    }
+
+    keep = should_keep_one_step_prefetch_for_risk_decision(
+        stats,
+        prefetch_task_present=True,
+        prefetched={"candidate_token_ids": [1, 2], "start_step": 8},
+        risk_scheduler_mode="two_speed",
+        risk_scheduler_decision=decision,
+    )
+
+    assert keep is False
+    assert stats["pipeline_prefetch_discarded_chunks"] == 1
+    assert stats["pipeline_prefetch_cancelled_chunks"] == 1
+    assert stats["risk_prefetch_blocked"] == 1
 
 def test_update_risk_scheduler_stats_counts_levels_and_caps():
     stats = init_risk_scheduler_stats(attribution_enabled=True, scheduler_mode="cap")
