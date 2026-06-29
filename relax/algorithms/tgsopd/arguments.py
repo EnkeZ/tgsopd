@@ -137,7 +137,7 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
     group.add_argument(
         "--tgsopd-zmq-draft-adaptive-policy",
         type=str,
-        choices=("accept_ratio", "accepted_per_call", "latency_aware"),
+        choices=("accept_ratio", "accepted_per_call", "latency_aware", "cost_aware"),
         default="accept_ratio",
         help="Adaptive draft length policy for outer-http ZMQ draft/verify.",
     )
@@ -247,5 +247,11 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         "--tgsopd-zmq-draft-one-step-prefetch",
         action="store_true",
         help="Opt-in: prefetch the next student draft after a full-accept chunk in legacy-ZMQ outer-http mode.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-prefetch-full-accept-streak",
+        type=int,
+        default=2,
+        help="Minimum previous full-accept chunk streak required before one-step prefetch is submitted.",
     )
     return parser

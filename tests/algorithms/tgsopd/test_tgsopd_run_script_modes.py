@@ -149,6 +149,28 @@ def test_zmq_draft_teacher_session_mode_env_is_forwarded_to_verifier():
     )
 
 
+def test_student_sglang_metrics_env_is_forwarded_to_rollout_cli():
+    text = RUN_SCRIPT.read_text()
+    start_all = START_ALL.read_text()
+
+    assert "student SGLang metrics:" in start_all
+    assert "export SGLANG_MEM_FRACTION_STATIC SGLANG_ROUTER_POLICY TGSOPD_STUDENT_SGLANG_ENABLE_METRICS" in start_all
+    assert 'if [ "${TGSOPD_STUDENT_SGLANG_ENABLE_METRICS:-0}" = "1" ]; then' in text
+    assert "SGLANG_ARGS+=(--sglang-enable-metrics)" in text
+
+
+def test_zmq_draft_prefetch_full_accept_streak_env_is_forwarded_to_train_cli():
+    text = RUN_SCRIPT.read_text()
+    start_all = START_ALL.read_text()
+
+    assert "prefetch_streak=${TGSOPD_ZMQ_DRAFT_PREFETCH_FULL_ACCEPT_STREAK:-2}" in start_all
+    assert '[ -n "${TGSOPD_ZMQ_DRAFT_PREFETCH_FULL_ACCEPT_STREAK:-}" ]' in text
+    assert (
+        'TGSOPD_ARGS+=(--tgsopd-zmq-draft-prefetch-full-accept-streak "${TGSOPD_ZMQ_DRAFT_PREFETCH_FULL_ACCEPT_STREAK}")'
+        in text
+    )
+
+
 def test_tgsopd_defaults_use_tokenizer_compatible_qwen_models():
     run_script = RUN_SCRIPT.read_text()
     start_all = START_ALL.read_text()

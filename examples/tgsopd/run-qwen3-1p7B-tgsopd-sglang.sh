@@ -502,6 +502,7 @@ if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ]; then
     if [ "${TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH:-0}" = "1" ]; then
         TGSOPD_ARGS+=(--tgsopd-zmq-draft-one-step-prefetch)
     fi
+    [ -n "${TGSOPD_ZMQ_DRAFT_PREFETCH_FULL_ACCEPT_STREAK:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-prefetch-full-accept-streak "${TGSOPD_ZMQ_DRAFT_PREFETCH_FULL_ACCEPT_STREAK}")
     if [ -n "${TGSOPD_ZMQ_DRAFT_COALESCE_LANE_KEY:-}" ]; then
         TGSOPD_ARGS+=(--tgsopd-zmq-draft-coalesce-lane-key "${TGSOPD_ZMQ_DRAFT_COALESCE_LANE_KEY}")
     fi
@@ -596,6 +597,9 @@ SGLANG_ARGS=(
     --sglang-attention-backend "${SGLANG_ATTENTION_BACKEND}"
     --sglang-router-policy "${SGLANG_ROUTER_POLICY}"
 )
+if [ "${TGSOPD_STUDENT_SGLANG_ENABLE_METRICS:-0}" = "1" ]; then
+    SGLANG_ARGS+=(--sglang-enable-metrics)
+fi
 if [ "${SGLANG_ATTENTION_BACKEND}" != "flashinfer" ]; then
     SGLANG_ARGS+=(--sglang-sampling-backend pytorch)
 fi

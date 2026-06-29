@@ -44,6 +44,7 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     build_student_draft_payload,
     build_student_draft_rid,
     compute_accept_prefix_len,
+    compute_cost_aware_draft_signals,
     compute_latency_aware_draft_signals,
     extract_candidate_logprobs,
     extract_sglang_cache_metrics,
@@ -65,11 +66,14 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     resolve_student_draft_stateful_session,
     resolve_zmq_adaptive_draft_policy,
     resolve_zmq_adaptive_draft_strategy,
+    resolve_zmq_draft_prefetch_full_accept_streak,
     resolve_zmq_latency_aware_draft_config,
     select_recovery_token,
     select_sticky_worker_url,
+    should_submit_gated_one_step_prefetch,
     update_adaptive_draft_len,
     update_adaptive_draft_len_with_state,
+    update_gated_prefetch_full_accept_streak,
 )
 from relax.utils.types import Sample
 
@@ -2559,6 +2563,173 @@ def test_update_adaptive_draft_len_with_state_accepted_per_call_latency_backoff_
     assert state["last_effective_adjustment"] == "none"
 
 
+def test_compute_cost_aware_draft_signals_tracks_recent_p75_and_waste():
+    state = {"accepted_len_window": [20, 24, 28]}
+
+    signals = compute_cost_aware_draft_signals(
+        drafted=32,
+        accepted=16,
+        recovered=True,
+        state=state,
+        min_len=24,
+        max_len=48,
+        step=4,
+        target_accepted_per_call=28,
+        student_http_ms=300.0,
+        latency_backoff_ms=800.0,
+    )
+
+    assert signals["accepted_p75"] == 24
+    assert signals["cost_target"] == 28
+    assert signals["recovery_backoff_target"] == 28
+    assert signals["waste_ratio"] == pytest.approx(0.5)
+    assert signals["low_accept"] is True
+    assert signals["reason"] == "recovery_backoff"
+
+
+def test_update_adaptive_draft_len_with_state_cost_aware_decreases_to_recovery_target():
+    state = {}
+
+    next_len = update_adaptive_draft_len_with_state(
+        40,
+        drafted=40,
+        accepted=22,
+        recovered=True,
+        state=state,
+        adaptive_policy="cost_aware",
+        target_accepted_per_call=28,
+        student_http_ms=450.0,
+        latency_backoff_ms=800.0,
+    )
+
+    assert next_len == 36
+    assert state["last_adjustment"] == "decrease"
+    assert state["last_effective_adjustment"] == "decrease"
+    assert state["last_latency_scheduler_reason"] == "recovery_backoff"
+    assert state["last_waste_ratio"] == pytest.approx(18 / 40)
+
+
+def test_update_adaptive_draft_len_with_state_cost_aware_increases_after_full_accept_streak():
+    state = {}
+
+    first = update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="cost_aware",
+        target_accepted_per_call=28,
+        student_http_ms=400.0,
+        latency_backoff_ms=800.0,
+    )
+    second = update_adaptive_draft_len_with_state(
+        first,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="cost_aware",
+        target_accepted_per_call=28,
+        student_http_ms=420.0,
+        latency_backoff_ms=800.0,
+    )
+
+    assert first == 32
+    assert second == 36
+    assert state["last_adjustment"] == "increase"
+    assert state["last_effective_adjustment"] == "increase"
+    assert state["last_cost_aware_p75"] == 32
+    assert state["last_cost_aware_target"] == 36
+
+
+def test_update_adaptive_draft_len_with_state_cost_aware_uses_recent_p75_to_limit_waste():
+    state = {"accepted_len_window": [20, 22, 24, 24]}
+
+    next_len = update_adaptive_draft_len_with_state(
+        40,
+        drafted=40,
+        accepted=24,
+        recovered=False,
+        state=state,
+        adaptive_policy="cost_aware",
+        target_accepted_per_call=36,
+        student_http_ms=500.0,
+        latency_backoff_ms=800.0,
+    )
+
+    assert next_len == 28
+    assert state["last_adjustment"] == "decrease"
+    assert state["last_latency_scheduler_reason"] == "waste_backoff"
+    assert state["last_cost_aware_p75"] == 24
+    assert state["last_cost_aware_target"] == 28
+
+
+def test_update_adaptive_draft_len_with_state_cost_aware_adopted_prefetch_holds_high_accept_ratio():
+    state = {"accepted_len_window": [32, 36, 40, 40]}
+
+    next_len = update_adaptive_draft_len_with_state(
+        44,
+        drafted=44,
+        accepted=40,
+        recovered=False,
+        state=state,
+        adaptive_policy="cost_aware",
+        target_accepted_per_call=56,
+        student_http_ms=500.0,
+        latency_backoff_ms=800.0,
+        prefetch_adopted=True,
+    )
+
+    assert next_len == 44
+    assert state["last_adjustment"] == "none"
+    assert state["last_effective_adjustment"] == "none"
+    assert state["last_latency_scheduler_reason"] == "hold"
+    assert state["last_accept_ratio"] == pytest.approx(40 / 44)
+
+
+def test_update_adaptive_draft_len_with_state_cost_aware_adopted_prefetch_still_backs_off_low_accept_ratio():
+    state = {"accepted_len_window": [24, 24, 28, 28]}
+
+    next_len = update_adaptive_draft_len_with_state(
+        44,
+        drafted=44,
+        accepted=20,
+        recovered=False,
+        state=state,
+        adaptive_policy="cost_aware",
+        target_accepted_per_call=56,
+        student_http_ms=500.0,
+        latency_backoff_ms=800.0,
+        prefetch_adopted=True,
+    )
+
+    assert next_len < 44
+    assert state["last_adjustment"] == "decrease"
+    assert state["last_latency_scheduler_reason"] == "waste_backoff"
+
+
+def test_update_adaptive_draft_len_with_state_cost_aware_latency_backoff_blocks_increase():
+    state = {}
+
+    next_len = update_adaptive_draft_len_with_state(
+        32,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        state=state,
+        adaptive_policy="cost_aware",
+        target_accepted_per_call=28,
+        student_http_ms=900.0,
+        latency_backoff_ms=800.0,
+    )
+
+    assert next_len == 32
+    assert state["last_adjustment"] == "latency_backoff"
+    assert state["last_effective_adjustment"] == "none"
+    assert state["last_latency_too_high"] is True
+
+
 def test_compute_latency_aware_draft_signals_combines_acceptance_and_latency():
     signals = compute_latency_aware_draft_signals(
         drafted=32,
@@ -2770,6 +2941,29 @@ def test_record_adaptive_draft_state_records_latency_aware_signals_for_attributi
     assert stats["draft_len_last_scheduler_reason"] == "latency_over_target"
 
 
+def test_record_adaptive_draft_state_records_cost_aware_signals_for_attribution():
+    stats = init_zmq_draft_stats(draft_len=32)
+    state = {}
+
+    update_adaptive_draft_len_with_state(
+        40,
+        drafted=40,
+        accepted=24,
+        recovered=True,
+        state=state,
+        adaptive_policy="cost_aware",
+        target_accepted_per_call=28,
+        student_http_ms=500.0,
+        latency_backoff_ms=800.0,
+    )
+    record_adaptive_draft_state(stats, state)
+
+    assert stats["draft_len_last_scheduler_reason"] == "recovery_backoff"
+    assert stats["draft_len_last_cost_aware_p75"] == 24
+    assert stats["draft_len_last_cost_aware_target"] == 28
+    assert stats["draft_len_last_waste_ratio"] == pytest.approx(0.4)
+
+
 def test_record_adaptive_draft_state_keeps_last_effective_adjustment_across_cooldown():
     stats = init_zmq_draft_stats(draft_len=32)
 
@@ -2888,6 +3082,15 @@ def test_resolve_zmq_adaptive_draft_strategy_accepts_latency_aware_policy():
     assert resolve_zmq_adaptive_draft_strategy(_Args()) == ("latency_aware", 24, 900.0)
 
 
+def test_resolve_zmq_adaptive_draft_strategy_accepts_cost_aware_policy():
+    class _Args:
+        tgsopd_zmq_draft_adaptive_policy = "cost_aware"
+        tgsopd_zmq_draft_target_accepted_per_call = 30
+        tgsopd_zmq_draft_latency_backoff_ms = 700
+
+    assert resolve_zmq_adaptive_draft_strategy(_Args()) == ("cost_aware", 30, 700.0)
+
+
 def test_resolve_zmq_latency_aware_draft_config_clamps_negative_and_reads_positive_values():
     class _DefaultArgs:
         pass
@@ -2915,21 +3118,144 @@ def test_tgsopd_latency_aware_adaptive_chunk_arguments_parse():
             "600",
         ]
     )
+    cost_aware_args = parser.parse_args(["--tgsopd-zmq-draft-adaptive-policy", "cost_aware"])
 
     assert default_args.tgsopd_zmq_draft_adaptive_policy == "accept_ratio"
     assert default_args.tgsopd_zmq_draft_target_latency_ms == 0.0
     assert enabled_args.tgsopd_zmq_draft_adaptive_policy == "latency_aware"
     assert enabled_args.tgsopd_zmq_draft_target_latency_ms == 600.0
+    assert cost_aware_args.tgsopd_zmq_draft_adaptive_policy == "cost_aware"
 
 
 def test_tgsopd_one_step_prefetch_argument_defaults_off_and_can_enable():
     parser = add_tgsopd_arguments(ArgumentParser())
 
     default_args = parser.parse_args([])
-    enabled_args = parser.parse_args(["--tgsopd-zmq-draft-one-step-prefetch"])
+    enabled_args = parser.parse_args(
+        [
+            "--tgsopd-zmq-draft-one-step-prefetch",
+            "--tgsopd-zmq-draft-prefetch-full-accept-streak",
+            "3",
+        ]
+    )
 
     assert default_args.tgsopd_zmq_draft_one_step_prefetch is False
+    assert default_args.tgsopd_zmq_draft_prefetch_full_accept_streak == 2
     assert enabled_args.tgsopd_zmq_draft_one_step_prefetch is True
+    assert enabled_args.tgsopd_zmq_draft_prefetch_full_accept_streak == 3
+
+
+def test_resolve_zmq_draft_prefetch_full_accept_streak_reads_args_and_env(monkeypatch):
+    class _Args:
+        pass
+
+    class _ConfiguredArgs:
+        tgsopd_zmq_draft_prefetch_full_accept_streak = 4
+
+    class _NegativeArgs:
+        tgsopd_zmq_draft_prefetch_full_accept_streak = -1
+
+    monkeypatch.delenv("TGSOPD_ZMQ_DRAFT_PREFETCH_FULL_ACCEPT_STREAK", raising=False)
+    assert resolve_zmq_draft_prefetch_full_accept_streak(_Args()) == 2
+    assert resolve_zmq_draft_prefetch_full_accept_streak(_ConfiguredArgs()) == 4
+    assert resolve_zmq_draft_prefetch_full_accept_streak(_NegativeArgs()) == 0
+
+    monkeypatch.setenv("TGSOPD_ZMQ_DRAFT_PREFETCH_FULL_ACCEPT_STREAK", "3")
+    assert resolve_zmq_draft_prefetch_full_accept_streak(_Args()) == 3
+
+    monkeypatch.setenv("TGSOPD_ZMQ_DRAFT_PREFETCH_FULL_ACCEPT_STREAK", "bad")
+    assert resolve_zmq_draft_prefetch_full_accept_streak(_Args()) == 2
+
+
+def test_should_submit_gated_one_step_prefetch_blocks_until_full_accept_streak():
+    stats = init_zmq_draft_stats(draft_len=32)
+    stats["pipeline_prefetch_full_accept_streak_required"] = 2
+
+    assert not should_submit_gated_one_step_prefetch(
+        enabled=True,
+        stats=stats,
+        candidate_token_ids=[10, 11],
+        eos_token_id=None,
+        optimistic_start_step=2,
+        max_new_tokens=4,
+    )
+    assert stats["pipeline_prefetch_gate_blocked_chunks"] == 1
+
+    stats["pipeline_prefetch_full_accept_streak"] = 2
+    assert should_submit_gated_one_step_prefetch(
+        enabled=True,
+        stats=stats,
+        candidate_token_ids=[10, 11],
+        eos_token_id=None,
+        optimistic_start_step=2,
+        max_new_tokens=4,
+    )
+    assert stats["pipeline_prefetch_gate_blocked_chunks"] == 1
+
+
+def test_should_submit_gated_one_step_prefetch_rejects_disabled_eos_and_finished_cases():
+    stats = init_zmq_draft_stats(draft_len=32)
+    stats["pipeline_prefetch_full_accept_streak"] = 2
+    stats["pipeline_prefetch_full_accept_streak_required"] = 2
+
+    assert not should_submit_gated_one_step_prefetch(
+        enabled=False,
+        stats=stats,
+        candidate_token_ids=[10],
+        eos_token_id=None,
+        optimistic_start_step=1,
+        max_new_tokens=2,
+    )
+    assert not should_submit_gated_one_step_prefetch(
+        enabled=True,
+        stats=stats,
+        candidate_token_ids=[10],
+        eos_token_id=10,
+        optimistic_start_step=1,
+        max_new_tokens=2,
+    )
+    assert not should_submit_gated_one_step_prefetch(
+        enabled=True,
+        stats=stats,
+        candidate_token_ids=[10],
+        eos_token_id=None,
+        optimistic_start_step=2,
+        max_new_tokens=2,
+    )
+    assert stats["pipeline_prefetch_gate_blocked_chunks"] == 0
+
+
+def test_update_gated_prefetch_full_accept_streak_tracks_accepts_and_resets_on_recovery():
+    stats = init_zmq_draft_stats(draft_len=32)
+
+    update_gated_prefetch_full_accept_streak(
+        stats,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        eos_after_accept=False,
+        has_remaining_after_accept=True,
+    )
+    update_gated_prefetch_full_accept_streak(
+        stats,
+        drafted=32,
+        accepted=32,
+        recovered=False,
+        eos_after_accept=False,
+        has_remaining_after_accept=True,
+    )
+    assert stats["pipeline_prefetch_full_accept_streak"] == 2
+
+    update_gated_prefetch_full_accept_streak(
+        stats,
+        drafted=32,
+        accepted=20,
+        recovered=True,
+        eos_after_accept=False,
+        has_remaining_after_accept=True,
+    )
+    assert stats["pipeline_prefetch_full_accept_streak"] == 0
+    assert stats["pipeline_prefetch_recovery_reset_chunks"] == 1
 
 
 @pytest.mark.asyncio
@@ -3087,6 +3413,7 @@ async def test_zmq_draft_verify_one_step_prefetch_starts_during_teacher_wait(mon
             tgsopd_zmq_draft_len=1,
             tgsopd_step_timeout_ms=10000,
             tgsopd_zmq_draft_one_step_prefetch=True,
+            tgsopd_zmq_draft_prefetch_full_accept_streak=0,
         ),
         sample,
         {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
@@ -3183,6 +3510,7 @@ async def test_zmq_draft_verify_one_step_prefetch_waits_pending_match_and_adopts
                 tgsopd_zmq_draft_len=1,
                 tgsopd_step_timeout_ms=10000,
                 tgsopd_zmq_draft_one_step_prefetch=True,
+                tgsopd_zmq_draft_prefetch_full_accept_streak=0,
             ),
             sample,
             {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
@@ -3276,6 +3604,7 @@ async def test_zmq_draft_verify_one_step_prefetch_adopts_full_accept_next_draft(
             tgsopd_zmq_draft_len=1,
             tgsopd_step_timeout_ms=10000,
             tgsopd_zmq_draft_one_step_prefetch=True,
+            tgsopd_zmq_draft_prefetch_full_accept_streak=0,
         ),
         sample,
         {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
@@ -3358,6 +3687,7 @@ async def test_zmq_draft_verify_optimistic_prefetch_discards_after_rejection(mon
             tgsopd_zmq_draft_len=1,
             tgsopd_step_timeout_ms=10000,
             tgsopd_zmq_draft_one_step_prefetch=True,
+            tgsopd_zmq_draft_prefetch_full_accept_streak=0,
         ),
         sample,
         {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
@@ -3440,6 +3770,7 @@ async def test_zmq_draft_verify_optimistic_prefetch_cancels_pending_after_reject
                 tgsopd_zmq_draft_len=1,
                 tgsopd_step_timeout_ms=10000,
                 tgsopd_zmq_draft_one_step_prefetch=True,
+                tgsopd_zmq_draft_prefetch_full_accept_streak=0,
             ),
             sample,
             {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
@@ -3520,6 +3851,7 @@ async def test_zmq_draft_verify_optimistic_prefetch_error_falls_back_to_normal_d
             tgsopd_zmq_draft_len=1,
             tgsopd_step_timeout_ms=10000,
             tgsopd_zmq_draft_one_step_prefetch=True,
+            tgsopd_zmq_draft_prefetch_full_accept_streak=0,
         ),
         sample,
         {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
@@ -4053,10 +4385,10 @@ def test_record_student_runtime_attribution_extracts_optional_sglang_timing_and_
         response={
             "output_ids": [4],
             "meta_info": {
-                "queue_time": 0.001,
-                "prefill_time": 0.002,
-                "decode_time": 0.003,
-                "total_time": 0.004,
+                "queue_time_ms": 1.0,
+                "prefill_launch_latency_ms": 2.0,
+                "decode_time_ms": 3.0,
+                "e2e_latency_ms": 4.0,
             },
         },
         response_parse_ms=0.5,

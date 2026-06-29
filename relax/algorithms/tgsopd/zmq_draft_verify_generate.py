@@ -124,6 +124,9 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "draft_len_last_latency_over_target": False,
         "draft_len_latency_high_streak_max": 0,
         "draft_len_last_scheduler_reason": "",
+        "draft_len_last_cost_aware_p75": 0,
+        "draft_len_last_cost_aware_target": 0,
+        "draft_len_last_waste_ratio": 0.0,
         "student_draft_ms_sum": 0.0,
         "student_draft_ms_max": 0.0,
         "student_http_ms_sum": 0.0,
@@ -263,6 +266,10 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "student_coalescer_errors": 0,
         "pipeline_one_step_prefetch_enabled": False,
         "pipeline_prefetch_mode": "off",
+        "pipeline_prefetch_full_accept_streak": 0,
+        "pipeline_prefetch_full_accept_streak_required": 2,
+        "pipeline_prefetch_gate_blocked_chunks": 0,
+        "pipeline_prefetch_recovery_reset_chunks": 0,
         "pipeline_prefetch_submitted_chunks": 0,
         "pipeline_prefetch_adopted_chunks": 0,
         "pipeline_prefetch_discarded_chunks": 0,
@@ -311,6 +318,8 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
         "teacher_topk_rows_sum",
         "straggler_slowest_chunk_id",
         "draft_len_last_accepted_per_call",
+        "draft_len_last_cost_aware_p75",
+        "draft_len_last_cost_aware_target",
         "draft_len_last_latency_too_high",
         "draft_len_last_latency_over_target",
         "aborted",
@@ -339,7 +348,7 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
         "draft_len_last_latency_backoff_ms",
         "draft_len_last_target_latency_ms",
     )
-    ratio_fields = ("draft_len_last_accept_ratio",)
+    ratio_fields = ("draft_len_last_accept_ratio", "draft_len_last_waste_ratio")
     string_fields = (
         "student_worker_hash",
         "straggler_slowest_chunk_route_mode",
@@ -401,6 +410,8 @@ def _coerce_seconds_or_ms_to_ms(value: Any) -> float:
 def _first_meta_timing_ms(meta_info: dict[str, Any], keys: tuple[str, ...]) -> float:
     for key in keys:
         if key in meta_info and meta_info.get(key) is not None:
+            if key.endswith("_ms"):
+                return _coerce_float_metric(meta_info.get(key))
             return _coerce_seconds_or_ms_to_ms(meta_info.get(key))
     return 0.0
 
@@ -409,11 +420,23 @@ def extract_sglang_timing_metrics(meta_info: dict[str, Any]) -> dict[str, float]
     meta_info = meta_info or {}
     return {
         "queue": _first_meta_timing_ms(meta_info, ("queue_ms", "queue_time_ms", "queue_time", "queue")),
-        "prefill": _first_meta_timing_ms(meta_info, ("prefill_ms", "prefill_time_ms", "prefill_time", "prefill")),
+        "prefill": _first_meta_timing_ms(
+            meta_info,
+            (
+                "prefill_ms",
+                "prefill_time_ms",
+                "prefill_time",
+                "prefill",
+                "prefill_launch_latency_ms",
+                "prefill_launch_latency",
+                "prefill_launch_delay_ms",
+                "prefill_launch_delay",
+            ),
+        ),
         "decode": _first_meta_timing_ms(meta_info, ("decode_ms", "decode_time_ms", "decode_time", "decode")),
         "total": _first_meta_timing_ms(
             meta_info,
-            ("total_ms", "total_time_ms", "total_time", "e2e_latency_ms", "latency_ms"),
+            ("total_ms", "total_time_ms", "total_time", "e2e_latency_ms", "e2e_latency", "latency_ms"),
         ),
     }
 
@@ -1048,6 +1071,9 @@ def record_adaptive_draft_state(stats: dict[str, Any], state: dict[str, Any]) ->
         int(state.get("latency_high_streak", 0) or 0),
     )
     stats["draft_len_last_scheduler_reason"] = str(state.get("last_latency_scheduler_reason", "") or "")
+    stats["draft_len_last_cost_aware_p75"] = int(state.get("last_cost_aware_p75", 0) or 0)
+    stats["draft_len_last_cost_aware_target"] = int(state.get("last_cost_aware_target", 0) or 0)
+    stats["draft_len_last_waste_ratio"] = float(state.get("last_waste_ratio", 0.0) or 0.0)
 
 
 def finalize_zmq_draft_stats(stats: dict[str, Any]) -> None:
@@ -1212,6 +1238,66 @@ def compute_latency_aware_draft_signals(
     }
 
 
+def compute_cost_aware_draft_signals(
+    *,
+    drafted: int,
+    accepted: int,
+    recovered: bool,
+    state: dict[str, Any],
+    min_len: int,
+    max_len: int,
+    step: int,
+    target_accepted_per_call: int,
+    student_http_ms: float,
+    latency_backoff_ms: float,
+    prefetch_adopted: bool = False,
+) -> dict[str, object]:
+    drafted = int(drafted)
+    accepted = int(accepted)
+    target = max(1, int(target_accepted_per_call))
+    accept_ratio = float(accepted) / float(drafted) if drafted > 0 else 0.0
+    waste_ratio = float(max(0, drafted - accepted)) / float(drafted) if drafted > 0 else 0.0
+    latency_backoff = max(0.0, float(latency_backoff_ms))
+    latency_too_high = latency_backoff > 0.0 and float(student_http_ms) > latency_backoff
+
+    window = state.setdefault("accepted_len_window", [])
+    window.append(max(0, int(accepted)))
+    del window[:-8]
+    sorted_window = sorted(window)
+    p75_index = int((len(sorted_window) - 1) * 0.75) if sorted_window else 0
+    accepted_p75 = int(sorted_window[p75_index]) if sorted_window else 0
+    cost_target = max(int(min_len), min(int(max_len), accepted_p75 + int(step)))
+
+    full_accept = drafted > 0 and accepted == drafted
+    high_accept = bool(full_accept and accepted >= target and not latency_too_high)
+    recovery_backoff_target = max(int(min_len), min(int(max_len), max(accepted + int(step), int(drafted) - int(step))))
+    low_accept = bool(recovered or accept_ratio < 0.85 or accepted < target * 0.75)
+    if bool(prefetch_adopted) and not recovered and accept_ratio >= 0.85:
+        low_accept = False
+    if recovered:
+        reason = "recovery_backoff"
+    elif latency_too_high and full_accept and accepted >= target:
+        reason = "latency_backoff"
+    elif high_accept:
+        reason = "good_accept"
+    elif low_accept:
+        reason = "waste_backoff"
+    else:
+        reason = "hold"
+
+    return {
+        "accept_ratio": accept_ratio,
+        "waste_ratio": waste_ratio,
+        "accepted_p75": accepted_p75,
+        "cost_target": cost_target,
+        "recovery_backoff_target": recovery_backoff_target,
+        "latency_too_high": latency_too_high,
+        "high_accept": high_accept,
+        "low_accept": low_accept,
+        "reason": reason,
+    }
+
+
 def update_adaptive_draft_len_with_state(
     current_draft_len: int,
     *,
@@ -1232,6 +1318,7 @@ def update_adaptive_draft_len_with_state(
     student_http_ms: float = 0.0,
     latency_backoff_ms: float = 800.0,
     target_latency_ms: float = 0.0,
+    prefetch_adopted: bool = False,
 ) -> int:
     min_len = int(min_len)
     max_len = int(max_len)
@@ -1300,6 +1387,35 @@ def update_adaptive_draft_len_with_state(
             state.setdefault("last_effective_adjustment", "none")
             state["draft_len_cooldown"] = 0
             return current
+    elif policy == "cost_aware":
+        signals = compute_cost_aware_draft_signals(
+            drafted=drafted,
+            accepted=accepted,
+            recovered=recovered,
+            state=state,
+            min_len=min_len,
+            max_len=max_len,
+            step=step,
+            target_accepted_per_call=target_accepted_per_call,
+            student_http_ms=student_http_ms,
+            latency_backoff_ms=latency_backoff_ms,
+            prefetch_adopted=prefetch_adopted,
+        )
+        state["last_accept_ratio"] = float(signals["accept_ratio"])
+        state["last_waste_ratio"] = float(signals["waste_ratio"])
+        state["last_cost_aware_p75"] = int(signals["accepted_p75"])
+        state["last_cost_aware_target"] = int(signals["cost_target"])
+        state["last_latency_too_high"] = bool(signals["latency_too_high"])
+        state["last_latency_scheduler_reason"] = str(signals["reason"])
+        high_accept = bool(signals["high_accept"])
+        low_accept = bool(signals["low_accept"])
+        if str(signals["reason"]) == "latency_backoff":
+            state["high_accept_streak"] = 0
+            state["low_accept_streak"] = 0
+            state["last_adjustment"] = "latency_backoff"
+            state.setdefault("last_effective_adjustment", "none")
+            state["draft_len_cooldown"] = 0
+            return current
     else:
         high_accept = accepted == drafted or accept_ratio >= float(high_accept_threshold)
         low_accept = accept_ratio <= float(low_accept_threshold) or (recovered and accept_ratio < 0.75)
@@ -1323,7 +1439,24 @@ def update_adaptive_draft_len_with_state(
         return current
 
     next_len = current
-    if low_accept and int(state["low_accept_streak"]) >= int(low_accept_streak_required):
+    if policy == "cost_aware" and low_accept and int(state["low_accept_streak"]) >= int(low_accept_streak_required):
+        reason = str(state.get("last_latency_scheduler_reason", "") or "")
+        if reason == "recovery_backoff":
+            next_len = min(current, int(signals["recovery_backoff_target"]))
+        else:
+            next_len = min(current - step, int(signals["cost_target"]))
+        next_len = max(min_len, min(max_len, next_len))
+        state["low_accept_streak"] = 0
+        state["high_accept_streak"] = 0
+        if next_len < current:
+            state["last_adjustment"] = "decrease"
+            state["last_effective_adjustment"] = "decrease"
+            state["draft_len_decrease_total"] = int(state.get("draft_len_decrease_total", 0) or 0) + 1
+        else:
+            state["last_adjustment"] = "clamped"
+            state["draft_len_clamped_total"] = int(state.get("draft_len_clamped_total", 0) or 0) + 1
+            state.setdefault("last_effective_adjustment", "none")
+    elif low_accept and int(state["low_accept_streak"]) >= int(low_accept_streak_required):
         next_len = max(min_len, current - step)
         state["low_accept_streak"] = 0
         state["high_accept_streak"] = 0
@@ -1331,6 +1464,18 @@ def update_adaptive_draft_len_with_state(
             state["last_adjustment"] = "decrease"
             state["last_effective_adjustment"] = "decrease"
             state["draft_len_decrease_total"] = int(state.get("draft_len_decrease_total", 0) or 0) + 1
+        else:
+            state["last_adjustment"] = "clamped"
+            state["draft_len_clamped_total"] = int(state.get("draft_len_clamped_total", 0) or 0) + 1
+            state.setdefault("last_effective_adjustment", "none")
+    elif policy == "cost_aware" and high_accept and int(state["high_accept_streak"]) >= int(high_accept_streak_required):
+        next_len = min(max_len, max(current + step, int(signals["cost_target"])))
+        state["low_accept_streak"] = 0
+        state["high_accept_streak"] = 0
+        if next_len > current:
+            state["last_adjustment"] = "increase"
+            state["last_effective_adjustment"] = "increase"
+            state["draft_len_increase_total"] = int(state.get("draft_len_increase_total", 0) or 0) + 1
         else:
             state["last_adjustment"] = "clamped"
             state["draft_len_clamped_total"] = int(state.get("draft_len_clamped_total", 0) or 0) + 1
@@ -1370,7 +1515,7 @@ def resolve_zmq_adaptive_draft_policy(args: Namespace, draft_len: int) -> tuple[
 
 def resolve_zmq_adaptive_draft_strategy(args: Namespace) -> tuple[str, int, float]:
     policy = str(getattr(args, "tgsopd_zmq_draft_adaptive_policy", "accept_ratio") or "accept_ratio")
-    if policy not in {"accept_ratio", "accepted_per_call", "latency_aware"}:
+    if policy not in {"accept_ratio", "accepted_per_call", "latency_aware", "cost_aware"}:
         policy = "accept_ratio"
     target_accepted_per_call = max(1, int(getattr(args, "tgsopd_zmq_draft_target_accepted_per_call", 28)))
     latency_backoff_ms = max(0.0, float(getattr(args, "tgsopd_zmq_draft_latency_backoff_ms", 800.0)))
@@ -1707,6 +1852,61 @@ def is_zmq_draft_one_step_prefetch_enabled(args: Namespace) -> bool:
     return bool(value)
 
 
+def resolve_zmq_draft_prefetch_full_accept_streak(args: Namespace) -> int:
+    value = getattr(args, "tgsopd_zmq_draft_prefetch_full_accept_streak", None)
+    if value is None:
+        value = os.environ.get("TGSOPD_ZMQ_DRAFT_PREFETCH_FULL_ACCEPT_STREAK", "2")
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 2
+
+
+def should_submit_gated_one_step_prefetch(
+    *,
+    enabled: bool,
+    stats: dict[str, Any],
+    candidate_token_ids: list[int],
+    eos_token_id: int | None,
+    optimistic_start_step: int,
+    max_new_tokens: int,
+) -> bool:
+    if not enabled:
+        return False
+    if not candidate_token_ids:
+        return False
+    if eos_token_id is not None and eos_token_id in candidate_token_ids:
+        return False
+    if optimistic_start_step >= max_new_tokens:
+        return False
+    required = int(stats.get("pipeline_prefetch_full_accept_streak_required", 0) or 0)
+    streak = int(stats.get("pipeline_prefetch_full_accept_streak", 0) or 0)
+    if streak < required:
+        stats["pipeline_prefetch_gate_blocked_chunks"] += 1
+        return False
+    return True
+
+
+def update_gated_prefetch_full_accept_streak(
+    stats: dict[str, Any],
+    *,
+    drafted: int,
+    accepted: int,
+    recovered: bool,
+    eos_after_accept: bool,
+    has_remaining_after_accept: bool,
+) -> None:
+    full_accept = int(drafted) > 0 and int(accepted) == int(drafted)
+    if full_accept and not bool(recovered) and not bool(eos_after_accept) and bool(has_remaining_after_accept):
+        stats["pipeline_prefetch_full_accept_streak"] = int(
+            stats.get("pipeline_prefetch_full_accept_streak", 0) or 0
+        ) + 1
+        return
+    if recovered:
+        stats["pipeline_prefetch_recovery_reset_chunks"] += 1
+    stats["pipeline_prefetch_full_accept_streak"] = 0
+
+
 async def generate_zmq_draft_verify_tgsopd(
     args: Namespace,
     sample: Sample,
@@ -1758,8 +1958,10 @@ async def generate_zmq_draft_verify_tgsopd(
     stats["draft_len_target_latency_ms"] = target_latency_ms
     resolve_native_chunk_paired_config(args, stats)
     one_step_prefetch_enabled = is_zmq_draft_one_step_prefetch_enabled(args)
+    prefetch_full_accept_streak_required = resolve_zmq_draft_prefetch_full_accept_streak(args)
     stats["pipeline_one_step_prefetch_enabled"] = one_step_prefetch_enabled
-    stats["pipeline_prefetch_mode"] = "optimistic_full_draft" if one_step_prefetch_enabled else "off"
+    stats["pipeline_prefetch_full_accept_streak_required"] = prefetch_full_accept_streak_required
+    stats["pipeline_prefetch_mode"] = "gated_full_accept" if one_step_prefetch_enabled else "off"
     student_route = await resolve_student_draft_generate_route(args, req_id, get, stats=stats)
     student_url = student_route.url
     stateful_session = await resolve_student_draft_stateful_session(args, student_route, req_id, post, stats)
@@ -1850,6 +2052,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     prefetched = None
             remaining = max_new_tokens - len(generated_ids)
             current_draft_len = min(adaptive_draft_len, remaining)
+            prefetch_adopted_for_chunk = False
             chunk_prefix = list(prefix_ids)
             if (
                 prefetched is not None
@@ -1876,6 +2079,7 @@ async def generate_zmq_draft_verify_tgsopd(
                         prefix_ids=chunk_prefix,
                     )
                 stats["pipeline_prefetch_adopted_chunks"] += 1
+                prefetch_adopted_for_chunk = True
             else:
                 if prefetched is not None:
                     prefetched_start_step = int(prefetched.get("start_step", start_step))
@@ -1914,6 +2118,8 @@ async def generate_zmq_draft_verify_tgsopd(
                     rid_attempt=discarded_prefetch_attempts.get(start_step, 0),
                 )
                 student_submit_end_ms = time.perf_counter() * 1000.0
+            if current_draft_len > 0:
+                current_draft_len = int(draft_request.get("current_draft_len", current_draft_len) or current_draft_len)
             candidate_token_ids = draft_request["candidate_token_ids"]
             candidate_logprobs = draft_request["candidate_logprobs"]
             student_http_ms = draft_request["student_http_ms"]
@@ -1926,10 +2132,15 @@ async def generate_zmq_draft_verify_tgsopd(
             has_eos_in_candidate = eos_token_id is not None and eos_token_id in candidate_token_ids
             optimistic_start_step = len(generated_ids) + len(candidate_token_ids)
             if (
-                one_step_prefetch_enabled
-                and prefetch_task is None
-                and not has_eos_in_candidate
-                and optimistic_start_step < max_new_tokens
+                prefetch_task is None
+                and should_submit_gated_one_step_prefetch(
+                    enabled=one_step_prefetch_enabled,
+                    stats=stats,
+                    candidate_token_ids=candidate_token_ids,
+                    eos_token_id=eos_token_id,
+                    optimistic_start_step=optimistic_start_step,
+                    max_new_tokens=max_new_tokens,
+                )
             ):
                 next_remaining = max_new_tokens - optimistic_start_step
                 next_draft_len = min(adaptive_draft_len, next_remaining)
@@ -2001,6 +2212,14 @@ async def generate_zmq_draft_verify_tgsopd(
             eos_after_accept = eos_token_id is not None and eos_token_id in accepted
             has_remaining_after_accept = len(generated_ids) + accept_len < max_new_tokens
             record_zmq_draft_chunk(
+                stats,
+                drafted=len(candidate_token_ids),
+                accepted=accept_len,
+                recovered=recovered,
+                eos_after_accept=eos_after_accept,
+                has_remaining_after_accept=has_remaining_after_accept,
+            )
+            update_gated_prefetch_full_accept_streak(
                 stats,
                 drafted=len(candidate_token_ids),
                 accepted=accept_len,
@@ -2118,6 +2337,7 @@ async def generate_zmq_draft_verify_tgsopd(
                 student_http_ms=student_http_ms,
                 latency_backoff_ms=latency_backoff_ms,
                 target_latency_ms=target_latency_ms,
+                prefetch_adopted=prefetch_adopted_for_chunk,
             )
             record_adaptive_draft_state(stats, adaptive_state)
             if next_adaptive_draft_len > adaptive_draft_len:
@@ -2205,7 +2425,8 @@ async def generate_zmq_draft_verify_tgsopd(
         "pipeline_overlap_ms=%.2f pipeline_overlap_ms_max=%.2f pipeline_teacher_wait_ms=%.2f "
         "pipeline_teacher_wait_ms_max=%.2f pipeline_student_ms_per_chunk=%.2f "
         "pipeline_prefetch_eligible=%s pipeline_non_full=%s pipeline_eos=%s pipeline_overlap_ratio=%.3f "
-        "one_step_prefetch=%s prefetch_mode=%s prefetch_submitted=%s prefetch_adopted=%s prefetch_discarded=%s "
+        "one_step_prefetch=%s prefetch_mode=%s prefetch_streak=%s prefetch_streak_required=%s prefetch_gate_blocked=%s "
+        "prefetch_recovery_reset=%s prefetch_submitted=%s prefetch_adopted=%s prefetch_discarded=%s "
         "prefetch_cancelled=%s prefetch_errors=%s prefetch_wait_ms=%.2f prefetch_wait_ms_max=%.2f "
         "student_parse_ms=%.2f student_logprob_parse_ms=%.2f "
         "teacher_ms=%.2f teacher_ms_per_chunk=%.2f teacher_http_ms=%.2f "
@@ -2314,6 +2535,10 @@ async def generate_zmq_draft_verify_tgsopd(
         stats["pipeline_overlap_opportunity_ratio"],
         stats["pipeline_one_step_prefetch_enabled"],
         stats["pipeline_prefetch_mode"],
+        stats.get("pipeline_prefetch_full_accept_streak", 0),
+        stats.get("pipeline_prefetch_full_accept_streak_required", 0),
+        stats.get("pipeline_prefetch_gate_blocked_chunks", 0),
+        stats.get("pipeline_prefetch_recovery_reset_chunks", 0),
         stats["pipeline_prefetch_submitted_chunks"],
         stats["pipeline_prefetch_adopted_chunks"],
         stats["pipeline_prefetch_discarded_chunks"],
