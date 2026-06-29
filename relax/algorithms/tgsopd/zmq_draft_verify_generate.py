@@ -370,6 +370,14 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
             f"risk_low={stats.get('risk_low_conf_count_last')}",
             f"risk_tail_low={stats.get('risk_tail_low_conf_count_last')}",
             f"risk_first_low={stats.get('risk_first_low_conf_pos_last')}",
+            f"risk_level={stats.get('risk_level_last')}",
+            f"risk_reason={stats.get('risk_reason_last')}",
+            f"risk_score={float(stats.get('risk_score_last', 0.0) or 0.0):.2f}",
+            f"risk_cap={stats.get('risk_cap_last')}",
+            f"risk_cap_applied={stats.get('risk_cap_applied')}",
+            f"risk_green={stats.get('risk_green_chunks')}",
+            f"risk_yellow={stats.get('risk_yellow_chunks')}",
+            f"risk_red={stats.get('risk_red_chunks')}",
         )
     )
     return " ".join(parts)
@@ -555,6 +563,23 @@ def update_risk_attribution_stats(stats: dict[str, object], confidence_summary: 
     stats["risk_low_conf_count_last"] = int(confidence_summary.get("low_conf_count", 0) or 0)
     stats["risk_tail_low_conf_count_last"] = int(confidence_summary.get("tail_low_conf_count", 0) or 0)
     stats["risk_first_low_conf_pos_last"] = int(confidence_summary.get("first_low_conf_pos", -1))
+
+
+def update_risk_scheduler_stats(stats: dict[str, object], risk: dict[str, object], *, cap_applied: bool) -> None:
+    level = str(risk.get("risk_level", "yellow") or "yellow")
+    stats["risk_level_last"] = level
+    stats["risk_reason_last"] = str(risk.get("risk_reason", "neutral") or "neutral")
+    stats["risk_score_last"] = float(risk.get("risk_score", 0.0) or 0.0)
+    cap = risk.get("risk_cap")
+    stats["risk_cap_last"] = int(cap) if cap is not None else 0
+    if bool(cap_applied):
+        stats["risk_cap_applied"] = int(stats.get("risk_cap_applied", 0) or 0) + 1
+    if level == "green":
+        stats["risk_green_chunks"] = int(stats.get("risk_green_chunks", 0) or 0) + 1
+    elif level == "red":
+        stats["risk_red_chunks"] = int(stats.get("risk_red_chunks", 0) or 0) + 1
+    else:
+        stats["risk_yellow_chunks"] = int(stats.get("risk_yellow_chunks", 0) or 0) + 1
 
 
 def estimate_draft_risk(
@@ -2547,6 +2572,25 @@ async def generate_zmq_draft_verify_tgsopd(
                 target_latency_ms=target_latency_ms,
                 prefetch_adopted=prefetch_adopted_for_chunk,
             )
+            if risk_scheduler_mode in ("cap", "two_speed"):
+                risk = estimate_draft_risk(
+                    risk_confidence_summary,
+                    recovered=recovered,
+                    accept_ratio=(float(accept_len) / float(len(candidate_token_ids)) if candidate_token_ids else 0.0),
+                    full_accept_streak=int(stats.get("pipeline_prefetch_full_accept_streak", 0) or 0),
+                    student_http_ms=student_http_ms,
+                    latency_backoff_ms=latency_backoff_ms,
+                    red_cap=int(getattr(args, "tgsopd_zmq_draft_risk_red_cap", 28)),
+                    yellow_cap=int(getattr(args, "tgsopd_zmq_draft_risk_yellow_cap", 40)),
+                )
+                capped_draft_len = apply_risk_cap_to_draft_len(
+                    next_adaptive_draft_len,
+                    risk,
+                    min_len=adaptive_min_len,
+                    max_len=adaptive_max_len,
+                )
+                update_risk_scheduler_stats(stats, risk, cap_applied=capped_draft_len < next_adaptive_draft_len)
+                next_adaptive_draft_len = capped_draft_len
             record_adaptive_draft_state(stats, adaptive_state)
             if next_adaptive_draft_len > adaptive_draft_len:
                 stats["draft_len_increase_chunks"] += 1

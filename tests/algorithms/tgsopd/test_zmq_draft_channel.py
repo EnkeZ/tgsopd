@@ -80,6 +80,7 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     update_adaptive_draft_len_with_state,
     update_gated_prefetch_full_accept_streak,
     update_risk_attribution_stats,
+    update_risk_scheduler_stats,
 )
 from relax.utils.types import Sample
 
@@ -884,6 +885,22 @@ def test_pull_student_draft_with_retry_logs_timeout(capsys):
     assert result == ("req-1", 4, [1, 2, 3], [11, 22], False)
     assert "event=pull_timeout" in captured.out
     assert "worker=timeout-worker" in captured.out
+
+
+def test_update_risk_scheduler_stats_counts_levels_and_caps():
+    stats = init_risk_scheduler_stats(attribution_enabled=True, scheduler_mode="cap")
+    risk = {"risk_level": "red", "risk_score": 3.0, "risk_reason": "recovery", "risk_cap": 28}
+
+    update_risk_scheduler_stats(stats, risk, cap_applied=True)
+
+    assert stats["risk_level_last"] == "red"
+    assert stats["risk_reason_last"] == "recovery"
+    assert stats["risk_score_last"] == pytest.approx(3.0)
+    assert stats["risk_cap_last"] == 28
+    assert stats["risk_cap_applied"] == 1
+    assert stats["risk_red_chunks"] == 1
+    assert stats["risk_yellow_chunks"] == 0
+    assert stats["risk_green_chunks"] == 0
 
 
 def test_extract_topk_rows_from_teacher_response_uses_last_draft_positions():
