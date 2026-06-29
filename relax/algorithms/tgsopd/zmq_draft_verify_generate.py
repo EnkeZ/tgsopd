@@ -510,6 +510,81 @@ def summarize_student_confidence(
     }
 
 
+def estimate_draft_risk(
+    confidence_summary: dict[str, object],
+    *,
+    recovered: bool,
+    accept_ratio: float,
+    full_accept_streak: int,
+    student_http_ms: float,
+    latency_backoff_ms: float,
+    red_cap: int = 28,
+    yellow_cap: int = 40,
+) -> dict[str, object]:
+    reasons: list[str] = []
+    score = 0.0
+    has_confidence = bool(confidence_summary.get("has_confidence", False))
+    tail_low_count = int(confidence_summary.get("tail_low_conf_count", 0) or 0)
+    low_count = int(confidence_summary.get("low_conf_count", 0) or 0)
+    latency_too_high = float(latency_backoff_ms) > 0.0 and float(student_http_ms) > float(latency_backoff_ms)
+
+    if recovered:
+        score += 3.0
+        reasons.append("recovery")
+    if has_confidence and tail_low_count > 0:
+        score += 2.0
+        reasons.append("low_conf_tail")
+    elif has_confidence and low_count > 0:
+        score += 1.0
+        reasons.append("low_conf")
+    if float(accept_ratio) < 0.75:
+        score += 1.5
+        reasons.append("low_accept")
+    if latency_too_high:
+        score += 1.0
+        reasons.append("latency")
+
+    if score >= 2.0:
+        return {
+            "risk_level": "red",
+            "risk_score": score,
+            "risk_reason": "+".join(reasons) if reasons else "red",
+            "risk_cap": max(1, int(red_cap)),
+        }
+    if has_confidence and int(full_accept_streak) >= 2 and float(accept_ratio) >= 0.95 and not latency_too_high:
+        return {
+            "risk_level": "green",
+            "risk_score": score,
+            "risk_reason": "stable_full_accept",
+            "risk_cap": None,
+        }
+    return {
+        "risk_level": "yellow",
+        "risk_score": score,
+        "risk_reason": "+".join(reasons) if reasons else "neutral",
+        "risk_cap": max(1, int(yellow_cap)),
+    }
+
+
+def apply_risk_cap_to_draft_len(
+    cost_aware_len: int,
+    risk: dict[str, object],
+    *,
+    min_len: int,
+    max_len: int,
+) -> int:
+    base = max(int(min_len), min(int(max_len), int(cost_aware_len)))
+    cap = risk.get("risk_cap")
+    if cap is None:
+        return base
+    try:
+        cap_value = int(cap)
+    except (TypeError, ValueError):
+        return base
+    capped = min(base, cap_value)
+    return max(int(min_len), min(int(max_len), capped))
+
+
 def record_student_http_timing(stats: dict[str, Any], timing: dict[str, Any] | None) -> None:
     timing = timing or {}
     metric_pairs = (

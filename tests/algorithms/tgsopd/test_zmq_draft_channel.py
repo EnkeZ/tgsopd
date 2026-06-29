@@ -39,6 +39,7 @@ from relax.algorithms.tgsopd.arguments import add_tgsopd_arguments
 from relax.algorithms.tgsopd.stateful_session import TgsopdStatefulSessionClient
 from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     StudentDraftGenerateRoute,
+    apply_risk_cap_to_draft_len,
     build_and_submit_student_draft,
     build_student_draft_headers,
     build_student_draft_payload,
@@ -46,6 +47,7 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     compute_accept_prefix_len,
     compute_cost_aware_draft_signals,
     compute_latency_aware_draft_signals,
+    estimate_draft_risk,
     extract_candidate_logprobs,
     extract_sglang_cache_metrics,
     extract_student_token_logprobs,
@@ -4683,3 +4685,70 @@ def test_teacher_channel_routes_forced_replies_by_step_without_superseding_same_
     assert default_args.tgsopd_zmq_draft_latency_backoff_ms == 800
     assert default_args.tgsopd_zmq_draft_direct_worker is False
     assert default_args.tgsopd_zmq_draft_stateful_session is False
+
+
+def test_estimate_draft_risk_classifies_recovery_as_red():
+    confidence = summarize_student_confidence([-0.2, -0.3, -0.4], low_conf_threshold=-5.0, tail_tokens=3)
+
+    risk = estimate_draft_risk(
+        confidence,
+        recovered=True,
+        accept_ratio=0.9,
+        full_accept_streak=0,
+        student_http_ms=100.0,
+        latency_backoff_ms=800.0,
+        red_cap=28,
+        yellow_cap=40,
+    )
+
+    assert risk["risk_level"] == "red"
+    assert risk["risk_cap"] == 28
+    assert "recovery" in risk["risk_reason"]
+
+
+def test_estimate_draft_risk_classifies_low_conf_tail_as_red():
+    confidence = summarize_student_confidence([-0.2, -0.3, -6.0, -7.0], low_conf_threshold=-5.0, tail_tokens=2)
+
+    risk = estimate_draft_risk(
+        confidence,
+        recovered=False,
+        accept_ratio=0.95,
+        full_accept_streak=2,
+        student_http_ms=100.0,
+        latency_backoff_ms=800.0,
+        red_cap=28,
+        yellow_cap=40,
+    )
+
+    assert risk["risk_level"] == "red"
+    assert risk["risk_cap"] == 28
+    assert "low_conf_tail" in risk["risk_reason"]
+
+
+def test_estimate_draft_risk_classifies_stable_full_accept_as_green():
+    confidence = summarize_student_confidence([-0.2, -0.3, -0.4, -0.5], low_conf_threshold=-5.0, tail_tokens=2)
+
+    risk = estimate_draft_risk(
+        confidence,
+        recovered=False,
+        accept_ratio=1.0,
+        full_accept_streak=3,
+        student_http_ms=100.0,
+        latency_backoff_ms=800.0,
+        red_cap=28,
+        yellow_cap=40,
+    )
+
+    assert risk["risk_level"] == "green"
+    assert risk["risk_cap"] is None
+    assert risk["risk_reason"] == "stable_full_accept"
+
+
+def test_apply_risk_cap_never_increases_cost_aware_len():
+    red = {"risk_level": "red", "risk_cap": 28}
+    green = {"risk_level": "green", "risk_cap": None}
+
+    assert apply_risk_cap_to_draft_len(44, red, min_len=24, max_len=48) == 28
+    assert apply_risk_cap_to_draft_len(32, red, min_len=24, max_len=48) == 28
+    assert apply_risk_cap_to_draft_len(24, red, min_len=24, max_len=48) == 24
+    assert apply_risk_cap_to_draft_len(40, green, min_len=24, max_len=48) == 40
