@@ -53,7 +53,9 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     init_zmq_draft_stats,
     is_student_draft_direct_worker_enabled,
     record_adaptive_draft_state,
+    record_student_http_timing,
     record_student_request_metadata,
+    record_student_runtime_attribution,
     record_zmq_draft_chunk,
     record_zmq_draft_latency,
     reset_student_session_after_reject,
@@ -2969,6 +2971,7 @@ async def test_zmq_draft_verify_uses_consistent_hashing_header_for_student_draft
     monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
     monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AcceptAllStudentChannel)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
 
     sample = Sample(
         prompt="p",
@@ -3070,6 +3073,7 @@ async def test_zmq_draft_verify_one_step_prefetch_starts_during_teacher_wait(mon
     monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
     monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", make_channel)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
 
     sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
     result = await generate_zmq_draft_verify_tgsopd(
@@ -3158,6 +3162,7 @@ async def test_zmq_draft_verify_one_step_prefetch_waits_pending_match_and_adopts
     monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
     monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", make_channel)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
 
     async def release_prefetch_after_it_starts():
         await prefetch_started.wait()
@@ -3257,6 +3262,7 @@ async def test_zmq_draft_verify_one_step_prefetch_adopts_full_accept_next_draft(
     monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
     monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", make_channel)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
 
     sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
     result = await generate_zmq_draft_verify_tgsopd(
@@ -3338,6 +3344,7 @@ async def test_zmq_draft_verify_optimistic_prefetch_discards_after_rejection(mon
     monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
     monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _RejectFirstStudentChannel)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
 
     sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
     result = await generate_zmq_draft_verify_tgsopd(
@@ -3418,6 +3425,7 @@ async def test_zmq_draft_verify_optimistic_prefetch_cancels_pending_after_reject
     monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
     monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _RejectFirstStudentChannel)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
 
     sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
     result = await asyncio.wait_for(
@@ -3498,6 +3506,7 @@ async def test_zmq_draft_verify_optimistic_prefetch_error_falls_back_to_normal_d
     monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
     monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AcceptAllStudentChannel)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
 
     sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
     result = await generate_zmq_draft_verify_tgsopd(
@@ -3589,6 +3598,7 @@ async def test_zmq_draft_verify_uses_student_coalescer_when_enabled(monkeypatch)
     monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
     monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AcceptAllStudentChannel)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
     monkeypatch.setattr(zmq_draft_verify_generate, "get_student_draft_coalescer", lambda args, post_fn=None: coalescer)
 
     sample = Sample(
@@ -3710,6 +3720,7 @@ async def test_zmq_draft_verify_direct_worker_posts_same_payload_rid_and_headers
     monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AcceptAllStudentChannel)
     monkeypatch.setattr("relax.utils.http_utils.get", fake_get)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
 
     sample = Sample(
         prompt="p",
@@ -3798,6 +3809,7 @@ async def test_zmq_draft_verify_direct_worker_post_failure_falls_back_to_router(
     monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AcceptAllStudentChannel)
     monkeypatch.setattr("relax.utils.http_utils.get", fake_get)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
 
     sample = Sample(
         prompt="p",
@@ -3896,6 +3908,7 @@ async def test_zmq_draft_verify_uses_student_coalescer_with_direct_worker_url(mo
     monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AcceptAllStudentChannel)
     monkeypatch.setattr("relax.utils.http_utils.get", fake_get)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
     monkeypatch.setattr(zmq_draft_verify_generate, "get_student_draft_coalescer", lambda args, post_fn=None: coalescer)
 
     sample = Sample(
@@ -3982,6 +3995,7 @@ async def test_zmq_draft_verify_teacher_abort_does_not_return_empty_training_sam
     monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
     monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _AbortStudentChannel)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
 
     sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
     result = await generate_zmq_draft_verify_tgsopd(
@@ -4014,6 +4028,71 @@ async def test_zmq_draft_verify_teacher_abort_does_not_return_empty_training_sam
     assert stats["generated_tokens"] == 0
 
 
+def test_record_student_runtime_attribution_extracts_optional_sglang_timing_and_tolerates_missing_meta():
+    stats = init_zmq_draft_stats(draft_len=32)
+    route = StudentDraftGenerateRoute(url="http://router/generate", mode="router")
+
+    record_student_runtime_attribution(
+        stats,
+        route=route,
+        payload={"input_ids": [1, 2]},
+        response={"output_ids": [3]},
+        response_parse_ms=0.5,
+        input_ids_len=2,
+        draft_len=1,
+        returned_tokens=1,
+        return_logprob=True,
+    )
+    assert stats["student_sglang_timing_chunks"] == 0
+    assert stats["student_sglang_queue_ms_sum"] == 0.0
+
+    record_student_runtime_attribution(
+        stats,
+        route=route,
+        payload={"input_ids": [1, 2]},
+        response={
+            "output_ids": [4],
+            "meta_info": {
+                "queue_time": 0.001,
+                "prefill_time": 0.002,
+                "decode_time": 0.003,
+                "total_time": 0.004,
+            },
+        },
+        response_parse_ms=0.5,
+        input_ids_len=2,
+        draft_len=1,
+        returned_tokens=1,
+        return_logprob=True,
+    )
+
+    assert stats["student_sglang_timing_chunks"] == 1
+    assert stats["student_sglang_queue_ms_sum"] == pytest.approx(1.0)
+    assert stats["student_sglang_prefill_ms_sum"] == pytest.approx(2.0)
+    assert stats["student_sglang_decode_ms_sum"] == pytest.approx(3.0)
+    assert stats["student_sglang_total_ms_sum"] == pytest.approx(4.0)
+    assert stats["student_sglang_total_ms_max"] == pytest.approx(4.0)
+
+
+def test_record_student_http_timing_records_client_breakdown_and_missing_fields_as_zero():
+    stats = init_zmq_draft_stats(draft_len=32)
+
+    record_student_http_timing(
+        stats,
+        {"total_ms": 12.5, "body_read_ms": 1.5, "json_parse_ms": 2.5, "retry_count": 3},
+    )
+    record_student_http_timing(stats, {})
+
+    assert stats["student_client_http_ms_sum"] == pytest.approx(12.5)
+    assert stats["student_client_http_ms_max"] == pytest.approx(12.5)
+    assert stats["student_response_body_read_ms_sum"] == pytest.approx(1.5)
+    assert stats["student_response_body_read_ms_max"] == pytest.approx(1.5)
+    assert stats["student_json_parse_ms_sum"] == pytest.approx(2.5)
+    assert stats["student_json_parse_ms_max"] == pytest.approx(2.5)
+    assert stats["student_http_retry_count_sum"] == 3
+    assert stats["student_http_retry_count_max"] == 3
+
+
 @pytest.mark.asyncio
 async def test_zmq_draft_verify_timeout_returns_aborted_partial_sample(monkeypatch):
     class _Tokenizer:
@@ -4044,6 +4123,7 @@ async def test_zmq_draft_verify_timeout_returns_aborted_partial_sample(monkeypat
     monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
     monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _TimeoutStudentChannel)
     monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
 
     sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
     result = await generate_zmq_draft_verify_tgsopd(

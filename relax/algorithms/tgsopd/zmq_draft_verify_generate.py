@@ -147,6 +147,23 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "student_response_bytes_max": 0,
         "student_response_parse_ms_sum": 0.0,
         "student_response_parse_ms_max": 0.0,
+        "student_client_http_ms_sum": 0.0,
+        "student_client_http_ms_max": 0.0,
+        "student_response_body_read_ms_sum": 0.0,
+        "student_response_body_read_ms_max": 0.0,
+        "student_json_parse_ms_sum": 0.0,
+        "student_json_parse_ms_max": 0.0,
+        "student_http_retry_count_sum": 0,
+        "student_http_retry_count_max": 0,
+        "student_sglang_queue_ms_sum": 0.0,
+        "student_sglang_queue_ms_max": 0.0,
+        "student_sglang_prefill_ms_sum": 0.0,
+        "student_sglang_prefill_ms_max": 0.0,
+        "student_sglang_decode_ms_sum": 0.0,
+        "student_sglang_decode_ms_max": 0.0,
+        "student_sglang_total_ms_sum": 0.0,
+        "student_sglang_total_ms_max": 0.0,
+        "student_sglang_timing_chunks": 0,
         "student_input_ids_len_sum": 0,
         "student_input_ids_len_max": 0,
         "student_returned_tokens_sum": 0,
@@ -197,6 +214,8 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "student_router_chunks": 0,
         "student_router_fallback_chunks": 0,
         "student_direct_worker_discovery_attempts": 0,
+        "student_direct_worker_discovery_ms_sum": 0.0,
+        "student_direct_worker_discovery_ms_max": 0.0,
         "student_direct_worker_discovery_errors": 0,
         "student_direct_worker_empty_discovery": 0,
         "student_direct_worker_post_errors": 0,
@@ -283,6 +302,9 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
         "student_response_bytes_sum",
         "student_input_ids_len_sum",
         "student_returned_tokens_sum",
+        "student_http_retry_count_sum",
+        "student_http_retry_count_max",
+        "student_sglang_timing_chunks",
         "teacher_payload_bytes_sum",
         "teacher_response_bytes_sum",
         "teacher_forced_replay_input_len_sum",
@@ -295,6 +317,22 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
     )
     float_fields = (
         "student_response_parse_ms_sum",
+        "student_client_http_ms_sum",
+        "student_client_http_ms_max",
+        "student_response_body_read_ms_sum",
+        "student_response_body_read_ms_max",
+        "student_json_parse_ms_sum",
+        "student_json_parse_ms_max",
+        "student_sglang_queue_ms_sum",
+        "student_sglang_queue_ms_max",
+        "student_sglang_prefill_ms_sum",
+        "student_sglang_prefill_ms_max",
+        "student_sglang_decode_ms_sum",
+        "student_sglang_decode_ms_max",
+        "student_sglang_total_ms_sum",
+        "student_sglang_total_ms_max",
+        "student_direct_worker_discovery_ms_sum",
+        "student_direct_worker_discovery_ms_max",
         "teacher_response_parse_ms_sum",
         "straggler_cost_per_progress_token",
         "draft_len_last_student_http_ms",
@@ -353,6 +391,61 @@ def _extract_sglang_token_metrics(response: dict[str, Any]) -> dict[str, int]:
     }
 
 
+def _coerce_seconds_or_ms_to_ms(value: Any) -> float:
+    metric = _coerce_float_metric(value)
+    if metric > 0.0 and metric < 10.0:
+        return metric * 1000.0
+    return metric
+
+
+def _first_meta_timing_ms(meta_info: dict[str, Any], keys: tuple[str, ...]) -> float:
+    for key in keys:
+        if key in meta_info and meta_info.get(key) is not None:
+            return _coerce_seconds_or_ms_to_ms(meta_info.get(key))
+    return 0.0
+
+
+def extract_sglang_timing_metrics(meta_info: dict[str, Any]) -> dict[str, float]:
+    meta_info = meta_info or {}
+    return {
+        "queue": _first_meta_timing_ms(meta_info, ("queue_ms", "queue_time_ms", "queue_time", "queue")),
+        "prefill": _first_meta_timing_ms(meta_info, ("prefill_ms", "prefill_time_ms", "prefill_time", "prefill")),
+        "decode": _first_meta_timing_ms(meta_info, ("decode_ms", "decode_time_ms", "decode_time", "decode")),
+        "total": _first_meta_timing_ms(
+            meta_info,
+            ("total_ms", "total_time_ms", "total_time", "e2e_latency_ms", "latency_ms"),
+        ),
+    }
+
+
+def record_student_http_timing(stats: dict[str, Any], timing: dict[str, Any] | None) -> None:
+    timing = timing or {}
+    metric_pairs = (
+        ("student_client_http_ms", _coerce_float_metric(timing.get("total_ms", 0.0))),
+        ("student_response_body_read_ms", _coerce_float_metric(timing.get("body_read_ms", 0.0))),
+        ("student_json_parse_ms", _coerce_float_metric(timing.get("json_parse_ms", 0.0))),
+    )
+    for metric_name, metric_value in metric_pairs:
+        stats[f"{metric_name}_sum"] += metric_value
+        stats[f"{metric_name}_max"] = max(float(stats.get(f"{metric_name}_max", 0.0) or 0.0), metric_value)
+    retry_count = _coerce_int_metric(timing.get("retry_count", 0))
+    stats["student_http_retry_count_sum"] += retry_count
+    stats["student_http_retry_count_max"] = max(
+        int(stats.get("student_http_retry_count_max", 0) or 0), retry_count
+    )
+
+
+def record_student_sglang_timing(stats: dict[str, Any], meta_info: dict[str, Any] | None) -> None:
+    timings = extract_sglang_timing_metrics(meta_info or {})
+    if not any(value > 0.0 for value in timings.values()):
+        return
+    stats["student_sglang_timing_chunks"] += 1
+    for name, value in timings.items():
+        metric_name = f"student_sglang_{name}_ms"
+        stats[f"{metric_name}_sum"] += value
+        stats[f"{metric_name}_max"] = max(float(stats.get(f"{metric_name}_max", 0.0) or 0.0), value)
+
+
 def record_student_runtime_attribution(
     stats: dict[str, Any],
     *,
@@ -385,6 +478,7 @@ def record_student_runtime_attribution(
         stats["student_return_logprob_chunks"] += 1
     if route.worker_url:
         stats["student_worker_hash"] = _stable_url_hash(route.worker_url)
+    record_student_sglang_timing(stats, response.get("meta_info", {}) or {})
     token_metrics = _extract_sglang_token_metrics(response)
     if token_metrics["cached_tokens"] or token_metrics["prompt_tokens"]:
         stats["student_cached_tokens"] += token_metrics["cached_tokens"]
@@ -600,7 +694,14 @@ async def resolve_student_draft_generate_route(
         stats["student_direct_worker_enabled"] = True
         stats["student_direct_worker_discovery_attempts"] += 1
     try:
+        discovery_start = time.perf_counter()
         worker_urls = await discover_student_draft_worker_urls(args, get_fn)
+        discovery_ms = (time.perf_counter() - discovery_start) * 1000.0
+        if stats is not None:
+            stats["student_direct_worker_discovery_ms_sum"] += discovery_ms
+            stats["student_direct_worker_discovery_ms_max"] = max(
+                float(stats.get("student_direct_worker_discovery_ms_max", 0.0) or 0.0), discovery_ms
+            )
     except Exception as exc:
         reason = type(exc).__name__
         if stats is not None:
@@ -808,7 +909,12 @@ async def post_student_draft_generate(
 ) -> dict[str, Any]:
     try:
         if not is_student_draft_coalescer_enabled(args):
-            return await post_fn(url, payload, headers=headers)
+            response = await post_fn(url, payload, headers=headers)
+            if isinstance(response, tuple) and len(response) == 2:
+                parsed_response, timing = response
+                record_student_http_timing(stats, timing)
+                return parsed_response
+            return response
         stats["student_coalescer_enabled"] = True
         routing_key = headers.get("X-SMG-Routing-Key") if headers else None
         result = await get_student_draft_coalescer(args, post_fn=post_fn).submit(
@@ -821,7 +927,12 @@ async def post_student_draft_generate(
             timeout_ms=timeout_ms,
         )
         record_student_coalescer_result(stats, result)
-        return result.response
+        response = result.response
+        if isinstance(response, tuple) and len(response) == 2:
+            parsed_response, timing = response
+            record_student_http_timing(stats, timing)
+            return parsed_response
+        return response
     except Exception:
         if is_student_draft_coalescer_enabled(args):
             stats["student_coalescer_errors"] += 1
@@ -834,7 +945,12 @@ async def post_student_draft_generate(
                     req_id,
                     start_step,
                 )
-                return await post_fn(fallback_url, payload, headers=headers)
+                fallback_response = await post_fn(fallback_url, payload, headers=headers)
+                if isinstance(fallback_response, tuple) and len(fallback_response) == 2:
+                    parsed_response, timing = fallback_response
+                    record_student_http_timing(stats, timing)
+                    return parsed_response
+                return fallback_response
         raise
 
 
@@ -1603,7 +1719,7 @@ async def generate_zmq_draft_verify_tgsopd(
     from sglang.srt.utils.hf_transformers_utils import get_tokenizer
 
     from relax.algorithms.tgsopd.channel import StudentChannel
-    from relax.utils.http_utils import get, post
+    from relax.utils.http_utils import get, post, post_with_timing
 
     student_model_path = getattr(args, "load", None) or getattr(args, "model_path", None)
     if not student_model_path:
@@ -1782,7 +1898,7 @@ async def generate_zmq_draft_verify_tgsopd(
                 student_submit_start_ms = time.perf_counter() * 1000.0
                 draft_request = await build_and_submit_student_draft(
                     args=args,
-                    post_fn=post,
+                    post_fn=post_with_timing,
                     ch=ch,
                     stats=stats,
                     student_url=student_url,
@@ -1823,7 +1939,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     prefetch_task = asyncio.create_task(
                         build_and_submit_student_draft(
                             args=args,
-                            post_fn=post,
+                            post_fn=post_with_timing,
                             ch=ch,
                             stats=stats,
                             student_url=student_url,
@@ -2066,6 +2182,7 @@ async def generate_zmq_draft_verify_tgsopd(
         "chunks=%s outer_student_http_calls=%s student_rid_chunks=%s sticky_header_chunks=%s "
         "student_route=%s direct_enabled=%s direct_chunks=%s router_chunks=%s router_fallback_chunks=%s "
         "direct_discovery_attempts=%s direct_discovery_errors=%s direct_empty_discovery=%s "
+        "direct_discovery_ms=%.2f direct_discovery_ms_max=%.2f "
         "direct_post_errors=%s direct_fallback_posts=%s direct_worker_count=%s "
         "coalesce_enabled=%s coalesce_mode=%s coalesce_q_ms=%.2f coalesce_batch_avg=%.2f "
         "coalesce_batch_max=%s physical_http_calls=%s coalesce_errors=%s "
@@ -2077,6 +2194,14 @@ async def generate_zmq_draft_verify_tgsopd(
         "stateful_fallback_reason=%s "
         "accept_ratio=%.3f rejected_ratio=%.3f avg_accept=%.2f accepted_per_call=%.2f recovery=%s recovery_chunks=%s full_accept=%s "
         "student_ms=%.2f student_http_ms=%.2f student_http_ms_per_chunk=%.2f "
+        "student_client_http_ms=%.2f student_client_http_ms_max=%.2f "
+        "student_response_body_read_ms=%.2f student_response_body_read_ms_max=%.2f "
+        "student_json_parse_ms=%.2f student_json_parse_ms_max=%.2f "
+        "student_http_retry_count=%s student_http_retry_count_max=%s "
+        "student_sglang_queue_ms=%.2f student_sglang_queue_ms_max=%.2f "
+        "student_sglang_prefill_ms=%.2f student_sglang_prefill_ms_max=%.2f "
+        "student_sglang_decode_ms=%.2f student_sglang_decode_ms_max=%.2f "
+        "student_sglang_total_ms=%.2f student_sglang_total_ms_max=%.2f student_sglang_timing_chunks=%s "
         "pipeline_overlap_ms=%.2f pipeline_overlap_ms_max=%.2f pipeline_teacher_wait_ms=%.2f "
         "pipeline_teacher_wait_ms_max=%.2f pipeline_student_ms_per_chunk=%.2f "
         "pipeline_prefetch_eligible=%s pipeline_non_full=%s pipeline_eos=%s pipeline_overlap_ratio=%.3f "
@@ -2116,6 +2241,8 @@ async def generate_zmq_draft_verify_tgsopd(
         stats["student_direct_worker_discovery_attempts"],
         stats["student_direct_worker_discovery_errors"],
         stats["student_direct_worker_empty_discovery"],
+        stats.get("student_direct_worker_discovery_ms_sum", 0.0),
+        stats.get("student_direct_worker_discovery_ms_max", 0.0),
         stats["student_direct_worker_post_errors"],
         stats["student_direct_worker_fallback_posts"],
         stats["student_direct_worker_count"],
@@ -2159,6 +2286,23 @@ async def generate_zmq_draft_verify_tgsopd(
         stats["student_draft_ms_sum"],
         stats["student_http_ms_sum"],
         stats["student_http_ms_per_chunk"],
+        stats.get("student_client_http_ms_sum", 0.0),
+        stats.get("student_client_http_ms_max", 0.0),
+        stats.get("student_response_body_read_ms_sum", 0.0),
+        stats.get("student_response_body_read_ms_max", 0.0),
+        stats.get("student_json_parse_ms_sum", 0.0),
+        stats.get("student_json_parse_ms_max", 0.0),
+        stats.get("student_http_retry_count_sum", 0),
+        stats.get("student_http_retry_count_max", 0),
+        stats.get("student_sglang_queue_ms_sum", 0.0),
+        stats.get("student_sglang_queue_ms_max", 0.0),
+        stats.get("student_sglang_prefill_ms_sum", 0.0),
+        stats.get("student_sglang_prefill_ms_max", 0.0),
+        stats.get("student_sglang_decode_ms_sum", 0.0),
+        stats.get("student_sglang_decode_ms_max", 0.0),
+        stats.get("student_sglang_total_ms_sum", 0.0),
+        stats.get("student_sglang_total_ms_max", 0.0),
+        stats.get("student_sglang_timing_chunks", 0),
         stats["pipeline_potential_overlap_ms_sum"],
         stats["pipeline_potential_overlap_ms_max"],
         stats["pipeline_teacher_wait_ms_sum"],

@@ -7,7 +7,7 @@ import asyncio
 import httpx
 import pytest
 
-from relax.utils.http_utils import _post, build_http_client_limits_kwargs
+from relax.utils.http_utils import _post, _post_with_timing, build_http_client_limits_kwargs
 
 
 def test_build_http_client_limits_kwargs_matches_concurrency_for_keepalive():
@@ -69,3 +69,36 @@ def test_post_retries_retryable_503_then_succeeds():
 
     assert result == {"ok": True}
     assert client.calls == 2
+
+
+def test_post_with_timing_matches_post_response_and_records_retry_breakdown(monkeypatch):
+    async def no_sleep(_seconds):
+        return None
+
+    monkeypatch.setattr("relax.utils.http_utils.asyncio.sleep", no_sleep)
+    client = _StubClient(
+        [
+            _response(503, body={"error": {"message": "No available workers"}}),
+            _response(200, body={"ok": True}),
+        ]
+    )
+
+    result, timing = asyncio.run(_post_with_timing(client, "http://test/post", {}, max_retries=5))
+
+    assert result == {"ok": True}
+    assert client.calls == 2
+    assert timing["retry_count"] == 1
+    assert timing["total_ms"] >= 0.0
+    assert timing["body_read_ms"] >= 0.0
+    assert timing["json_parse_ms"] >= 0.0
+
+
+def test_post_with_timing_preserves_non_json_response_behavior():
+    client = _StubClient([_response(200, body="plain text")])
+
+    result, timing = asyncio.run(_post_with_timing(client, "http://test/post", {}, max_retries=5))
+
+    assert result == "plain text"
+    assert client.calls == 1
+    assert timing["retry_count"] == 0
+    assert set(timing) >= {"total_ms", "body_read_ms", "json_parse_ms", "retry_count"}

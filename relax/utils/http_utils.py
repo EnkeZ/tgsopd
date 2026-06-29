@@ -7,6 +7,7 @@ import multiprocessing
 import os
 import random
 import socket
+import time
 
 import httpx
 
@@ -176,18 +177,25 @@ def _next_actor():
     return actor
 
 
-async def _post(client, url, payload, max_retries=MAX_RETRIES, headers=None):
+async def _post_with_timing(client, url, payload, max_retries=MAX_RETRIES, headers=None):
     retry_count = 0
+    total_start = time.perf_counter()
+    body_read_ms = 0.0
+    json_parse_ms = 0.0
     while retry_count < max_retries:
         response = None
         try:
             response = await client.post(url, json=payload or {}, headers=headers)
             response.raise_for_status()
+            body_start = time.perf_counter()
             content = await response.aread()
+            body_read_ms += (time.perf_counter() - body_start) * 1000.0
+            parse_start = time.perf_counter()
             try:
                 output = json.loads(content)
             except json.JSONDecodeError:
                 output = content.decode() if isinstance(content, bytes) else content
+            json_parse_ms += (time.perf_counter() - parse_start) * 1000.0
         except Exception as e:
             retry_count += 1
 
@@ -217,6 +225,16 @@ async def _post(client, url, payload, max_retries=MAX_RETRIES, headers=None):
                 await response.aclose()
         break
 
+    return output, {
+        "total_ms": (time.perf_counter() - total_start) * 1000.0,
+        "body_read_ms": body_read_ms,
+        "json_parse_ms": json_parse_ms,
+        "retry_count": retry_count,
+    }
+
+
+async def _post(client, url, payload, max_retries=MAX_RETRIES, headers=None):
+    output, _timing = await _post_with_timing(client, url, payload, max_retries=max_retries, headers=headers)
     return output
 
 
@@ -268,6 +286,9 @@ def _init_ray_distributed_post(args):
                 timeout=httpx.Timeout(None),
             )
 
+        async def do_post_with_timing(self, url, payload, max_retries=MAX_RETRIES, headers=None):
+            return await _post_with_timing(self._client, url, payload, max_retries, headers=headers)
+
         async def do_post(self, url, payload, max_retries=MAX_RETRIES, headers=None):
             return await _post(self._client, url, payload, max_retries, headers=headers)
 
@@ -312,6 +333,21 @@ async def post(url, payload, max_retries=MAX_RETRIES, headers=None):
             # fall through to local
 
     return await _post(_http_client, url, payload, max_retries, headers=headers)
+
+
+async def post_with_timing(url, payload, max_retries=MAX_RETRIES, headers=None):
+    # If distributed mode is enabled and actors exist, dispatch via Ray.
+    if _distributed_post_enabled and _post_actors:
+        try:
+            actor = _next_actor()
+            if actor is not None:
+                obj_ref = actor.do_post_with_timing.remote(url, payload, max_retries, headers=headers)
+                return await obj_ref
+        except Exception as e:
+            logger.info(f"[http_utils] Distributed POST with timing failed, falling back to local: {e} (url={url})")
+            # fall through to local
+
+    return await _post_with_timing(_http_client, url, payload, max_retries, headers=headers)
 
 
 async def get(url):
