@@ -48,6 +48,7 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     compute_latency_aware_draft_signals,
     extract_candidate_logprobs,
     extract_sglang_cache_metrics,
+    extract_student_token_logprobs,
     finalize_zmq_draft_stats,
     format_tgsopd_attribution_log_fields,
     generate_zmq_draft_verify_tgsopd,
@@ -71,6 +72,7 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     select_recovery_token,
     select_sticky_worker_url,
     should_submit_gated_one_step_prefetch,
+    summarize_student_confidence,
     update_adaptive_draft_len,
     update_adaptive_draft_len_with_state,
     update_gated_prefetch_full_accept_streak,
@@ -2335,6 +2337,50 @@ def test_extract_candidate_logprobs_accepts_tuple_dict_and_missing_entries():
     }
 
     assert extract_candidate_logprobs(meta_info, candidate_count=4) == [-0.1, -0.2, 0.0, 0.0]
+
+
+def test_summarize_student_confidence_tracks_tail_and_low_confidence():
+    summary = summarize_student_confidence(
+        [-0.2, -0.5, -6.0, -1.0, -7.0],
+        low_conf_threshold=-5.0,
+        tail_tokens=3,
+    )
+
+    assert summary["has_confidence"] is True
+    assert summary["confidence_min"] == pytest.approx(-7.0)
+    assert summary["confidence_avg"] == pytest.approx((-0.2 - 0.5 - 6.0 - 1.0 - 7.0) / 5)
+    assert summary["confidence_tail_min"] == pytest.approx(-7.0)
+    assert summary["confidence_tail_avg"] == pytest.approx((-6.0 - 1.0 - 7.0) / 3)
+    assert summary["low_conf_count"] == 2
+    assert summary["tail_low_conf_count"] == 2
+    assert summary["first_low_conf_pos"] == 2
+
+
+def test_summarize_student_confidence_handles_missing_logprobs_neutrally():
+    summary = summarize_student_confidence([], low_conf_threshold=-5.0, tail_tokens=8)
+
+    assert summary == {
+        "has_confidence": False,
+        "confidence_min": 0.0,
+        "confidence_avg": 0.0,
+        "confidence_tail_min": 0.0,
+        "confidence_tail_avg": 0.0,
+        "low_conf_count": 0,
+        "tail_low_conf_count": 0,
+        "first_low_conf_pos": -1,
+    }
+
+
+def test_extract_student_token_logprobs_reads_flat_meta_list():
+    meta_info = {"output_token_logprobs": [-0.1, -0.2, -0.3]}
+
+    assert extract_student_token_logprobs(meta_info, [10, 11, 12]) == pytest.approx([-0.1, -0.2, -0.3])
+
+
+def test_extract_student_token_logprobs_reads_pair_rows():
+    meta_info = {"output_token_logprobs": [[-0.1, 10], [-0.2, 11], [-0.3, 12]]}
+
+    assert extract_student_token_logprobs(meta_info, [10, 11, 12]) == pytest.approx([-0.1, -0.2, -0.3])
 
 
 def test_record_zmq_draft_chunk_handles_empty_drafts():

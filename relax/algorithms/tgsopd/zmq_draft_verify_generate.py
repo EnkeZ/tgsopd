@@ -441,6 +441,72 @@ def extract_sglang_timing_metrics(meta_info: dict[str, Any]) -> dict[str, float]
     }
 
 
+def _coerce_float_or_none(value: object) -> float | None:
+    try:
+        return float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def extract_student_token_logprobs(meta_info: object, candidate_token_ids: list[int]) -> list[float]:
+    if not isinstance(meta_info, dict):
+        return []
+    raw = meta_info.get("output_token_logprobs") or meta_info.get("token_logprobs")
+    if not isinstance(raw, list):
+        return []
+
+    values: list[float] = []
+    for row in raw[: len(candidate_token_ids)]:
+        value: float | None
+        if isinstance(row, (list, tuple)) and row:
+            value = _coerce_float_or_none(row[0])
+        elif isinstance(row, dict):
+            value = _coerce_float_or_none(row.get("logprob") or row.get("log_prob"))
+        else:
+            value = _coerce_float_or_none(row)
+        if value is None:
+            return []
+        values.append(value)
+    if len(values) != len(candidate_token_ids):
+        return []
+    return values
+
+
+def summarize_student_confidence(
+    token_logprobs: list[float],
+    *,
+    low_conf_threshold: float = -5.0,
+    tail_tokens: int = 8,
+) -> dict[str, object]:
+    if not token_logprobs:
+        return {
+            "has_confidence": False,
+            "confidence_min": 0.0,
+            "confidence_avg": 0.0,
+            "confidence_tail_min": 0.0,
+            "confidence_tail_avg": 0.0,
+            "low_conf_count": 0,
+            "tail_low_conf_count": 0,
+            "first_low_conf_pos": -1,
+        }
+
+    threshold = float(low_conf_threshold)
+    tail_len = max(1, int(tail_tokens))
+    tail = token_logprobs[-tail_len:]
+    low_positions = [idx for idx, value in enumerate(token_logprobs) if value <= threshold]
+    tail_low_count = sum(1 for value in tail if value <= threshold)
+    return {
+        "has_confidence": True,
+        "confidence_min": min(token_logprobs),
+        "confidence_avg": sum(token_logprobs) / float(len(token_logprobs)),
+        "confidence_tail_min": min(tail),
+        "confidence_tail_avg": sum(tail) / float(len(tail)),
+        "low_conf_count": len(low_positions),
+        "tail_low_conf_count": tail_low_count,
+        "first_low_conf_pos": low_positions[0] if low_positions else -1,
+    }
+
+
 def record_student_http_timing(stats: dict[str, Any], timing: dict[str, Any] | None) -> None:
     timing = timing or {}
     metric_pairs = (
