@@ -6,6 +6,7 @@ from argparse import Namespace
 
 import pytest
 
+from relax.algorithms.tgsopd import zmq_draft_verify_generate as tgsopd_gen
 from relax.algorithms.tgsopd.critical_path_trace import new_sample_trace, read_tgsopd_active_samples, record_chunk_trace
 from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     finalize_tgsopd_critical_path_trace,
@@ -240,6 +241,102 @@ def test_record_zmq_draft_latency_coerces_bad_teacher_attribution_metrics():
     assert stats["teacher_response_parse_ms_sum"] == 3.5
     assert stats["teacher_forced_replay_input_len_sum"] == 0
     assert stats["teacher_topk_rows_sum"] == 4
+
+
+def _tail_args(**overrides):
+    values = {
+        "tgsopd_zmq_draft_tail_aware_scheduler": True,
+        "tgsopd_zmq_draft_tail_watch_chunks": 48,
+        "tgsopd_zmq_draft_tail_chunks": 64,
+        "tgsopd_zmq_draft_tail_severe_chunks": 80,
+        "tgsopd_zmq_draft_tail_small_prefetch": 12,
+        "tgsopd_zmq_draft_tail_medium_prefetch": 32,
+        "tgsopd_zmq_draft_tail_fast_draft": 64,
+    }
+    values.update(overrides)
+    return Namespace(**values)
+
+
+def test_classify_tail_state_thresholds():
+    assert tgsopd_gen.classify_tail_state(_tail_args(), generated_tokens=900, chunks=80)["tail_level"] == "none"
+    assert tgsopd_gen.classify_tail_state(_tail_args(), generated_tokens=1024, chunks=48)["tail_level"] == "watch"
+    assert tgsopd_gen.classify_tail_state(_tail_args(), generated_tokens=1024, chunks=64)["tail_level"] == "tail"
+    assert tgsopd_gen.classify_tail_state(_tail_args(), generated_tokens=1536, chunks=80)["tail_level"] == "severe"
+    assert tgsopd_gen.classify_tail_state(_tail_args(), generated_tokens=1200, chunks=96)["tail_level"] == "severe"
+
+
+def test_classify_tail_state_disabled_is_none():
+    state = tgsopd_gen.classify_tail_state(
+        _tail_args(tgsopd_zmq_draft_tail_aware_scheduler=False), generated_tokens=2048, chunks=120
+    )
+
+    assert state["tail_aware_enabled"] is False
+    assert state["tail_level"] == "none"
+    assert state["tail_reason"] == "disabled"
+
+
+def test_tail_aware_good_accept_boosts_draft_cap_and_allows_prefetch():
+    decision = tgsopd_gen.resolve_tail_aware_scheduler_decision(
+        args=_tail_args(),
+        tail_state={"tail_aware_enabled": True, "tail_level": "tail", "tail_reason": "chunks_tail"},
+        risk_decision={"risk_level": "green", "prefetch_allowed": True, "draft_cap": None},
+        next_draft_len=32,
+        recent_accept_ratio=0.95,
+        recent_recovery_chunks=0,
+    )
+
+    assert decision["tail_policy"] == "good_accept_fast"
+    assert decision["draft_len"] == 64
+    assert decision["prefetch_allowed"] is True
+    assert decision["tail_draft_len_boosted"] is True
+
+
+def test_tail_aware_red_tail_uses_small_prefetch_cap():
+    decision = tgsopd_gen.resolve_tail_aware_scheduler_decision(
+        args=_tail_args(),
+        tail_state={"tail_aware_enabled": True, "tail_level": "tail", "tail_reason": "chunks_tail"},
+        risk_decision={"risk_level": "red", "prefetch_allowed": False, "draft_cap": 8},
+        next_draft_len=48,
+        recent_accept_ratio=0.50,
+        recent_recovery_chunks=2,
+    )
+
+    assert decision["tail_policy"] == "red_small_prefetch"
+    assert decision["draft_len"] == 12
+    assert decision["prefetch_allowed"] is True
+    assert decision["tail_small_prefetch"] is True
+
+
+def test_tail_aware_watch_yellow_uses_medium_prefetch_cap():
+    decision = tgsopd_gen.resolve_tail_aware_scheduler_decision(
+        args=_tail_args(),
+        tail_state={"tail_aware_enabled": True, "tail_level": "watch", "tail_reason": "chunks_watch"},
+        risk_decision={"risk_level": "yellow", "prefetch_allowed": True, "draft_cap": 24},
+        next_draft_len=48,
+        recent_accept_ratio=0.75,
+        recent_recovery_chunks=0,
+    )
+
+    assert decision["tail_policy"] == "yellow_medium_prefetch"
+    assert decision["draft_len"] == 32
+    assert decision["prefetch_allowed"] is True
+    assert decision["tail_medium_prefetch"] is True
+
+
+def test_tail_aware_disabled_preserves_existing_decision():
+    decision = tgsopd_gen.resolve_tail_aware_scheduler_decision(
+        args=_tail_args(tgsopd_zmq_draft_tail_aware_scheduler=False),
+        tail_state={"tail_aware_enabled": False, "tail_level": "none", "tail_reason": "disabled"},
+        risk_decision={"risk_level": "red", "prefetch_allowed": False, "draft_cap": 8},
+        next_draft_len=24,
+        recent_accept_ratio=0.25,
+        recent_recovery_chunks=4,
+    )
+
+    assert decision["tail_policy"] == "disabled"
+    assert decision["draft_len"] == 24
+    assert decision["prefetch_allowed"] is False
+    assert decision["tail_draft_len_boosted"] is False
 
 
 def test_format_tgsopd_attribution_log_fields_includes_compact_phase0_fields():

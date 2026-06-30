@@ -696,6 +696,131 @@ def apply_risk_cap_to_draft_len(
     return max(int(min_len), min(int(max_len), capped))
 
 
+def classify_tail_state(args: Any, generated_tokens: int, chunks: int) -> dict[str, Any]:
+    enabled = bool(getattr(args, "tgsopd_zmq_draft_tail_aware_scheduler", False))
+    if not enabled:
+        return {
+            "tail_aware_enabled": False,
+            "tail_level": "none",
+            "tail_reason": "disabled",
+            "tail_chunks": int(chunks),
+            "tail_generated_tokens": int(generated_tokens),
+        }
+
+    watch_chunks = int(getattr(args, "tgsopd_zmq_draft_tail_watch_chunks", 48))
+    tail_chunks = int(getattr(args, "tgsopd_zmq_draft_tail_chunks", 64))
+    severe_chunks = int(getattr(args, "tgsopd_zmq_draft_tail_severe_chunks", 80))
+    generated_tokens = int(generated_tokens)
+    chunks = int(chunks)
+
+    if chunks >= 96:
+        level = "severe"
+        reason = "chunks_severe_absolute"
+    elif generated_tokens >= 1536 and chunks >= severe_chunks:
+        level = "severe"
+        reason = "chunks_severe"
+    elif generated_tokens >= 1024 and chunks >= tail_chunks:
+        level = "tail"
+        reason = "chunks_tail"
+    elif generated_tokens >= 1024 and chunks >= watch_chunks:
+        level = "watch"
+        reason = "chunks_watch"
+    else:
+        level = "none"
+        reason = "below_threshold"
+
+    return {
+        "tail_aware_enabled": True,
+        "tail_level": level,
+        "tail_reason": reason,
+        "tail_chunks": chunks,
+        "tail_generated_tokens": generated_tokens,
+    }
+
+
+def resolve_tail_aware_scheduler_decision(
+    args: Any,
+    tail_state: dict[str, Any],
+    risk_decision: dict[str, Any] | None,
+    next_draft_len: int,
+    recent_accept_ratio: float,
+    recent_recovery_chunks: int,
+) -> dict[str, Any]:
+    risk_decision = risk_decision or {}
+    risk_level = str(risk_decision.get("risk_level") or "green")
+    prefetch_allowed = bool(risk_decision.get("prefetch_allowed", True))
+    enabled = bool(tail_state.get("tail_aware_enabled"))
+    tail_level = str(tail_state.get("tail_level") or "none")
+    result = {
+        "tail_policy": "disabled" if not enabled else "none",
+        "tail_level": tail_level,
+        "tail_reason": str(tail_state.get("tail_reason") or "none"),
+        "risk_level": risk_level,
+        "draft_len": int(next_draft_len),
+        "prefetch_allowed": prefetch_allowed,
+        "tail_draft_len_boosted": False,
+        "tail_small_prefetch": False,
+        "tail_medium_prefetch": False,
+        "tail_fast_prefetch": False,
+        "tail_recovery_limited": False,
+        "tail_good_accept": False,
+    }
+    if not enabled or tail_level == "none":
+        return result
+
+    small_prefetch = int(getattr(args, "tgsopd_zmq_draft_tail_small_prefetch", 12))
+    medium_prefetch = int(getattr(args, "tgsopd_zmq_draft_tail_medium_prefetch", 32))
+    fast_draft = int(getattr(args, "tgsopd_zmq_draft_tail_fast_draft", 64))
+    recent_accept_ratio = float(recent_accept_ratio or 0.0)
+    recent_recovery_chunks = int(recent_recovery_chunks or 0)
+
+    if tail_level in ("tail", "severe") and risk_level != "red" and recent_accept_ratio >= 0.90 and recent_recovery_chunks <= 0:
+        boosted_len = max(int(next_draft_len), fast_draft)
+        result.update(
+            {
+                "tail_policy": "good_accept_fast",
+                "draft_len": boosted_len,
+                "prefetch_allowed": True,
+                "tail_draft_len_boosted": boosted_len > int(next_draft_len),
+                "tail_fast_prefetch": True,
+                "tail_good_accept": True,
+            }
+        )
+        return result
+
+    if risk_level == "red" or recent_recovery_chunks > 0:
+        result.update(
+            {
+                "tail_policy": "red_small_prefetch",
+                "draft_len": min(int(next_draft_len), small_prefetch),
+                "prefetch_allowed": True,
+                "tail_small_prefetch": True,
+                "tail_recovery_limited": True,
+            }
+        )
+        return result
+
+    if risk_level == "yellow" or tail_level == "watch":
+        result.update(
+            {
+                "tail_policy": "yellow_medium_prefetch",
+                "draft_len": min(int(next_draft_len), medium_prefetch),
+                "prefetch_allowed": True,
+                "tail_medium_prefetch": True,
+            }
+        )
+        return result
+
+    result.update(
+        {
+            "tail_policy": "tail_fast_prefetch",
+            "prefetch_allowed": True,
+            "tail_fast_prefetch": True,
+        }
+    )
+    return result
+
+
 def update_prefetch_cap_invariant_stats(
     stats: dict[str, Any],
     prefetched: dict[str, Any] | None,
