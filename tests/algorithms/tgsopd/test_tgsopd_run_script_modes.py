@@ -757,6 +757,16 @@ def test_zmq_draft_tail_aware_env_is_forwarded_to_train_cli():
     assert '"${TGSOPD_ZMQ_DRAFT_TAIL_FAST_DRAFT:-64}"' in branch
 
 
+def test_tail_aware_benchmark_can_enable_teacher_ids_only():
+    text = RUN_SCRIPT.read_text()
+    branch = _draft_verify_args_branch(text)
+
+    assert "TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY" in text
+    assert "--tgsopd-zmq-draft-tail-aware-scheduler" in branch
+    assert 'if [ "${TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY:-0}" = "1" ]; then' in text
+    assert "--disable-ids-only" in text
+
+
 def test_start_all_exports_and_prints_tail_aware_controls():
     script = START_ALL.read_text()
 
