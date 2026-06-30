@@ -539,6 +539,15 @@ if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ]; then
     [ -n "${TGSOPD_ZMQ_DRAFT_RISK_TAIL_TOKENS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-tail-tokens "${TGSOPD_ZMQ_DRAFT_RISK_TAIL_TOKENS}")
     [ -n "${TGSOPD_ZMQ_DRAFT_RISK_RED_CAP:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-red-cap "${TGSOPD_ZMQ_DRAFT_RISK_RED_CAP}")
     [ -n "${TGSOPD_ZMQ_DRAFT_RISK_YELLOW_CAP:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-yellow-cap "${TGSOPD_ZMQ_DRAFT_RISK_YELLOW_CAP}")
+    if [ "${TGSOPD_ZMQ_DRAFT_TAIL_AWARE:-0}" = "1" ]; then
+        TGSOPD_ARGS+=(--tgsopd-zmq-draft-tail-aware-scheduler)
+        TGSOPD_ARGS+=(--tgsopd-zmq-draft-tail-watch-chunks "${TGSOPD_ZMQ_DRAFT_TAIL_WATCH_CHUNKS:-48}")
+        TGSOPD_ARGS+=(--tgsopd-zmq-draft-tail-chunks "${TGSOPD_ZMQ_DRAFT_TAIL_CHUNKS:-64}")
+        TGSOPD_ARGS+=(--tgsopd-zmq-draft-tail-severe-chunks "${TGSOPD_ZMQ_DRAFT_TAIL_SEVERE_CHUNKS:-80}")
+        TGSOPD_ARGS+=(--tgsopd-zmq-draft-tail-small-prefetch "${TGSOPD_ZMQ_DRAFT_TAIL_SMALL_PREFETCH:-12}")
+        TGSOPD_ARGS+=(--tgsopd-zmq-draft-tail-medium-prefetch "${TGSOPD_ZMQ_DRAFT_TAIL_MEDIUM_PREFETCH:-32}")
+        TGSOPD_ARGS+=(--tgsopd-zmq-draft-tail-fast-draft "${TGSOPD_ZMQ_DRAFT_TAIL_FAST_DRAFT:-64}")
+    fi
     if [ "${TGSOPD_ZMQ_DRAFT_DIRECT_WORKER:-0}" = "1" ]; then
         TGSOPD_ARGS+=(--tgsopd-zmq-draft-direct-worker)
     fi

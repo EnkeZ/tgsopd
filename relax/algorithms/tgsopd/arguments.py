@@ -196,6 +196,47 @@ def add_tgsopd_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPa
         help="Maximum next draft length when risk scheduler classifies a chunk as yellow.",
     )
     group.add_argument(
+        "--tgsopd-zmq-draft-tail-aware-scheduler",
+        action="store_true",
+        help="Enable tail-aware scheduling on top of ZMQ draft/verify risk scheduling.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-tail-watch-chunks",
+        type=int,
+        default=48,
+        help="Chunk threshold for tail-aware watch state once enough response tokens are generated.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-tail-chunks",
+        type=int,
+        default=64,
+        help="Chunk threshold for tail-aware tail state once enough response tokens are generated.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-tail-severe-chunks",
+        type=int,
+        default=80,
+        help="Chunk threshold for tail-aware severe state once enough response tokens are generated.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-tail-small-prefetch",
+        type=int,
+        default=12,
+        help="Bounded draft length used for red/recovery tail prefetch.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-tail-medium-prefetch",
+        type=int,
+        default=32,
+        help="Bounded draft length used for yellow/watch tail prefetch.",
+    )
+    group.add_argument(
+        "--tgsopd-zmq-draft-tail-fast-draft",
+        type=int,
+        default=64,
+        help="Minimum draft target for good-accept tail responses.",
+    )
+    group.add_argument(
         "--tgsopd-zmq-draft-teacher-url",
         type=str,
         default="http://127.0.0.1:30010",

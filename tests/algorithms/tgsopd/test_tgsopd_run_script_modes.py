@@ -737,6 +737,40 @@ def test_zmq_draft_risk_scheduler_env_is_forwarded_to_train_cli():
     )
 
 
+def test_zmq_draft_tail_aware_env_is_forwarded_to_train_cli():
+    text = RUN_SCRIPT.read_text()
+    branch = _draft_verify_args_branch(text)
+
+    assert 'if [ "${TGSOPD_ZMQ_DRAFT_TAIL_AWARE:-0}" = "1" ]; then' in branch
+    assert "--tgsopd-zmq-draft-tail-aware-scheduler" in branch
+    assert "--tgsopd-zmq-draft-tail-watch-chunks" in branch
+    assert '"${TGSOPD_ZMQ_DRAFT_TAIL_WATCH_CHUNKS:-48}"' in branch
+    assert "--tgsopd-zmq-draft-tail-chunks" in branch
+    assert '"${TGSOPD_ZMQ_DRAFT_TAIL_CHUNKS:-64}"' in branch
+    assert "--tgsopd-zmq-draft-tail-severe-chunks" in branch
+    assert '"${TGSOPD_ZMQ_DRAFT_TAIL_SEVERE_CHUNKS:-80}"' in branch
+    assert "--tgsopd-zmq-draft-tail-small-prefetch" in branch
+    assert '"${TGSOPD_ZMQ_DRAFT_TAIL_SMALL_PREFETCH:-12}"' in branch
+    assert "--tgsopd-zmq-draft-tail-medium-prefetch" in branch
+    assert '"${TGSOPD_ZMQ_DRAFT_TAIL_MEDIUM_PREFETCH:-32}"' in branch
+    assert "--tgsopd-zmq-draft-tail-fast-draft" in branch
+    assert '"${TGSOPD_ZMQ_DRAFT_TAIL_FAST_DRAFT:-64}"' in branch
+
+
+def test_start_all_exports_and_prints_tail_aware_controls():
+    script = START_ALL.read_text()
+
+    assert "TGSOPD_ZMQ_DRAFT_TAIL_AWARE" in script
+    assert "tail-aware scheduler" in script
+    assert "TGSOPD_ZMQ_DRAFT_TAIL_WATCH_CHUNKS" in script
+    assert "TGSOPD_ZMQ_DRAFT_TAIL_CHUNKS" in script
+    assert "TGSOPD_ZMQ_DRAFT_TAIL_SEVERE_CHUNKS" in script
+    assert "TGSOPD_ZMQ_DRAFT_TAIL_SMALL_PREFETCH" in script
+    assert "TGSOPD_ZMQ_DRAFT_TAIL_MEDIUM_PREFETCH" in script
+    assert "TGSOPD_ZMQ_DRAFT_TAIL_FAST_DRAFT" in script
+    assert "export TGSOPD_ZMQ_DRAFT_TAIL_AWARE" in script
+
+
 def test_zmq_draft_risk_attribution_env_is_forwarded_to_train_cli():
     text = RUN_SCRIPT.read_text()
     start_all = START_ALL.read_text()
