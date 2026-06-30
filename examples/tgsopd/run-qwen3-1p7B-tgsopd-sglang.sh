@@ -62,6 +62,27 @@ PY
     export RUNTIME_ENV_JSON
 }
 
+_relax_runtime_env_forward_overrides() {
+    RUNTIME_ENV_JSON="$(RUNTIME_ENV_JSON="${RUNTIME_ENV_JSON}" python3 - <<'PY'
+import json
+import os
+
+runtime_env = json.loads(os.environ["RUNTIME_ENV_JSON"])
+env_vars = runtime_env.setdefault("env_vars", {})
+for key in (
+    "NCCL_SHM_DISABLE",
+    "NCCL_P2P_DISABLE",
+    "NCCL_IB_DISABLE",
+):
+    value = os.environ.get(key)
+    if value is not None:
+        env_vars[key] = value
+print(json.dumps(runtime_env, separators=(",", ":")))
+PY
+)"
+    export RUNTIME_ENV_JSON
+}
+
 if [ -n "${TEACHER_SGLANG_PYTHONPATH}" ]; then
     _relax_filter_pythonpath_entry "${TEACHER_SGLANG_PYTHONPATH}"
 fi
@@ -135,6 +156,7 @@ if [ -n "${STUDENT_SGLANG_PYTHONPATH}" ]; then
 fi
 
 : "${RUNTIME_ENV_JSON:={\"env_vars\": {\"FLASHINFER_DISABLE_VERSION_CHECK\": \"${FLASHINFER_DISABLE_VERSION_CHECK:-0}\"}}}"
+_relax_runtime_env_forward_overrides
 
 # 复用 TGSOPD 清理 helper（协调器 / 教师端口释放、启动前校验）
 # shellcheck source=/dev/null
@@ -359,7 +381,7 @@ if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_TEACHER" ]; then
     TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS}" \
     CUDA_VISIBLE_DEVICES="${TEACHER_GPU_ID}" \
     PYTHONPATH="${TEACHER_SGLANG_PYTHONPATH:+${TEACHER_SGLANG_PYTHONPATH}:}${PYTHONPATH:-}" \
-    nohup /usr/bin/python3 -m sglang.launch_server \
+    nohup /usr/bin/python3 -m relax.algorithms.tgsopd.sglang_teacher_launch \
         --model-path "${TEACHER_MODEL}" \
         --enable-custom-logit-processor \
         --tp-size "${TEACHER_TP}" \

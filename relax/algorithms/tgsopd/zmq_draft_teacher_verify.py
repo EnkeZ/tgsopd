@@ -204,7 +204,6 @@ def build_teacher_replay_payload(
     }
     if ids_only:
         payload["return_input_top_logprobs_token_ids_only"] = True
-        payload["sampling_params"]["return_input_top_logprobs_token_ids_only"] = True
     return payload
 
 

@@ -35,6 +35,16 @@ def _shell_function_block(text: str, name: str) -> str:
     return text[start:next_function]
 
 
+def test_runtime_env_forwards_job_level_nccl_overrides():
+    text = RUN_SCRIPT.read_text()
+
+    assert "_relax_runtime_env_forward_overrides()" in text
+    assert '"NCCL_SHM_DISABLE",' in text
+    assert '"NCCL_P2P_DISABLE",' in text
+    assert '"NCCL_IB_DISABLE",' in text
+    assert "_relax_runtime_env_forward_overrides" in text[text.index(': "${RUNTIME_ENV_JSON:=') :]
+
+
 def test_zmq_draft_teacher_verifier_auto_launch_is_legacy_only():
     text = RUN_SCRIPT.read_text()
     marker = "relax.algorithms.tgsopd.zmq_draft_teacher_verify"
@@ -123,7 +133,16 @@ def test_legacy_zmq_auto_launch_restarts_stale_teacher_server():
 
     assert "teacher SGLang server already running" not in branch
     assert '_relax_cleanup_force_free_teacher_port "${TEACHER_PORT}"' in branch
-    assert "nohup /usr/bin/python3 -m sglang.launch_server" in branch
+    assert "nohup /usr/bin/python3 -m relax.algorithms.tgsopd.sglang_teacher_launch" in branch
+
+
+def test_teacher_launcher_uses_tgsopd_sglang_wrapper_for_ids_only_patch():
+    text = RUN_SCRIPT.read_text()
+    branch = _legacy_teacher_branch(text)
+
+    assert "nohup /usr/bin/python3 -m relax.algorithms.tgsopd.sglang_teacher_launch" in branch
+    assert "--enable-custom-logit-processor" in branch
+    assert "--model-path" in branch
 
 
 def test_zmq_draft_verify_fails_fast_outside_legacy_zmq_mode():
@@ -660,7 +679,7 @@ def test_teacher_sglang_pythonpath_is_isolated_from_ray_runtime():
     assert '_relax_filter_pythonpath_entry "/workspace/sglang-tgsopd/python"' in pre_source
     assert '_relax_filter_pythonpath_entry "${TEACHER_SGLANG_PYTHONPATH}"' in pre_source
 
-    teacher_marker = "nohup /usr/bin/python3 -m sglang.launch_server"
+    teacher_marker = "nohup /usr/bin/python3 -m relax.algorithms.tgsopd.sglang_teacher_launch"
     teacher_index = text.index(teacher_marker)
     teacher_launch_env = text[max(0, teacher_index - 500) : teacher_index]
     assert (

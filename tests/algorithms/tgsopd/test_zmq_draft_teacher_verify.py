@@ -1,7 +1,9 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import pytest
+from sglang.srt.sampling.sampling_params import SamplingParams
 
+from relax.algorithms.tgsopd.sglang_ids_only_patch import _compact_top_logprobs_to_token_ids, apply_patch
 from relax.algorithms.tgsopd.zmq_draft_teacher_verify import (
     build_teacher_http_limits_kwargs,
     build_teacher_http_timeout,
@@ -21,7 +23,71 @@ from relax.algorithms.tgsopd.zmq_draft_teacher_verify import (
 )
 
 
-def test_build_verifier_startup_message_includes_topology_and_flush():
+def test_sglang_ids_only_patch_compacts_top_logprobs_rows():
+    compact = _compact_top_logprobs_to_token_ids(
+        [
+            [(-0.1, 101, None), (-0.2, 102, None)],
+            None,
+            [],
+            [(-0.3, 201, None)],
+        ]
+    )
+
+    assert compact == [[101, 102], None, [], [201]]
+
+
+def test_sglang_ids_only_patch_uses_original_request_flag_after_tokenization():
+    apply_patch()
+
+    from sglang.srt.managers import tokenizer_manager
+
+    class DummyManager:
+        def detokenize_logprob_tokens(self, token_logprobs_val, token_logprobs_idx, decode_to_text):
+            return [
+                (logprob, token_id, None)
+                for logprob, token_id in zip(token_logprobs_val, token_logprobs_idx)
+            ]
+
+        def detokenize_top_logprobs_tokens(self, top_logprobs_val, top_logprobs_idx, decode_to_text):
+            return [
+                [(logprob, token_id, None) for logprob, token_id in zip(row_vals, row_ids)]
+                for row_vals, row_ids in zip(top_logprobs_val, top_logprobs_idx)
+            ]
+
+    class Obj:
+        return_input_top_logprobs_token_ids_only = True
+        sampling_params = SamplingParams(max_new_tokens=1, temperature=0.0, custom_params={})
+
+    class State:
+        obj = Obj()
+        input_token_logprobs_val = []
+        input_token_logprobs_idx = []
+        output_token_logprobs_val = []
+        output_token_logprobs_idx = []
+        input_top_logprobs_val = [[-0.1, -0.2]]
+        input_top_logprobs_idx = [[101, 102]]
+        output_top_logprobs_val = []
+        output_top_logprobs_idx = []
+        input_token_ids_logprobs_val = []
+        input_token_ids_logprobs_idx = []
+        output_token_ids_logprobs_val = []
+        output_token_ids_logprobs_idx = []
+        input_token_logprobs = []
+        output_token_logprobs = []
+        input_top_logprobs = []
+        output_top_logprobs = []
+        input_token_ids_logprobs = []
+        output_token_ids_logprobs = []
+
+    meta_info = {}
+    tokenizer_manager.TokenizerManager.add_logprob_to_meta_info(
+        DummyManager(), meta_info, State(), top_logprobs_num=2, token_ids_logprob=None, return_text_in_logprobs=False
+    )
+
+    assert meta_info["input_top_logprobs_token_ids"] == [[101, 102]]
+    assert "input_top_logprobs" not in meta_info
+
+
     message_kwargs = build_verifier_startup_message(
         coord_endpoint="tcp://127.0.0.1:29555",
         teacher_url="http://127.0.0.1:30010",
@@ -169,7 +235,6 @@ def test_build_teacher_http_timeout_uses_channel_budget():
             "max_new_tokens": 1,
             "temperature": 0.0,
             "top_p": 1.0,
-            "return_input_top_logprobs_token_ids_only": True,
         },
         "return_logprob": True,
         "logprob_start_len": 2,
@@ -209,7 +274,7 @@ def test_build_teacher_session_replay_payload_first_chunk_has_session_id_not_rid
     assert payload["session_params"] == {"id": "sess-1", "replace": False}
     assert payload["rid"] == "sess-1:verify-0"
     assert payload["return_input_top_logprobs_token_ids_only"] is True
-    assert payload["sampling_params"]["return_input_top_logprobs_token_ids_only"] is True
+    assert "return_input_top_logprobs_token_ids_only" not in payload["sampling_params"]
 
 
 def test_build_teacher_session_replay_payload_append_sends_only_draft_suffix():

@@ -865,7 +865,7 @@ def test_build_teacher_replay_payload_uses_prefix_and_draft_positions():
     assert payload["sampling_params"]["max_new_tokens"] == 1
     assert payload["sampling_params"]["temperature"] == 0.0
     assert payload["sampling_params"]["top_p"] == 1.0
-    assert payload["sampling_params"]["return_input_top_logprobs_token_ids_only"] is True
+    assert "return_input_top_logprobs_token_ids_only" not in payload["sampling_params"]
     assert payload["return_logprob"] is True
     assert payload["logprob_start_len"] == 2
     assert payload["top_logprobs_num"] == 16
