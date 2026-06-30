@@ -11,13 +11,65 @@ from typing import Any
 import httpx
 
 
+def get_process_rss_mb() -> float:
+    try:
+        with open("/proc/self/status", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return float(parts[1]) / 1024.0
+    except OSError:
+        return 0.0
+    return 0.0
+
+
+def build_verifier_health_message(
+    *,
+    worker_id: str,
+    queue_size: int,
+    queue_maxsize: int,
+    queued_total: int,
+    processed_total: int,
+    inflight: int,
+    teacher_http_transport_errors: int = 0,
+    teacher_http_status_errors: int = 0,
+    verifier_errors_total: int = 0,
+    teacher_http_last_error: str | None = None,
+    rss_mb: float | None = None,
+) -> dict[str, Any]:
+    teacher_http_errors_total = int(teacher_http_transport_errors) + int(teacher_http_status_errors)
+    message = (
+        "[TGSOPD][zmq-draft-teacher] "
+        f"event=health worker={worker_id} rss_mb={float(get_process_rss_mb() if rss_mb is None else rss_mb):.2f} "
+        f"queue_size={int(queue_size)} queue_maxsize={int(queue_maxsize)} "
+        f"queued_total={int(queued_total)} processed_total={int(processed_total)} "
+        f"backlog={max(0, int(queued_total) - int(processed_total))} inflight={int(inflight)} "
+        f"teacher_http_errors_total={teacher_http_errors_total} "
+        f"teacher_http_transport_errors={int(teacher_http_transport_errors)} "
+        f"teacher_http_status_errors={int(teacher_http_status_errors)} "
+        f"verifier_errors_total={int(verifier_errors_total)}"
+    )
+    if teacher_http_last_error:
+        message += f" teacher_http_last_error={str(teacher_http_last_error)[:300]}"
+    return {"message": message, "args": (message,), "flush": True}
+
+
+def _extract_input_top_logprobs_token_id_rows(meta: dict[str, Any]) -> tuple[Any, str | None]:
+    if meta.get("input_top_logprobs_token_ids") is not None:
+        return meta.get("input_top_logprobs_token_ids"), "input_top_logprobs_token_ids"
+    if meta.get("input_top_logprobs_token_ids_only") is not None:
+        return meta.get("input_top_logprobs_token_ids_only"), "input_top_logprobs_token_ids_only"
+    return None, None
+
+
 def extract_topk_rows_from_teacher_response(
     teacher_response: dict[str, Any],
     draft_len: int,
     top_k: int,
 ) -> tuple[list[list[int]], list[list[float]]]:
     meta = teacher_response.get("meta_info", {}) or {}
-    input_top_logprobs_token_ids = meta.get("input_top_logprobs_token_ids")
+    input_top_logprobs_token_ids, _field_name = _extract_input_top_logprobs_token_id_rows(meta)
     if input_top_logprobs_token_ids is not None:
         rows = list((input_top_logprobs_token_ids or [])[-int(draft_len) :])
         topk_rows = []
@@ -152,6 +204,7 @@ def build_teacher_replay_payload(
     }
     if ids_only:
         payload["return_input_top_logprobs_token_ids_only"] = True
+        payload["sampling_params"]["return_input_top_logprobs_token_ids_only"] = True
     return payload
 
 
@@ -328,15 +381,21 @@ def extract_teacher_cache_metrics(teacher_response: dict[str, Any]) -> dict[str,
 
 def extract_teacher_ids_only_metrics(payload: dict[str, Any], teacher_response: dict[str, Any]) -> dict[str, Any]:
     meta = teacher_response.get("meta_info", {}) or {}
-    input_top_logprobs_token_ids = meta.get("input_top_logprobs_token_ids")
+    input_top_logprobs_token_ids, ids_only_field_name = _extract_input_top_logprobs_token_id_rows(meta)
     input_top_logprobs = meta.get("input_top_logprobs")
     input_rows = input_top_logprobs_token_ids if input_top_logprobs_token_ids is not None else input_top_logprobs
+    requested = bool(
+        payload.get("return_input_top_logprobs_token_ids_only", False)
+        or (payload.get("sampling_params") or {}).get("return_input_top_logprobs_token_ids_only", False)
+    )
     last_row_len = 0
     if input_rows:
         last_row_len = len(input_rows[-1] or [])
     return {
-        "teacher_ids_only_requested": bool(payload.get("return_input_top_logprobs_token_ids_only", False)),
+        "teacher_ids_only_requested": requested,
         "teacher_ids_only_field_present": input_top_logprobs_token_ids is not None,
+        "teacher_ids_only_field_name": ids_only_field_name or "",
+        "teacher_ids_only_missed": requested and input_top_logprobs_token_ids is None,
         "teacher_fallback_input_top_logprobs_present": input_top_logprobs is not None,
         "teacher_input_top_rows": len(input_rows or []),
         "teacher_input_top_last_row_len": last_row_len,
@@ -504,6 +563,19 @@ async def forced_replay_topk_with_consistency_check(
     return topk_rows, logprob_rows, metrics
 
 
+def update_verifier_error_stats(stats: dict[str, Any] | None, exc: Exception) -> None:
+    if stats is None:
+        return
+    stats["verifier_errors_total"] = int(stats.get("verifier_errors_total", 0) or 0) + 1
+    last_error = f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, httpx.HTTPStatusError):
+        stats["teacher_http_status_errors"] = int(stats.get("teacher_http_status_errors", 0) or 0) + 1
+        stats["teacher_http_last_error"] = last_error[:300]
+    elif isinstance(exc, httpx.TransportError):
+        stats["teacher_http_transport_errors"] = int(stats.get("teacher_http_transport_errors", 0) or 0) + 1
+        stats["teacher_http_last_error"] = last_error[:300]
+
+
 async def process_teacher_draft_request(
     ch: Any,
     client: httpx.AsyncClient,
@@ -519,6 +591,7 @@ async def process_teacher_draft_request(
     event_queue_size: int | None = None,
     teacher_session_state: dict[str, Any] | None = None,
     teacher_session_mode: str = "off",
+    verifier_stats: dict[str, Any] | None = None,
 ) -> None:
     verifier_start = time.perf_counter()
     verifier_queue_ms = (verifier_start - queued_at) * 1000.0
@@ -584,9 +657,14 @@ async def process_teacher_draft_request(
                 ids_only=ids_only,
             )
     except Exception as exc:
+        update_verifier_error_stats(verifier_stats, exc)
         topk_rows = []
         logprob_rows = []
         metrics = {"verifier_error": f"{type(exc).__name__}: {exc}"}
+        if isinstance(exc, httpx.HTTPStatusError):
+            metrics["teacher_http_status_error"] = True
+        elif isinstance(exc, httpx.TransportError):
+            metrics["teacher_http_transport_error"] = True
     metrics["verifier_queue_ms"] = verifier_queue_ms
     metrics["verifier_total_ms"] = (time.perf_counter() - verifier_start) * 1000.0
     await asyncio.to_thread(ch.exchange_draft, req_id, start_step, topk_rows, logprob_rows, metrics)
@@ -626,6 +704,7 @@ def main() -> None:
     parser.add_argument("--disable-ids-only", action="store_true")
     parser.add_argument("--ids-only-consistency-check", action="store_true")
     parser.add_argument("--teacher-session-mode", choices=("off", "sglang-native"), default="off")
+    parser.add_argument("--health-log-interval-s", type=float, default=30.0)
     args = parser.parse_args()
 
     async def _loop() -> None:
@@ -670,6 +749,37 @@ def main() -> None:
                 maxsize=exchange_count
             )
             teacher_session_state: dict[str, str | None] = {}
+            verifier_stats: dict[str, Any] = {
+                "queued_total": 0,
+                "processed_total": 0,
+                "inflight": 0,
+                "teacher_http_transport_errors": 0,
+                "teacher_http_status_errors": 0,
+                "verifier_errors_total": 0,
+                "teacher_http_last_error": "",
+            }
+
+            async def _health_logger() -> None:
+                interval_s = float(args.health_log_interval_s)
+                if interval_s <= 0:
+                    return
+                while True:
+                    await asyncio.sleep(interval_s)
+                    print(
+                        *build_verifier_health_message(
+                            worker_id=worker_id,
+                            queue_size=draft_queue.qsize(),
+                            queue_maxsize=draft_queue.maxsize,
+                            queued_total=verifier_stats.get("queued_total", 0),
+                            processed_total=verifier_stats.get("processed_total", 0),
+                            inflight=verifier_stats.get("inflight", 0),
+                            teacher_http_transport_errors=verifier_stats.get("teacher_http_transport_errors", 0),
+                            teacher_http_status_errors=verifier_stats.get("teacher_http_status_errors", 0),
+                            verifier_errors_total=verifier_stats.get("verifier_errors_total", 0),
+                            teacher_http_last_error=verifier_stats.get("teacher_http_last_error") or None,
+                        )["args"],
+                        flush=True,
+                    )
 
             async def _puller() -> None:
                 while True:
@@ -706,10 +816,12 @@ def main() -> None:
                         flush=True,
                     )
                     await draft_queue.put((req_id, start_step, prefix_ids, draft_token_ids, is_abort, queued_at))
+                    verifier_stats["queued_total"] = int(verifier_stats.get("queued_total", 0) or 0) + 1
 
             async def _worker(client: httpx.AsyncClient, worker_ch: TeacherChannel) -> None:
                 while True:
                     req_id, start_step, prefix_ids, draft_token_ids, _is_abort, queued_at = await draft_queue.get()
+                    verifier_stats["inflight"] = int(verifier_stats.get("inflight", 0) or 0) + 1
                     try:
                         await process_teacher_draft_request(
                             ch=worker_ch,
@@ -726,8 +838,11 @@ def main() -> None:
                             event_queue_size=draft_queue.qsize(),
                             teacher_session_state=teacher_session_state,
                             teacher_session_mode=args.teacher_session_mode,
+                            verifier_stats=verifier_stats,
                         )
                     finally:
+                        verifier_stats["inflight"] = max(0, int(verifier_stats.get("inflight", 0) or 0) - 1)
+                        verifier_stats["processed_total"] = int(verifier_stats.get("processed_total", 0) or 0) + 1
                         draft_queue.task_done()
 
             limits = httpx.Limits(**build_teacher_http_limits_kwargs(args.concurrency))
@@ -735,8 +850,9 @@ def main() -> None:
                 timeout=build_teacher_http_timeout(teacher_http_timeout_ms), limits=limits
             ) as client:
                 puller = asyncio.create_task(_puller())
+                health_logger = asyncio.create_task(_health_logger())
                 workers = [asyncio.create_task(_worker(client, worker_ch)) for worker_ch in exchange_channels]
-                await asyncio.gather(puller, *workers)
+                await asyncio.gather(puller, health_logger, *workers)
         finally:
             for worker_ch in locals().get("exchange_channels", []):
                 worker_ch.close()

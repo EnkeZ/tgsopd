@@ -60,19 +60,36 @@ def test_zmq_draft_teacher_verifier_exit_fails_training_launcher_fast():
     text = RUN_SCRIPT.read_text()
     verifier_marker = "ZMQ draft teacher verifier watcher PID"
     verifier_index = text.index(verifier_marker)
-    watcher_block = text[text.rindex("wait", 0, verifier_index) - 200 : verifier_index + 200]
+    watcher_block = text[text.rindex("while true", 0, verifier_index) : verifier_index + 200]
     sync_submit_start = text.index('if [ "${MODE}" = "sync" ]; then')
     sync_submit_end = text.index('elif [ "${MODE}" = "async" ]; then', sync_submit_start)
     sync_submit_block = text[sync_submit_start:sync_submit_end]
 
     assert 'ps -p "${TEACHER_DRAFT_VERIFIER_PID}" -o stat=' in watcher_block
     assert "ZMQ draft teacher verifier exited unexpectedly" in watcher_block
+    assert 'pid=${TEACHER_DRAFT_VERIFIER_PID}' in watcher_block
+    assert 'stat=${verifier_stat:-<gone>}' in watcher_block
+    assert 'tail -n 80 "${TEACHER_DRAFT_VERIFIER_LOG}"' in watcher_block
+    assert 'kill "${TRAIN_LAUNCH_PID}"' in watcher_block
     assert 'kill "$$"' in watcher_block
     assert '--pull-timeout-ms "${TGSOPD_ZMQ_DRAFT_TEACHER_PULL_TIMEOUT_MS:-5000}"' in text
-    assert '} 2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-${now}.log" &' in sync_submit_block
+    assert '} 2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-${TGSOPD_LOG_NAME_TAG}-${now}.log" &' in sync_submit_block
     assert 'TRAIN_LAUNCH_PID=$!' in sync_submit_block
     assert 'wait "${TRAIN_LAUNCH_PID}"' in sync_submit_block
 
+
+def test_auto_sidecar_cleanup_logs_reason_and_sidecar_pids():
+    text = RUN_SCRIPT.read_text()
+    cleanup_start = text.index("_relax_tgsopd_cleanup_auto_sidecars()")
+    cleanup_end = text.index("# ============================================================================", cleanup_start)
+    cleanup_block = text[cleanup_start:cleanup_end]
+
+    assert 'local reason="${1:-trap}"' in cleanup_block
+    assert '[TGSOPD][cleanup] reason=${reason}' in cleanup_block
+    assert '_relax_tgsopd_log_sidecar_state "verifier" "${TEACHER_DRAFT_VERIFIER_PID:-}"' in cleanup_block
+    assert '_relax_tgsopd_log_sidecar_state "teacher" "${TEACHER_PID:-}"' in cleanup_block
+    assert "trap '_relax_tgsopd_cleanup_auto_sidecars EXIT' EXIT" in text
+    assert "trap '_relax_tgsopd_cleanup_auto_sidecars TERM; exit 143' TERM" in text
 
 def test_legacy_zmq_auto_launch_restarts_stale_coordinator():
     text = RUN_SCRIPT.read_text()
@@ -141,8 +158,10 @@ def test_zmq_draft_teacher_session_mode_env_is_forwarded_to_verifier():
     start_all = START_ALL.read_text()
 
     assert "teacher session verify:" in start_all
-    assert "export TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE" in start_all
+    assert "verifier health log:" in start_all
+    assert "export TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE TGSOPD_ZMQ_DRAFT_VERIFIER_HEALTH_LOG_INTERVAL_S" in start_all
     assert '[ -n "${TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE:-}" ]' in text
+    assert '--health-log-interval-s "${TGSOPD_ZMQ_DRAFT_VERIFIER_HEALTH_LOG_INTERVAL_S:-30}"' in text
     assert (
         'TGSOPD_ZMQ_DRAFT_TEACHER_EXTRA_ARGS+=(--teacher-session-mode "${TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE}")'
         in text
@@ -320,6 +339,7 @@ def test_train_profile_defaults_to_four_gpu_noncolocate_topology():
     assert 'export ROLLOUT_GPUS="${ROLLOUT_GPUS:-${STUDENT_GPUS}}"' in train_profile
     assert 'export TEACHER_GPU_ID="${TEACHER_GPU_ID:-3}"' in train_profile
     assert 'export TGSOPD_NO_COLOCATE="${TGSOPD_NO_COLOCATE:-1}"' in train_profile
+    assert 'export MAX_RESP_LENGTH="${MAX_RESP_LENGTH:-2048}"' in train_profile
 
 
 def test_perf_args_are_env_configurable_for_long_response_training():
@@ -378,6 +398,9 @@ def test_start_all_uses_profile_scoped_default_log_dir():
 
     assert 'TGSOPD_LOG_DIR="${TGSOPD_LOG_DIR:-${MODEL_DIR}/logs/tgsopd/${TGSOPD_RUN_PROFILE}}"' in text
     assert 'SWANLAB_LOGDIR="${SWANLAB_LOGDIR:-${TGSOPD_LOG_DIR}/swanlab}"' in text
+    assert "日志文件 tag:" in text
+    assert "日志文件名包含 profile/resp/risk tag" in text
+    assert "export TEACHER_HOST TEACHER_PORT TEACHER_TP TEACHER_GPU_ID TEACHER_MEM_FRACTION_STATIC TGSOPD_COORD_ENDPOINT TGSOPD_LOG_DIR TGSOPD_LOG_NAME_TAG" in text
 
 
 def test_run_script_uses_profile_scoped_default_log_dir_after_profile_resolution():
@@ -387,8 +410,13 @@ def test_run_script_uses_profile_scoped_default_log_dir_after_profile_resolution
     log_dir_index = text.index('TGSOPD_LOG_DIR="${TGSOPD_LOG_DIR:-/root/logs/tgsopd/${TGSOPD_RUN_PROFILE}}"')
 
     assert profile_index < log_dir_index
-    assert 'mkdir -p "${TGSOPD_LOG_DIR}"' in text[log_dir_index : log_dir_index + 300]
-    assert 'export TGSOPD_LOG_DIR' in text[log_dir_index : log_dir_index + 300]
+    assert 'mkdir -p "${TGSOPD_LOG_DIR}"' in text[log_dir_index : log_dir_index + 600]
+    assert 'export TGSOPD_LOG_DIR' in text[log_dir_index : log_dir_index + 600]
+    assert 'TGSOPD_LOG_NAME_TAG="${TGSOPD_LOG_NAME_TAG:-$(_relax_sanitize_log_tag "${TGSOPD_RUN_PROFILE}-resp${MAX_RESP_LENGTH:-unknown}-risk${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-default}")}"' in text
+    assert 'qwen3-1p7B-tgsopd-${TGSOPD_LOG_NAME_TAG}-${now}.log' in text
+    assert 'tgsopd_coord_${TGSOPD_LOG_NAME_TAG}_${now}.log' in text
+    assert 'tgsopd_teacher_${TGSOPD_LOG_NAME_TAG}_${now}.log' in text
+    assert 'tgsopd_zmq_draft_teacher_${TGSOPD_LOG_NAME_TAG}_${now}.log' in text
 
 
 def test_start_all_prints_and_exports_long_response_training_controls():
@@ -680,7 +708,9 @@ def test_run_script_registers_exit_cleanup_for_auto_launched_sidecars():
     cleanup_block = text[cleanup_start:launch_start]
 
     assert cleanup_start < launch_start
-    assert "trap _relax_tgsopd_cleanup_auto_sidecars EXIT INT TERM" in cleanup_block
+    assert "trap '_relax_tgsopd_cleanup_auto_sidecars EXIT' EXIT" in cleanup_block
+    assert "trap '_relax_tgsopd_cleanup_auto_sidecars INT; exit 130' INT" in cleanup_block
+    assert "trap '_relax_tgsopd_cleanup_auto_sidecars TERM; exit 143' TERM" in cleanup_block
     assert 'kill "${TEACHER_DRAFT_VERIFIER_PID}"' in cleanup_block
     assert 'kill "${TEACHER_PID}"' in cleanup_block
     assert 'kill "${COORD_PID}"' in cleanup_block
@@ -692,10 +722,9 @@ def test_zmq_draft_risk_scheduler_env_is_forwarded_to_train_cli():
     text = RUN_SCRIPT.read_text()
     start_all = START_ALL.read_text()
 
-    assert "risk_scheduler=${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-off}" in start_all
-    assert '[ -n "${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-}" ]' in text
+    assert "risk_scheduler=${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-two_speed}" in start_all
     assert (
-        'TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-scheduler "${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER}")'
+        'TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-scheduler "${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-two_speed}")'
         in text
     )
     assert (
@@ -712,6 +741,6 @@ def test_zmq_draft_risk_attribution_env_is_forwarded_to_train_cli():
     text = RUN_SCRIPT.read_text()
     start_all = START_ALL.read_text()
 
-    assert "risk_attribution=${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-0}" in start_all
-    assert 'if [ "${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-0}" = "1" ]; then' in text
+    assert "risk_attribution=${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-1}" in start_all
+    assert 'if [ "${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-1}" = "1" ]; then' in text
     assert "TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-attribution)" in text

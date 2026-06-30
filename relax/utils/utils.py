@@ -3,6 +3,7 @@
 import os
 import shutil
 import socket
+import time
 from argparse import Namespace
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
@@ -462,6 +463,64 @@ def get_debug_data(args, rollout_id: int, batch_size, dp_rank: int) -> Dict[str,
     return rollout_batch
 
 
+def _tensor_nbytes(value: Any) -> int:
+    if isinstance(value, torch.Tensor):
+        return int(value.numel() * value.element_size())
+    return 0
+
+
+def summarize_payload_bytes(value: Any) -> dict[str, int]:
+    summary: dict[str, int] = {}
+
+    def _walk(item: Any, prefix: str) -> int:
+        if isinstance(item, TensorDict):
+            total = 0
+            for key, child in item.items():
+                child_key = f"{prefix}.{key}" if prefix else str(key)
+                total += _walk(child, child_key)
+            if prefix:
+                summary[prefix] = summary.get(prefix, 0) + total
+            return total
+        if isinstance(item, dict):
+            total = 0
+            for key, child in item.items():
+                child_key = f"{prefix}.{key}" if prefix else str(key)
+                total += _walk(child, child_key)
+            if prefix:
+                summary[prefix] = summary.get(prefix, 0) + total
+            return total
+        if isinstance(item, (list, tuple)):
+            return sum(_walk(child, prefix) for child in item)
+        if isinstance(item, np.ndarray):
+            nbytes = int(item.nbytes)
+        elif isinstance(item, torch.Tensor):
+            nbytes = _tensor_nbytes(item)
+        else:
+            nbytes = 0
+        if prefix and nbytes:
+            summary[prefix] = summary.get(prefix, 0) + nbytes
+        return nbytes
+
+    total = _walk(value, "")
+    summary["total"] = total
+    return summary
+
+
+def format_tq_payload_bytes(summary: dict[str, int], fields: tuple[str, ...] | None = None) -> str:
+    fields = fields or (
+        "tokens",
+        "loss_masks",
+        "rollout_log_probs",
+        "teacher_log_probs",
+        "teacher_topk_token_ids",
+        "rollout_routed_experts",
+    )
+    parts = [f"payload_bytes_total={int(summary.get('total', 0))}"]
+    for field in fields:
+        parts.append(f"payload_bytes_{field}={int(summary.get(field, 0))}")
+    return " ".join(parts)
+
+
 async def transfer_batch_to_data_system(
     args: Namespace,
     batch_samples: List,
@@ -485,28 +544,54 @@ async def transfer_batch_to_data_system(
                 f"transfer_batch_to_data_system called with empty batch_samples for rollout_id={rollout_id}, batch_count={batch_count}"
             )
             return
+        transfer_start = time.perf_counter()
+        sort_start = time.perf_counter()
         batch_samples = sorted(
             batch_samples, key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index
         )
         # Flatten nested groups of samples into a single list
         while isinstance(batch_samples[0], list):
             batch_samples = sum(batch_samples, [])
+        sort_flatten_ms = (time.perf_counter() - sort_start) * 1000.0
+
         global CURRENT_ROLLOUT_BATCH
         CURRENT_ROLLOUT_BATCH.extend(batch_samples)
+        convert_start = time.perf_counter()
         rollout_batch = convert_samples_to_train_data(args, batch_samples)
-        logger.info(f"Prepared rollout batch {batch_count} with {rollout_batch.numel()} samples for transfer")
-        logger.info(f"Transferring batch rollout_batch: {rollout_batch}")
+        convert_ms = (time.perf_counter() - convert_start) * 1000.0
+        payload_summary = summarize_payload_bytes(rollout_batch)
+        num_samples = rollout_batch.numel() if hasattr(rollout_batch, "numel") else len(batch_samples)
+        logger.info(f"Prepared rollout batch {batch_count} with {num_samples} samples for transfer")
+        logger.info(
+            "[TGSOPD][transfer-queue] side=producer event=prepared "
+            f"rollout_id={rollout_id} batch_count={batch_count} samples={len(batch_samples)} "
+            f"sort_flatten_ms={sort_flatten_ms:.2f} convert_ms={convert_ms:.2f} "
+            f"{format_tq_payload_bytes(payload_summary)}"
+        )
+        put_start = time.perf_counter()
         metadata = await data_system_client.async_put(data=rollout_batch, partition_id=f"train_{rollout_id}")
+        put_ms = (time.perf_counter() - put_start) * 1000.0
 
         # Store total_lengths in custom_meta so that the TransferQueue sampler
         # can use it for seqlen-balanced partitioning across DP ranks.
+        custom_meta_ms = 0.0
         if metadata and metadata.size > 0:
             total_lengths = rollout_batch.get("total_lengths", None)
             if total_lengths is not None:
+                custom_meta_start = time.perf_counter()
                 custom_meta = [{"total_lengths": int(tl)} for tl in total_lengths]
                 metadata.update_custom_meta(custom_meta)
                 await data_system_client.async_set_custom_meta(metadata)
+                custom_meta_ms = (time.perf_counter() - custom_meta_start) * 1000.0
 
+        total_ms = (time.perf_counter() - transfer_start) * 1000.0
+        logger.info(
+            "[TGSOPD][transfer-queue] side=producer event=put_done "
+            f"rollout_id={rollout_id} batch_count={batch_count} samples={len(batch_samples)} "
+            f"sort_flatten_ms={sort_flatten_ms:.2f} convert_ms={convert_ms:.2f} "
+            f"put_ms={put_ms:.2f} custom_meta_ms={custom_meta_ms:.2f} total_ms={total_ms:.2f} "
+            f"{format_tq_payload_bytes(payload_summary)}"
+        )
         logger.info(f"Batch {batch_count} transferred successfully for rollout_id: {rollout_id}")
     except Exception as e:
         logger.error(f"Error transferring batch {batch_count}: {e}")

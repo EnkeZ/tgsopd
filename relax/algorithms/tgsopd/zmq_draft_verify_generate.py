@@ -205,6 +205,8 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "teacher_metrics_chunks": 0,
         "teacher_ids_only_requested_chunks": 0,
         "teacher_ids_only_field_present_chunks": 0,
+        "teacher_ids_only_missed_chunks": 0,
+        "teacher_ids_only_field_name": "",
         "teacher_fallback_input_top_logprobs_present_chunks": 0,
         "teacher_input_top_rows_sum": 0,
         "teacher_input_top_last_row_len_max": 0,
@@ -868,6 +870,10 @@ def record_zmq_draft_latency(
         stats["teacher_ids_only_field_present_chunks"] += int(
             bool(cache_metrics.get("teacher_ids_only_field_present", False))
         )
+        stats["teacher_ids_only_missed_chunks"] += int(bool(cache_metrics.get("teacher_ids_only_missed", False)))
+        ids_only_field_name = str(cache_metrics.get("teacher_ids_only_field_name", "") or "")
+        if ids_only_field_name:
+            stats["teacher_ids_only_field_name"] = ids_only_field_name
         stats["teacher_fallback_input_top_logprobs_present_chunks"] += int(
             bool(cache_metrics.get("teacher_fallback_input_top_logprobs_present", False))
         )
@@ -2832,6 +2838,7 @@ async def generate_zmq_draft_verify_tgsopd(
         "student_logprob_parse_ms_max=%.2f teacher_ms_max=%.2f teacher_http_ms_max=%.2f "
         "verifier_queue_ms_max=%.2f verifier_total_ms_max=%.2f coord_overhead_ms_max=%.2f "
         "teacher_ids_only_requested=%s teacher_ids_only_field_present=%s "
+        "teacher_ids_only_missed=%s teacher_ids_only_field_name=%s "
         "teacher_fallback_input_top_logprobs_present=%s teacher_input_top_rows=%s "
         "teacher_input_top_last_row_len_max=%s teacher_output_top_logprobs_present=%s "
         "draft_adj=%s effective_adj=%s adj_inc=%s adj_dec=%s adj_cooldown=%s adj_clamped=%s cooldown=%s "
@@ -2963,6 +2970,8 @@ async def generate_zmq_draft_verify_tgsopd(
         stats["coord_overhead_ms_max"],
         stats["teacher_ids_only_requested_chunks"],
         stats["teacher_ids_only_field_present_chunks"],
+        stats["teacher_ids_only_missed_chunks"],
+        stats["teacher_ids_only_field_name"],
         stats["teacher_fallback_input_top_logprobs_present_chunks"],
         stats["teacher_input_top_rows_sum"],
         stats["teacher_input_top_last_row_len_max"],

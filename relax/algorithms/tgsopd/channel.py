@@ -304,6 +304,9 @@ class _DealerChannel:
         self._send_lock = threading.Lock()
         self._pending: dict[Hashable, _PendingSlot] = {}
         self._unmatched: dict[Hashable, list[dict]] = {}
+        self._unmatched_buffered_total = 0
+        self._unmatched_dropped_total = 0
+        self._unmatched_eos_ack_log_count = 0
         self._pending_lock = threading.Lock()
         self._recv_thread: Optional[threading.Thread] = None
         self._stop_flag = threading.Event()
@@ -406,7 +409,13 @@ class _DealerChannel:
                         slot.reply = msg
                         slot.event.set()
                     return True
-            self._unmatched.setdefault(key, []).append(msg)
+            replies = self._unmatched.setdefault(key, [])
+            if msg.get("t") == MSG_EOS_ACK and replies:
+                replies[0] = msg
+                self._unmatched_dropped_total += 1
+                return True
+            replies.append(msg)
+            self._unmatched_buffered_total += 1
         return True
 
     def _pop_buffered_reply(self, key: Hashable) -> Optional[dict]:
@@ -439,6 +448,14 @@ class _DealerChannel:
         """Pop every pending slot for a request-level ABORT reply."""
         with self._pending_lock:
             return self._pop_pending_slots_for_abort_locked(req_id)
+
+    def _should_log_unmatched_reply(self, msg: dict) -> bool:
+        if msg.get("t") != MSG_EOS_ACK:
+            return True
+        self._unmatched_eos_ack_log_count += 1
+        if os.environ.get("TGSOPD_DEBUG"):
+            return True
+        return self._unmatched_eos_ack_log_count <= 3 or self._unmatched_eos_ack_log_count % 100 == 0
 
     def _recv_loop(self):
         poller = zmq.Poller()
@@ -485,7 +502,12 @@ class _DealerChannel:
                 slot = self._pending.pop(key, None)
             if slot is None:
                 if self._buffer_unmatched_reply(msg):
-                    logger.warning(f"[TGSOPD][{self.role}] buffered unmatched reply for key={key}: {msg}")
+                    if self._should_log_unmatched_reply(msg):
+                        logger.warning(
+                            f"[TGSOPD][{self.role}] buffered unmatched reply for key={key}: {msg} "
+                            f"unmatched_buffered_total={self._unmatched_buffered_total} "
+                            f"unmatched_dropped_total={self._unmatched_dropped_total}"
+                        )
                 else:
                     logger.warning(f"[TGSOPD][{self.role}] unexpected reply for key={key}: {msg}")
                 continue

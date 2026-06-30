@@ -337,6 +337,26 @@ def satisfy_staleness(partition_list: Optional[List[str]], current_rollout_id: i
     return current_rollout_id + 1 - min(list(map(split_partition, partition_list))) <= max_staleness
 
 
+def summarize_tq_partitions(partition_list: Optional[List[str]], current_rollout_id: int, max_staleness: int) -> dict[str, int]:
+    values = []
+    for partition in partition_list or []:
+        try:
+            values.append(int(str(partition).split("_")[-1]))
+        except (TypeError, ValueError):
+            continue
+    partition_min_step = min(values) if values else -1
+    partition_max_step = max(values) if values else -1
+    staleness_lag = current_rollout_id + 1 - partition_min_step if values else 0
+    return {
+        "partition_count": len(partition_list or []),
+        "partition_min_step": partition_min_step,
+        "partition_max_step": partition_max_step,
+        "staleness_lag": staleness_lag,
+        "local_step": current_rollout_id,
+        "max_staleness": max_staleness,
+    }
+
+
 @serve.deployment
 @serve.ingress(app)
 class Rollout(Base):
@@ -458,6 +478,8 @@ class Rollout(Base):
                     pass
 
                 wait_count = 0
+                catchup_wait_start = time.perf_counter()
+                catchup_logged = False
                 while True:
                     if self._stop_event.is_set():
                         self._logger.info("Rollout loop stopping during staleness wait")
@@ -468,16 +490,48 @@ class Rollout(Base):
                         partition_list, local_step, self.config.max_staleness
                     )
                     if not should_continue:
+                        partition_summary = summarize_tq_partitions(
+                            partition_list, local_step, self.config.max_staleness
+                        )
+                        if not catchup_logged:
+                            catchup_logged = True
+                            self._logger.info(
+                                "[TGSOPD][transfer-queue] side=rollout event=catchup_wait "
+                                f"local_step={local_step} max_staleness={self.config.max_staleness} "
+                                f"partition_count={partition_summary['partition_count']} "
+                                f"partition_min_step={partition_summary['partition_min_step']} "
+                                f"partition_max_step={partition_summary['partition_max_step']} "
+                                f"staleness_lag={partition_summary['staleness_lag']} polls={wait_count} wait_s=0.00"
+                            )
                         if wait_count % 10 == 0:
+                            wait_s = time.perf_counter() - catchup_wait_start
                             self._logger.warning(
-                                f"Rollout {local_step}: waiting for data system to catch up. "
-                                f"Current partitions: {partition_list}, waited {wait_count}s"
+                                "[TGSOPD][transfer-queue] side=rollout event=catchup_wait "
+                                f"local_step={local_step} max_staleness={self.config.max_staleness} "
+                                f"partition_count={partition_summary['partition_count']} "
+                                f"partition_min_step={partition_summary['partition_min_step']} "
+                                f"partition_max_step={partition_summary['partition_max_step']} "
+                                f"staleness_lag={partition_summary['staleness_lag']} polls={wait_count} "
+                                f"wait_s={wait_s:.2f} partitions={partition_list}"
                             )
                         wait_count += 1
                         await asyncio.sleep(1)
                         continue
                     else:
                         if wait_count > 0:
+                            wait_s = time.perf_counter() - catchup_wait_start
+                            partition_summary = summarize_tq_partitions(
+                                partition_list, local_step, self.config.max_staleness
+                            )
+                            self._logger.info(
+                                "[TGSOPD][transfer-queue] side=rollout event=catchup_done "
+                                f"local_step={local_step} max_staleness={self.config.max_staleness} "
+                                f"partition_count={partition_summary['partition_count']} "
+                                f"partition_min_step={partition_summary['partition_min_step']} "
+                                f"partition_max_step={partition_summary['partition_max_step']} "
+                                f"staleness_lag={partition_summary['staleness_lag']} polls={wait_count} "
+                                f"wait_s={wait_s:.2f}"
+                            )
                             self._logger.info(f"Rollout {local_step}: data system caught up after {wait_count}s")
                         break
 

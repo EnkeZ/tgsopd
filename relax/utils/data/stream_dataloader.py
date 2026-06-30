@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
 import logging
+import os
+import time
 from argparse import Namespace
 from functools import partial
 from typing import Any, Dict, List, Tuple
@@ -283,6 +285,47 @@ def get_data_from_transfer_queue(
         If no data is available, both elements are None.
     """
 
+    total_start = time.perf_counter()
+    get_meta_ms = 0.0
+    get_data_ms = 0.0
+    broadcast_tp_ms = 0.0
+    broadcast_pp_ms = 0.0
+    routed_experts_broadcast_ms = 0.0
+    deserialize_tensordict_ms = 0.0
+    postprocess_ms = 0.0
+
+    tq_consumer_log_state = getattr(args, "_tgsopd_tq_consumer_log_state", None)
+    if tq_consumer_log_state is None:
+        tq_consumer_log_state = {"empty_fetch_count": 0}
+        try:
+            setattr(args, "_tgsopd_tq_consumer_log_state", tq_consumer_log_state)
+        except Exception:
+            pass
+
+    tq_consumer_log_mode = os.environ.get("TGSOPD_TQ_CONSUMER_LOG", "slow").strip().lower()
+    try:
+        tq_consumer_slow_ms = float(os.environ.get("TGSOPD_TQ_CONSUMER_SLOW_MS", "1000"))
+    except ValueError:
+        tq_consumer_slow_ms = 1000.0
+    try:
+        tq_consumer_empty_every_n = int(os.environ.get("TGSOPD_TQ_CONSUMER_EMPTY_EVERY_N", "100"))
+    except ValueError:
+        tq_consumer_empty_every_n = 100
+    tq_consumer_empty_every_n = max(1, tq_consumer_empty_every_n)
+
+    def _should_log_tq_consumer_fetch(empty: bool, total_ms: float) -> bool:
+        if not should_fetch or tq_consumer_log_mode in {"0", "false", "off", "none"}:
+            return False
+        if empty:
+            tq_consumer_log_state["empty_fetch_count"] = int(tq_consumer_log_state.get("empty_fetch_count", 0)) + 1
+        if tq_consumer_log_mode == "all":
+            return True
+        if total_ms >= tq_consumer_slow_ms:
+            return True
+        if empty and tq_consumer_log_mode == "sample":
+            return tq_consumer_log_state["empty_fetch_count"] % tq_consumer_empty_every_n == 1
+        return False
+
     # Compose request configuration and ask the queue for metadata.
     config = {**sampling_config, "batch_index": batch_index, "partition_id": partition_id}
 
@@ -295,6 +338,7 @@ def get_data_from_transfer_queue(
         should_fetch = mpu.get_tensor_model_parallel_rank() == 0
 
     if should_fetch:
+        get_meta_start = time.perf_counter()
         batch_meta = tq_client.get_meta(
             data_fields=data_fields,
             batch_size=batch_size,
@@ -302,11 +346,14 @@ def get_data_from_transfer_queue(
             sampling_config=config,
             task_name=task_name,
         )  # type: ignore
+        get_meta_ms = (time.perf_counter() - get_meta_start) * 1000.0
 
         if batch_meta.size == 0:
             rollout_data = [None, None]
         else:
+            get_data_start = time.perf_counter()
             rollout_data = [tq_client.get_data(batch_meta), batch_meta]
+            get_data_ms = (time.perf_counter() - get_data_start) * 1000.0
     else:
         # Non-fetching ranks start with an empty placeholder and
         # will receive the real data via broadcast.
@@ -338,30 +385,48 @@ def get_data_from_transfer_queue(
             rollout_data[0] = td
 
     # Always broadcast across tensor parallel ranks (now without routed_experts)
+    broadcast_tp_start = time.perf_counter()
     dist.broadcast_object_list(
         rollout_data,
         device=cuda_dev,
         group=mpu.get_tensor_model_parallel_group(),
         group_src=0,
     )
+    broadcast_tp_ms = (time.perf_counter() - broadcast_tp_start) * 1000.0
 
     # Conditionally broadcast across pipeline parallel ranks
     if broadcast_pp:
+        broadcast_pp_start = time.perf_counter()
         dist.broadcast_object_list(
             rollout_data,
             device=cuda_dev,
             group=mpu.get_pipeline_model_parallel_group(),
             group_src=0,
         )
+        broadcast_pp_ms = (time.perf_counter() - broadcast_pp_start) * 1000.0
 
     # Unpack the broadcasted pair.
     rollout_data, batch_meta = rollout_data[0], rollout_data[1]
 
     if rollout_data is None:
+        total_ms = (time.perf_counter() - total_start) * 1000.0
+        if _should_log_tq_consumer_fetch(empty=True, total_ms=total_ms):
+            logger.info(
+                "[TGSOPD][transfer-queue] side=consumer event=fetch_done "
+                f"partition_id={partition_id} task_name={task_name} batch_index={batch_index} empty=1 "
+                f"should_fetch={int(should_fetch)} broadcast_pp_enabled={int(broadcast_pp)} "
+                f"empty_fetch_count={int(tq_consumer_log_state.get('empty_fetch_count', 0))} "
+                f"get_meta_ms={get_meta_ms:.2f} get_data_ms={get_data_ms:.2f} "
+                f"broadcast_tp_ms={broadcast_tp_ms:.2f} broadcast_pp_ms={broadcast_pp_ms:.2f} "
+                f"routed_experts_broadcast_ms={routed_experts_broadcast_ms:.2f} "
+                f"deserialize_tensordict_ms={deserialize_tensordict_ms:.2f} postprocess_ms={postprocess_ms:.2f} "
+                f"total_ms={total_ms:.2f}"
+            )
         return None, None
 
     # --- Broadcast routed_experts tensors via efficient dist.broadcast ---
     if has_routed_experts:
+        routed_experts_broadcast_start = time.perf_counter()
         routed_experts_values, routed_experts_offsets = _broadcast_routed_experts(
             routed_experts_values,
             routed_experts_offsets,
@@ -370,10 +435,12 @@ def get_data_from_transfer_queue(
             broadcast_pp,
             keep_on_gpu=getattr(args, "optimize_routing_replay", False),
         )
+        routed_experts_broadcast_ms = (time.perf_counter() - routed_experts_broadcast_start) * 1000.0
 
     # If the received object is a Tensordict, convert it into a plain Python
     # dict so downstream code can mix tensors and Python lists freely.
     if isinstance(rollout_data, TensorDict):
+        deserialize_start = time.perf_counter()
         new_rollout_data: Dict[str, Any] = {}
         for k, v in rollout_data.items():
             # Convert length/reward-style fields to Python lists.
@@ -412,6 +479,7 @@ def get_data_from_transfer_queue(
                 raise TypeError(f"Unsupported rollout_data type for key '{k}': {type(v)}")
 
         rollout_data = new_rollout_data
+        deserialize_tensordict_ms = (time.perf_counter() - deserialize_start) * 1000.0
 
     # Re-attach routed_experts as a list of 2D tensors (per-sample)
     if has_routed_experts:
@@ -420,7 +488,22 @@ def get_data_from_transfer_queue(
             for i in range(len(routed_experts_offsets) - 1)
         ]
 
+    postprocess_start = time.perf_counter()
     post_process_rollout_data(args, rollout_data)
+    postprocess_ms = (time.perf_counter() - postprocess_start) * 1000.0
+    total_ms = (time.perf_counter() - total_start) * 1000.0
+    if _should_log_tq_consumer_fetch(empty=False, total_ms=total_ms):
+        logger.info(
+            "[TGSOPD][transfer-queue] side=consumer event=fetch_done "
+            f"partition_id={partition_id} task_name={task_name} batch_index={batch_index} empty=0 "
+            f"should_fetch={int(should_fetch)} broadcast_pp_enabled={int(broadcast_pp)} "
+            f"empty_fetch_count={int(tq_consumer_log_state.get('empty_fetch_count', 0))} "
+            f"get_meta_ms={get_meta_ms:.2f} get_data_ms={get_data_ms:.2f} "
+            f"broadcast_tp_ms={broadcast_tp_ms:.2f} broadcast_pp_ms={broadcast_pp_ms:.2f} "
+            f"routed_experts_broadcast_ms={routed_experts_broadcast_ms:.2f} "
+            f"deserialize_tensordict_ms={deserialize_tensordict_ms:.2f} postprocess_ms={postprocess_ms:.2f} "
+            f"total_ms={total_ms:.2f}"
+        )
 
     return rollout_data, batch_meta
 

@@ -335,6 +335,7 @@ async def test_generate_records_terminal_eos_chunk_trace(
     http_module = types.ModuleType("relax.utils.http_utils")
     http_module.get = lambda *args, **kwargs: None
     http_module.post = lambda *args, **kwargs: None
+    http_module.post_with_timing = lambda *args, **kwargs: (None, {})
     monkeypatch.setitem(sys.modules, "relax.utils.http_utils", http_module)
 
     class DraftTopkStub:

@@ -90,7 +90,13 @@ fi
 TGSOPD_LOG_DIR="${TGSOPD_LOG_DIR:-/root/logs/tgsopd/${TGSOPD_RUN_PROFILE}}"
 mkdir -p "${TGSOPD_LOG_DIR}"
 export TGSOPD_LOG_DIR
+_relax_sanitize_log_tag() {
+    echo "$1" | tr ' /:' '___' | sed 's/[^a-zA-Z0-9._-]/-/g' | sed 's/--*/-/g'
+}
+TGSOPD_LOG_NAME_TAG="${TGSOPD_LOG_NAME_TAG:-$(_relax_sanitize_log_tag "${TGSOPD_RUN_PROFILE}-resp${MAX_RESP_LENGTH:-unknown}-risk${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-default}")}"
+export TGSOPD_LOG_NAME_TAG
 echo "[TGSOPD] log dir: ${TGSOPD_LOG_DIR}"
+echo "[TGSOPD] log tag: ${TGSOPD_LOG_NAME_TAG}"
 
 # Auto-source local environment when not launched via an external entrypoint.
 #
@@ -228,8 +234,29 @@ export MAX_TOKENS_PER_GPU LOG_PROBS_MAX_TOKENS_PER_GPU MICRO_BATCH_SIZE TGSOPD_U
 # ==========================================================================
 # Auto-launched sidecar cleanup
 # ==========================================================================
+_relax_tgsopd_log_sidecar_state() {
+    local name="$1"
+    local pid="$2"
+    if [ -z "${pid}" ]; then
+        echo "[TGSOPD][sidecar] ${name}: pid=<unset>"
+        return 0
+    fi
+    local cmdline=""
+    if [ -r "/proc/${pid}/cmdline" ]; then
+        cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+    fi
+    echo "[TGSOPD][sidecar] ${name}: pid=${pid}, cmd=${cmdline:-<unavailable>}"
+}
+
 _relax_tgsopd_cleanup_auto_sidecars() {
     [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ] && return 0
+
+    local reason="${1:-trap}"
+    echo "[TGSOPD][cleanup] reason=${reason}, shell_pid=$$, bashpid=${BASHPID:-}, ppid=${PPID:-}, train_launch_pid=${TRAIN_LAUNCH_PID:-<unset>}"
+    _relax_tgsopd_log_sidecar_state "verifier_watcher" "${TEACHER_DRAFT_VERIFIER_WATCHER_PID:-}"
+    _relax_tgsopd_log_sidecar_state "verifier" "${TEACHER_DRAFT_VERIFIER_PID:-}"
+    _relax_tgsopd_log_sidecar_state "teacher" "${TEACHER_PID:-}"
+    _relax_tgsopd_log_sidecar_state "coordinator" "${COORD_PID:-}"
 
     [ -n "${TEACHER_DRAFT_VERIFIER_WATCHER_PID:-}" ] && kill "${TEACHER_DRAFT_VERIFIER_WATCHER_PID}" 2>/dev/null || true
     [ -n "${TEACHER_DRAFT_VERIFIER_PID:-}" ] && kill "${TEACHER_DRAFT_VERIFIER_PID}" 2>/dev/null || true
@@ -239,7 +266,9 @@ _relax_tgsopd_cleanup_auto_sidecars() {
         _relax_cleanup_force_free_teacher_port "${TEACHER_PORT}" 2>/dev/null || true
     fi
 }
-trap _relax_tgsopd_cleanup_auto_sidecars EXIT INT TERM
+trap '_relax_tgsopd_cleanup_auto_sidecars EXIT' EXIT
+trap '_relax_tgsopd_cleanup_auto_sidecars INT; exit 130' INT
+trap '_relax_tgsopd_cleanup_auto_sidecars TERM; exit 143' TERM
 
 # ============================================================================
 # Step 1: 启动 TGSOPD 协调器（默认自动后台启动）
@@ -249,7 +278,7 @@ TGSOPD_COORD_BIND_ENDPOINT="${TGSOPD_COORD_BIND_ENDPOINT:-tcp://0.0.0.0:${TGSOPD
 TGSOPD_COORD_ADVERTISE_HOST="${TGSOPD_COORD_ADVERTISE_HOST:-${MASTER_ADDR:-127.0.0.1}}"
 TGSOPD_COORD_ENDPOINT="${TGSOPD_COORD_ENDPOINT:-tcp://${TGSOPD_COORD_ADVERTISE_HOST}:${TGSOPD_COORD_PORT}}"
 export TGSOPD_COORD_PORT TGSOPD_COORD_BIND_ENDPOINT TGSOPD_COORD_ADVERTISE_HOST TGSOPD_COORD_ENDPOINT
-COORD_LOG="${TGSOPD_LOG_DIR}/tgsopd_coord_${now}.log"
+COORD_LOG="${TGSOPD_LOG_DIR}/tgsopd_coord_${TGSOPD_LOG_NAME_TAG}_${now}.log"
 
 if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_COORDINATOR" ]; then
     if nc -z 127.0.0.1 "${TGSOPD_COORD_PORT}" 2>/dev/null; then
@@ -296,8 +325,8 @@ TEACHER_TP="${TEACHER_TP:-1}"
 # 教师默认独占 GPU 3（正式训练默认 2 卡 rollout/student + 1 卡 actor + 1 卡 teacher）
 TEACHER_GPU_ID="${TEACHER_GPU_ID:-3}"
 TEACHER_MEM_FRACTION_STATIC="${TEACHER_MEM_FRACTION_STATIC:-0.75}"
-TEACHER_LOG="${TGSOPD_LOG_DIR}/tgsopd_teacher_${now}.log"
-TEACHER_DRAFT_VERIFIER_LOG="${TGSOPD_LOG_DIR}/tgsopd_zmq_draft_teacher_${now}.log"
+TEACHER_LOG="${TGSOPD_LOG_DIR}/tgsopd_teacher_${TGSOPD_LOG_NAME_TAG}_${now}.log"
+TEACHER_DRAFT_VERIFIER_LOG="${TGSOPD_LOG_DIR}/tgsopd_zmq_draft_teacher_${TGSOPD_LOG_NAME_TAG}_${now}.log"
 
 # SGLang attention 后端：triton（默认，Ampere 稳）| fa3 | flashinfer（需 flashinfer≥0.6.4）
 SGLANG_ATTENTION_BACKEND="${SGLANG_ATTENTION_BACKEND:-triton}"
@@ -385,6 +414,7 @@ if [ "${TGSOPD_MODE}" = "legacy-zmq" ] \
         --top-k "${LOG_PROB_TOP_K}" \
         --timeout-ms "${TGSOPD_STEP_TIMEOUT_MS}" \
         --pull-timeout-ms "${TGSOPD_ZMQ_DRAFT_TEACHER_PULL_TIMEOUT_MS:-5000}" \
+        --health-log-interval-s "${TGSOPD_ZMQ_DRAFT_VERIFIER_HEALTH_LOG_INTERVAL_S:-30}" \
         --concurrency "${TGSOPD_ZMQ_DRAFT_TEACHER_CONCURRENCY:-2}" \
         "${TGSOPD_ZMQ_DRAFT_TEACHER_EXTRA_ARGS[@]}" \
         > "${TEACHER_DRAFT_VERIFIER_LOG}" 2>&1 &
@@ -398,8 +428,16 @@ if [ "${TGSOPD_MODE}" = "legacy-zmq" ] \
             fi
             sleep "${TGSOPD_ZMQ_DRAFT_TEACHER_WATCH_INTERVAL_S:-5}"
         done
-        echo "ERROR: ZMQ draft teacher verifier exited unexpectedly; see ${TEACHER_DRAFT_VERIFIER_LOG}" >&2
-        tail -n 50 "${TEACHER_DRAFT_VERIFIER_LOG}" >&2 || true
+        echo "ERROR: ZMQ draft teacher verifier exited unexpectedly; pid=${TEACHER_DRAFT_VERIFIER_PID}, stat=${verifier_stat:-<gone>}, see ${TEACHER_DRAFT_VERIFIER_LOG}" >&2
+        if [ -r "/proc/${TEACHER_DRAFT_VERIFIER_PID}/status" ]; then
+            sed -n '1,40p' "/proc/${TEACHER_DRAFT_VERIFIER_PID}/status" >&2 || true
+        fi
+        tail -n 80 "${TEACHER_DRAFT_VERIFIER_LOG}" >&2 || true
+        if [ -n "${TRAIN_LAUNCH_PID:-}" ]; then
+            echo "ERROR: stopping training launch pid ${TRAIN_LAUNCH_PID} after verifier exit" >&2
+            kill "${TRAIN_LAUNCH_PID}" 2>/dev/null || true
+        fi
+        echo "ERROR: stopping parent shell $$ after verifier exit" >&2
         kill "$$" 2>/dev/null || true
     ) &
     TEACHER_DRAFT_VERIFIER_WATCHER_PID=$!
@@ -427,7 +465,7 @@ ROLLOUT_ARGS=(
     --num-rollout "${NUM_ROLLOUT}"
     --rollout-batch-size "${MINI_BATCH_SIZE}"            # 对齐 MINI_BATCH_SIZE=64
     --n-samples-per-prompt "${N_SAMPLES_PER_PROMPT}"     # 对齐 N_RESPONSES=4
-    --rollout-max-response-len "${MAX_RESP_LENGTH}"       # 对齐 MAX_RESP_LENGTH=7168
+    --rollout-max-response-len "${MAX_RESP_LENGTH}"       # TGSOPD train profile default MAX_RESP_LENGTH=2048
     --rollout-temperature "${TEMPERATURE}"               # 对齐 TEMPERATURE=1.0
 
     --global-batch-size "${GLOBAL_BATCH_SIZE}"
@@ -493,10 +531,10 @@ if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ]; then
     [ -n "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-target-accepted-per-call "${TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL}")
     [ -n "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-latency-backoff-ms "${TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS}")
     [ -n "${TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-target-latency-ms "${TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS}")
-    if [ "${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-0}" = "1" ]; then
+    if [ "${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-1}" = "1" ]; then
         TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-attribution)
     fi
-    [ -n "${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-scheduler "${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER}")
+    TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-scheduler "${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-two_speed}")
     [ -n "${TGSOPD_ZMQ_DRAFT_RISK_LOW_CONF_THRESHOLD:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-low-conf-threshold "${TGSOPD_ZMQ_DRAFT_RISK_LOW_CONF_THRESHOLD}")
     [ -n "${TGSOPD_ZMQ_DRAFT_RISK_TAIL_TOKENS:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-tail-tokens "${TGSOPD_ZMQ_DRAFT_RISK_TAIL_TOKENS}")
     [ -n "${TGSOPD_ZMQ_DRAFT_RISK_RED_CAP:-}" ] && TGSOPD_ARGS+=(--tgsopd-zmq-draft-risk-red-cap "${TGSOPD_ZMQ_DRAFT_RISK_RED_CAP}")
@@ -764,7 +802,7 @@ if [ "${MODE}" = "sync" ]; then
             "${SGLANG_ARGS[@]}" \
             "${CUSTOM_GENERATE_ARGS[@]}" \
             "${MISC_ARGS[@]}"
-    } 2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-${now}.log" &
+    } 2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-${TGSOPD_LOG_NAME_TAG}-${now}.log" &
     TRAIN_LAUNCH_PID=$!
     wait "${TRAIN_LAUNCH_PID}"
 elif [ "${MODE}" = "async" ]; then
@@ -797,7 +835,7 @@ elif [ "${MODE}" = "async" ]; then
         "${SGLANG_ARGS[@]}" \
         "${CUSTOM_GENERATE_ARGS[@]}" \
         "${MISC_ARGS[@]}" \
-        2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-async-${now}.log"
+        2>&1 | tee "${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-async-${TGSOPD_LOG_NAME_TAG}-${now}.log"
 else
     echo "Unknown MODE: ${MODE}. Use 'sync' or 'async'."
     exit 1

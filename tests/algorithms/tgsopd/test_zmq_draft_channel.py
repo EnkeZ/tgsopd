@@ -8,6 +8,7 @@ from argparse import ArgumentParser, Namespace
 import pytest
 
 from relax.algorithms.tgsopd.channel import (
+    MSG_ABORT,
     MSG_BYE,
     MSG_DRAFT_TOPK,
     MSG_EOS_ACK,
@@ -24,6 +25,7 @@ from relax.algorithms.tgsopd.channel import (
     decode_msg,
     encode_abort,
     encode_draft_topk_reply,
+    encode_eos,
     encode_student_draft,
     encode_teacher_draft,
 )
@@ -586,6 +588,55 @@ def test_student_channel_notify_eos_waits_for_ack():
     assert calls == [(("req-1", MSG_EOS_ACK), "req-1", {"t": "EOS", "r": "req-1"})]
 
 
+def test_student_channel_buffers_single_unmatched_eos_ack_for_later_wait():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker", timeout_ms=1)
+    channel._sock = type("_FakeSocket", (), {"send": staticmethod(lambda payload: None)})()
+
+    assert channel._buffer_unmatched_reply({"t": MSG_EOS_ACK, "r": "req-early"}) is True
+
+    channel.notify_eos_and_wait("req-early")
+
+    assert ("req-early", MSG_EOS_ACK) not in channel._unmatched
+
+
+def test_student_channel_bounds_duplicate_unmatched_eos_ack_per_request():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker", timeout_ms=1)
+    key = ("req-dup", MSG_EOS_ACK)
+
+    assert channel._buffer_unmatched_reply({"t": MSG_EOS_ACK, "r": "req-dup"}) is True
+    assert channel._buffer_unmatched_reply({"t": MSG_EOS_ACK, "r": "req-dup"}) is True
+    assert channel._buffer_unmatched_reply({"t": MSG_EOS_ACK, "r": "req-dup"}) is True
+
+    assert len(channel._unmatched[key]) == 1
+    assert channel._unmatched_dropped_total == 2
+
+
+def test_student_channel_unmatched_eos_ack_does_not_wake_other_request():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker", timeout_ms=1)
+    channel._sock = type("_FakeSocket", (), {"send": staticmethod(lambda payload: None)})()
+    key = ("req-other", MSG_EOS_ACK)
+    slot = channel._send_async_with_key(key, "req-other", encode_eos("req-other"))
+
+    assert channel._buffer_unmatched_reply({"t": MSG_EOS_ACK, "r": "req-early"}) is True
+
+    with pytest.raises(TimeoutError):
+        channel._wait_slot(key, slot, req_id="req-other")
+
+    assert channel._unmatched[("req-early", MSG_EOS_ACK)] == [{"t": MSG_EOS_ACK, "r": "req-early"}]
+
+
+def test_student_channel_samples_unmatched_eos_ack_logs():
+    channel = StudentChannel("tcp://127.0.0.1:1", worker_id="student-worker", timeout_ms=1)
+
+    assert [channel._should_log_unmatched_reply({"t": MSG_EOS_ACK, "r": "req-1"}) for _ in range(4)] == [
+        True,
+        True,
+        True,
+        False,
+    ]
+    assert channel._should_log_unmatched_reply({"t": MSG_ABORT, "r": "req-1"}) is True
+
+
 def test_coordinator_aborts_late_teacher_step_after_student_eos_without_reactivating_request():
     coord = _RecordingCoordinator()
 
@@ -811,7 +862,10 @@ def test_build_teacher_replay_payload_uses_prefix_and_draft_positions():
     payload = build_teacher_replay_payload(prefix_ids=[10, 11, 12], draft_token_ids=[20, 21], top_k=16)
 
     assert payload["input_ids"] == [10, 11, 12, 20, 21]
-    assert payload["sampling_params"] == {"max_new_tokens": 1, "temperature": 0.0, "top_p": 1.0}
+    assert payload["sampling_params"]["max_new_tokens"] == 1
+    assert payload["sampling_params"]["temperature"] == 0.0
+    assert payload["sampling_params"]["top_p"] == 1.0
+    assert payload["sampling_params"]["return_input_top_logprobs_token_ids_only"] is True
     assert payload["return_logprob"] is True
     assert payload["logprob_start_len"] == 2
     assert payload["top_logprobs_num"] == 16
@@ -2315,6 +2369,8 @@ def test_record_zmq_draft_latency_tracks_phase_sums_and_cache_metrics():
             "completion_tokens": 1,
             "teacher_ids_only_requested": True,
             "teacher_ids_only_field_present": True,
+            "teacher_ids_only_missed": False,
+            "teacher_ids_only_field_name": "input_top_logprobs_token_ids",
             "teacher_fallback_input_top_logprobs_present": False,
             "teacher_input_top_rows": 33,
             "teacher_input_top_last_row_len": 16,
@@ -2349,6 +2405,8 @@ def test_record_zmq_draft_latency_tracks_phase_sums_and_cache_metrics():
     assert stats["teacher_metrics_chunks"] == 1
     assert stats["teacher_ids_only_requested_chunks"] == 1
     assert stats["teacher_ids_only_field_present_chunks"] == 1
+    assert stats["teacher_ids_only_missed_chunks"] == 0
+    assert stats["teacher_ids_only_field_name"] == "input_top_logprobs_token_ids"
     assert stats["teacher_fallback_input_top_logprobs_present_chunks"] == 0
     assert stats["teacher_input_top_rows_sum"] == 33
     assert stats["teacher_input_top_last_row_len_max"] == 16

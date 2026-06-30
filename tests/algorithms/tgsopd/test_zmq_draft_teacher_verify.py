@@ -11,6 +11,7 @@ from relax.algorithms.tgsopd.zmq_draft_teacher_verify import (
     clear_teacher_session_state,
     commit_teacher_session_state_for_request,
     build_verifier_draft_event_message,
+    build_verifier_health_message,
     build_verifier_startup_message,
     extract_topk_rows_from_teacher_response,
     forced_replay_topk,
@@ -52,7 +53,45 @@ def test_build_verifier_startup_message_can_be_passed_to_print(capsys):
     assert "worker=zmq_draft_tch_test" in capsys.readouterr().out
 
 
-def test_build_verifier_draft_event_message_includes_request_shape_and_flush():
+
+
+def test_build_verifier_health_message_includes_stability_fields():
+    message_kwargs = build_verifier_health_message(
+        worker_id="zmq_draft_tch_test",
+        queue_size=2,
+        queue_maxsize=4,
+        queued_total=10,
+        processed_total=7,
+        inflight=1,
+        teacher_http_transport_errors=2,
+        teacher_http_status_errors=1,
+        verifier_errors_total=3,
+        teacher_http_last_error="ConnectError: refused",
+        rss_mb=123.45,
+    )
+
+    message = message_kwargs["message"]
+    assert "event=health" in message
+    assert "worker=zmq_draft_tch_test" in message
+    assert "rss_mb=123.45" in message
+    assert "queue_size=2" in message
+    assert "queue_maxsize=4" in message
+    assert "queued_total=10" in message
+    assert "processed_total=7" in message
+    assert "backlog=3" in message
+    assert "inflight=1" in message
+    assert "teacher_http_errors_total=3" in message
+    assert "teacher_http_transport_errors=2" in message
+    assert "teacher_http_status_errors=1" in message
+    assert "verifier_errors_total=3" in message
+    assert "teacher_http_last_error=ConnectError: refused" in message
+    assert message_kwargs["flush"] is True
+
+
+def test_get_process_rss_mb_non_negative():
+    from relax.algorithms.tgsopd.zmq_draft_teacher_verify import get_process_rss_mb
+
+    assert get_process_rss_mb() >= 0.0
     message_kwargs = build_verifier_draft_event_message(
         event="pulled",
         req_id="req-1",
@@ -130,6 +169,7 @@ def test_build_teacher_http_timeout_uses_channel_budget():
             "max_new_tokens": 1,
             "temperature": 0.0,
             "top_p": 1.0,
+            "return_input_top_logprobs_token_ids_only": True,
         },
         "return_logprob": True,
         "logprob_start_len": 2,
@@ -169,6 +209,7 @@ def test_build_teacher_session_replay_payload_first_chunk_has_session_id_not_rid
     assert payload["session_params"] == {"id": "sess-1", "replace": False}
     assert payload["rid"] == "sess-1:verify-0"
     assert payload["return_input_top_logprobs_token_ids_only"] is True
+    assert payload["sampling_params"]["return_input_top_logprobs_token_ids_only"] is True
 
 
 def test_build_teacher_session_replay_payload_append_sends_only_draft_suffix():
@@ -302,7 +343,41 @@ def test_extract_topk_rows_from_teacher_response_uses_ids_only_fast_path():
     assert logprob_rows == [[], []]
 
 
-def test_extract_topk_rows_from_teacher_response_uses_last_draft_positions():
+
+
+def test_extract_topk_rows_from_teacher_response_uses_ids_only_alias():
+    response = {
+        "meta_info": {
+            "input_top_logprobs_token_ids_only": [
+                [101, 102],
+                [201, 202],
+                [301, 302, 303],
+                [401, 402, 403],
+            ]
+        }
+    }
+
+    topk_rows, logprob_rows = extract_topk_rows_from_teacher_response(response, draft_len=2, top_k=2)
+
+    assert topk_rows == [[301, 302], [401, 402]]
+    assert logprob_rows == [[], []]
+
+
+def test_extract_teacher_ids_only_metrics_marks_miss():
+    from relax.algorithms.tgsopd.zmq_draft_teacher_verify import extract_teacher_ids_only_metrics
+
+    payload = build_teacher_replay_payload(prefix_ids=[11], draft_token_ids=[21], top_k=2)
+    response = {"meta_info": {"input_top_logprobs": [[(-0.1, 101)], [(-0.2, 201)]]}}
+
+    metrics = extract_teacher_ids_only_metrics(payload, response)
+
+    assert metrics["teacher_ids_only_requested"] is True
+    assert metrics["teacher_ids_only_field_present"] is False
+    assert metrics["teacher_ids_only_field_name"] == ""
+    assert metrics["teacher_ids_only_missed"] is True
+    assert metrics["teacher_fallback_input_top_logprobs_present"] is True
+
+
     response = {
         "meta_info": {
             "input_top_logprobs": [
@@ -354,6 +429,8 @@ async def test_forced_replay_topk_records_ids_only_metrics(monkeypatch):
     assert logprob_rows == [[], []]
     assert metrics["teacher_ids_only_requested"] is True
     assert metrics["teacher_ids_only_field_present"] is True
+    assert metrics["teacher_ids_only_field_name"] == "input_top_logprobs_token_ids"
+    assert metrics["teacher_ids_only_missed"] is False
     assert metrics["teacher_fallback_input_top_logprobs_present"] is False
     assert metrics["teacher_input_top_rows"] == 3
     assert metrics["teacher_input_top_last_row_len"] == 2
@@ -541,6 +618,44 @@ async def test_process_teacher_draft_request_does_not_commit_state_when_session_
     assert state == {}
     assert channel.exchanges[0][2] == []
     assert "TimeoutError: teacher session replay timed out" in channel.exchanges[0][4]["verifier_error"]
+
+
+@pytest.mark.asyncio
+async def test_process_teacher_draft_request_updates_error_stats_on_transport_error(monkeypatch):
+    import httpx
+    from relax.algorithms.tgsopd import zmq_draft_teacher_verify
+
+    class _Channel:
+        def __init__(self):
+            self.exchanges = []
+
+        def exchange_draft(self, req_id, start_step, topk_rows, logprob_rows, metrics):
+            self.exchanges.append((req_id, start_step, topk_rows, logprob_rows, metrics))
+
+    async def fail_forced_replay_topk(*args, **kwargs):
+        raise httpx.ConnectError("teacher refused")
+
+    monkeypatch.setattr(zmq_draft_teacher_verify, "forced_replay_topk", fail_forced_replay_topk)
+
+    stats = {"teacher_http_transport_errors": 0, "verifier_errors_total": 0}
+    channel = _Channel()
+    await process_teacher_draft_request(
+        ch=channel,
+        client=object(),
+        teacher_url="http://teacher",
+        req_id="req-1",
+        start_step=4,
+        prefix_ids=[1, 2, 3],
+        draft_token_ids=[11, 22],
+        top_k=16,
+        queued_at=0.0,
+        verifier_stats=stats,
+    )
+
+    assert stats["teacher_http_transport_errors"] == 1
+    assert stats["verifier_errors_total"] == 1
+    assert "ConnectError: teacher refused" in stats["teacher_http_last_error"]
+    assert channel.exchanges[0][4]["teacher_http_transport_error"] is True
 
 
 @pytest.mark.asyncio

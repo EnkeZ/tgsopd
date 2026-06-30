@@ -21,6 +21,8 @@ relax_tgsopd_apply_fast_path_defaults() {
     export TGSOPD_ZMQ_DRAFT_DIRECT_WORKER="${TGSOPD_ZMQ_DRAFT_DIRECT_WORKER:-1}"
     export TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION="${TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION:-0}"
     export TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH="${TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH:-0}"
+    export TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION="${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-1}"
+    export TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER="${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-two_speed}"
     export TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY="${TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY:-1}"
     export SGLANG_ROUTER_POLICY="${SGLANG_ROUTER_POLICY:-consistent_hashing}"
     # outer-http draft/verify custom generation does not support evaluation yet: eval samples lack the
@@ -65,7 +67,7 @@ relax_tgsopd_apply_train_profile() {
     export ROLLOUT_GPUS="${ROLLOUT_GPUS:-${STUDENT_GPUS}}"
     export TEACHER_GPU_ID="${TEACHER_GPU_ID:-3}"
     export TGSOPD_NO_COLOCATE="${TGSOPD_NO_COLOCATE:-1}"
-    export MAX_RESP_LENGTH="${MAX_RESP_LENGTH:-7168}"
+    export MAX_RESP_LENGTH="${MAX_RESP_LENGTH:-2048}"
     export MAX_VAL_RESP_LENGTH="${MAX_VAL_RESP_LENGTH:-31744}"
     export MINI_BATCH_SIZE="${MINI_BATCH_SIZE:-64}"
     export N_SAMPLES_PER_PROMPT="${N_SAMPLES_PER_PROMPT:-4}"
@@ -246,7 +248,7 @@ relax_tgsopd_warn_partial_smoke_env() {
     fi
 
     local looks_like_smoke=0
-    if [ "${NUM_ROLLOUT:-}" = "1" ] && [ "${MAX_RESP_LENGTH:-7168}" -le 128 ]; then
+    if [ "${NUM_ROLLOUT:-}" = "1" ] && [ "${MAX_RESP_LENGTH:-2048}" -le 128 ]; then
         looks_like_smoke=1
     fi
     if [ "${MINI_BATCH_SIZE:-64}" -le 3 ] && [ "${N_SAMPLES_PER_PROMPT:-4}" = "1" ]; then

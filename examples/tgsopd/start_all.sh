@@ -172,6 +172,7 @@ echo "  评估数据 (eval-data):    ${EVAL_PROMPT_SET}"
 echo "  教师 SGLang server:      ${TEACHER_HOST}:${TEACHER_PORT} (tp=${TEACHER_TP}, gpu=${TEACHER_GPU_ID}, mem=${TEACHER_MEM_FRACTION_STATIC})"
 echo "  协调器 endpoint:         ${TGSOPD_COORD_ENDPOINT}"
 echo "  日志目录 (log-dir):      ${TGSOPD_LOG_DIR}"
+echo "  日志文件 tag:            ${TGSOPD_LOG_NAME_TAG:-profile/resp/risk 自动生成}"
 echo "  Megatron-LM (megatron):  ${MEGATRON}"
 echo "  GPU 总数 (num-gpus):     ${NUM_GPUS}"
 echo "  rollout/student GPU:     ${STUDENT_GPUS}（教师约 $((NUM_GPUS - STUDENT_GPUS - ${ACTOR_GPUS:-0})) 卡，actor=${ACTOR_GPUS:-profile-default}）"
@@ -185,7 +186,7 @@ echo "  rollout-batch-size:      ${MINI_BATCH_SIZE} → ${_MINI_ALIGNED}（${STU
 echo "  global-batch-size:       ${_GBS_ALIGNED}（按 STUDENT_GPUS=${STUDENT_GPUS} 对齐）"
 _EFF_NUM_ROLLOUT="${NUM_ROLLOUT:-200}"
 _EFF_N_SAMPLES="${N_SAMPLES_PER_PROMPT:-4}"
-_EFF_MAX_RESP="${MAX_RESP_LENGTH:-7168}"
+_EFF_MAX_RESP="${MAX_RESP_LENGTH:-2048}"
 echo "  num-rollout:             ${_EFF_NUM_ROLLOUT}"
 echo "  n-samples-per-prompt:    ${_EFF_N_SAMPLES}"
 echo "  max-response-len:        ${_EFF_MAX_RESP}"
@@ -208,8 +209,9 @@ fi
 echo "  启动前清理:            $([ "${SKIP_TGSOPD_CLEANUP:-0}" = "1" ] || [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ] && echo '跳过' || echo '启用（默认）')"
 echo "  SGLang attention:        ${SGLANG_ATTENTION_BACKEND}"
 echo "  student SGLang metrics:  ${TGSOPD_STUDENT_SGLANG_ENABLE_METRICS:-0}"
-echo "  ZMQ draft fast path:     verify=${TGSOPD_ZMQ_DRAFT_VERIFY:-0}, mode=${TGSOPD_ZMQ_DRAFT_MODE:-outer-http}, direct_worker=${TGSOPD_ZMQ_DRAFT_DIRECT_WORKER:-0}, stateful_session=${TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION:-0}, adaptive=${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-off}, prefetch=${TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH:-0}, prefetch_streak=${TGSOPD_ZMQ_DRAFT_PREFETCH_FULL_ACCEPT_STREAK:-2}, risk_attribution=${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-0}, risk_scheduler=${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-off}"
+echo "  ZMQ draft fast path:     verify=${TGSOPD_ZMQ_DRAFT_VERIFY:-0}, mode=${TGSOPD_ZMQ_DRAFT_MODE:-outer-http}, direct_worker=${TGSOPD_ZMQ_DRAFT_DIRECT_WORKER:-0}, stateful_session=${TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION:-0}, adaptive=${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-off}, prefetch=${TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH:-0}, prefetch_streak=${TGSOPD_ZMQ_DRAFT_PREFETCH_FULL_ACCEPT_STREAK:-2}, risk_attribution=${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-1}, risk_scheduler=${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-two_speed}"
 echo "  teacher session verify:  ${TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE:-off}"
+echo "  verifier health log:     ${TGSOPD_ZMQ_DRAFT_VERIFIER_HEALTH_LOG_INTERVAL_S:-30}s"
 echo "  native chunk paired:     paired=${TGSOPD_NATIVE_CHUNK_PAIRED:-0}, student_session=${TGSOPD_NATIVE_CHUNK_STUDENT_SESSION:-off}, fallback=${TGSOPD_NATIVE_CHUNK_SESSION_FALLBACK:-stateless}, reset_on_reject=${TGSOPD_NATIVE_CHUNK_RESET_ON_REJECT:-0}"
 echo "  adaptive chunk:          policy=${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-profile-default}, target_latency_ms=${TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS:-off}"
 echo "  train mode:              ${MODE:-sync}"
@@ -301,6 +303,7 @@ if [ "${USE_SWANLAB}" = "1" ]; then
     mkdir -p "${SWANLAB_LOGDIR}"
 fi
 echo "后台日志位置（启动后约 5 秒可 tail -f 看）："
+echo "  日志文件名包含 profile/resp/risk tag，便于区分 smoke/benchmark/train 与关键配置。"
 echo "  tail -f ${TGSOPD_LOG_DIR}/tgsopd_coord_*.log     # 协调器"
 echo "  tail -f ${TGSOPD_LOG_DIR}/tgsopd_teacher_*.log   # 教师 SGLang"
 echo "  tail -f ${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-*.log # 训练主日志"
@@ -311,7 +314,7 @@ echo "================================================================"
 # ============================================================================
 export MODEL_DIR STUDENT_MODEL TEACHER_MODEL PROMPT_SET EVAL_PROMPT_SET
 export RELAX_STUDENT_MODEL="${STUDENT_MODEL}" RELAX_TEACHER_MODEL="${TEACHER_MODEL}"
-export TEACHER_HOST TEACHER_PORT TEACHER_TP TEACHER_GPU_ID TEACHER_MEM_FRACTION_STATIC TGSOPD_COORD_ENDPOINT TGSOPD_LOG_DIR
+export TEACHER_HOST TEACHER_PORT TEACHER_TP TEACHER_GPU_ID TEACHER_MEM_FRACTION_STATIC TGSOPD_COORD_ENDPOINT TGSOPD_LOG_DIR TGSOPD_LOG_NAME_TAG
 export MEGATRON SGLANG_ATTENTION_BACKEND NUM_GPUS STUDENT_GPUS SERVE_PORT PROJECT_NAME
 export MINI_BATCH_SIZE GLOBAL_BATCH_SIZE N_SAMPLES_PER_PROMPT MAX_RESP_LENGTH NUM_ROLLOUT
 export SKIP_ALL_EVAL SKIP_EVAL_BEFORE_TRAIN SKIP_TGSOPD_CLEANUP RELAX_FORCE_FRESH_RAY SMOKE TGSOPD_RUN_PROFILE
@@ -330,7 +333,7 @@ export TGSOPD_ZMQ_DRAFT_VERIFY TGSOPD_ZMQ_DRAFT_MODE TGSOPD_ZMQ_DRAFT_LEN TGSOPD
 export TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP
 export TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY TGSOPD_ZMQ_DRAFT_TARGET_ACCEPTED_PER_CALL TGSOPD_ZMQ_DRAFT_LATENCY_BACKOFF_MS TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS
 export TGSOPD_ZMQ_DRAFT_DIRECT_WORKER TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY
-export TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE
+export TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE TGSOPD_ZMQ_DRAFT_VERIFIER_HEALTH_LOG_INTERVAL_S
 export TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER TGSOPD_ZMQ_DRAFT_RISK_LOW_CONF_THRESHOLD
 export TGSOPD_ZMQ_DRAFT_RISK_TAIL_TOKENS TGSOPD_ZMQ_DRAFT_RISK_RED_CAP TGSOPD_ZMQ_DRAFT_RISK_YELLOW_CAP
 export TGSOPD_NATIVE_CHUNK_PAIRED TGSOPD_NATIVE_CHUNK_STUDENT_SESSION TGSOPD_NATIVE_CHUNK_SESSION_FALLBACK TGSOPD_NATIVE_CHUNK_RESET_ON_REJECT
