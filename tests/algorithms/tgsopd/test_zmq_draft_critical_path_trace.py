@@ -589,6 +589,144 @@ async def test_generate_records_terminal_eos_chunk_trace(
 
 
 @pytest.mark.asyncio
+async def test_generate_tail_aware_good_accept_tail_boosts_next_draft_len(monkeypatch):
+    module = sys.modules["relax.algorithms.tgsopd.zmq_draft_verify_generate"]
+
+    class TokenizerStub:
+        def encode(self, text, add_special_tokens=False):
+            return [1]
+
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "decoded"
+
+    hf_module = types.ModuleType("sglang.srt.utils.hf_transformers_utils")
+    hf_module.get_tokenizer = lambda path: TokenizerStub()
+    srt_utils_module = types.ModuleType("sglang.srt.utils")
+    srt_utils_module.hf_transformers_utils = hf_module
+    srt_module = types.ModuleType("sglang.srt")
+    srt_module.utils = srt_utils_module
+    sglang_module = types.ModuleType("sglang")
+    sglang_module.srt = srt_module
+    monkeypatch.setitem(sys.modules, "sglang", sglang_module)
+    monkeypatch.setitem(sys.modules, "sglang.srt", srt_module)
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils", srt_utils_module)
+    monkeypatch.setitem(sys.modules, "sglang.srt.utils.hf_transformers_utils", hf_module)
+
+    http_module = types.ModuleType("relax.utils.http_utils")
+    http_module.get = lambda *args, **kwargs: None
+    http_module.post = lambda *args, **kwargs: None
+    http_module.post_with_timing = lambda *args, **kwargs: (None, {})
+    monkeypatch.setitem(sys.modules, "relax.utils.http_utils", http_module)
+
+    first_tokens = list(range(100, 1124))
+    submitted_draft_lengths = []
+
+    class DraftTopkStub:
+        metrics = {}
+
+        def __init__(self, rows):
+            self.top_k_ids_rows = rows
+
+    class StudentChannelStub:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def connect(self):
+            pass
+
+        def submit_draft(self, *args, **kwargs):
+            return kwargs.get("start_step", 0)
+
+        def wait_draft(self, handle):
+            if handle == 0:
+                return DraftTopkStub([[token] for token in first_tokens])
+            return DraftTopkStub([[9]])
+
+        def notify_eos(self, req_id):
+            pass
+
+        def close(self):
+            pass
+
+    channel_module = types.ModuleType("relax.algorithms.tgsopd.channel")
+    channel_module.StudentChannel = StudentChannelStub
+    monkeypatch.setitem(sys.modules, "relax.algorithms.tgsopd.channel", channel_module)
+
+    async def build_draft(**kwargs):
+        current_draft_len = int(kwargs["current_draft_len"])
+        submitted_draft_lengths.append(current_draft_len)
+        start_step = int(kwargs["start_step"])
+        if start_step == 0:
+            candidate_token_ids = first_tokens
+        elif start_step == 1024:
+            candidate_token_ids = [9]
+        else:
+            candidate_token_ids = []
+        return {
+            "start_step": start_step,
+            "prefix_ids": list(kwargs["prefix_ids"]),
+            "current_draft_len": current_draft_len,
+            "candidate_token_ids": candidate_token_ids,
+            "candidate_logprobs": [-0.1] * len(candidate_token_ids),
+            "student_http_ms": 2.0,
+            "student_parse_ms": 0.0,
+            "student_logprob_parse_ms": 0.0,
+            "student_draft_ms": 2.0,
+            "_tgsopd_student_submit_start_ms": 1234.0,
+            "_tgsopd_student_submit_end_ms": 1236.0,
+            "handle": start_step,
+            "draft_topk": None,
+            "draft_error": None,
+            "meta_info": {"output_token_logprobs": [(-0.1, token) for token in candidate_token_ids]},
+        }
+
+    async def resolve_route(*args, **kwargs):
+        return module.StudentDraftGenerateRoute(url="http://student/generate", mode="router")
+
+    async def resolve_session(*args, **kwargs):
+        return None
+
+    monkeypatch.setattr(module, "build_and_submit_student_draft", build_draft)
+    monkeypatch.setattr(module, "resolve_student_draft_generate_route", resolve_route)
+    monkeypatch.setattr(module, "resolve_student_draft_stateful_session", resolve_session)
+    monkeypatch.setattr(module, "update_adaptive_draft_len_with_state", lambda *args, **kwargs: 32)
+
+    args = Namespace(
+        load="student-model",
+        tgsopd_coord_endpoint="tcp://coord:5555",
+        tgsopd_zmq_draft_len=32,
+        tgsopd_zmq_draft_adaptive_min_len=1,
+        tgsopd_zmq_draft_adaptive_max_len=64,
+        tgsopd_zmq_draft_adaptive_step=1,
+        tgsopd_zmq_draft_adaptive_policy="accepted_per_call",
+        tgsopd_zmq_draft_target_accepted_per_call=24,
+        tgsopd_zmq_draft_latency_backoff_ms=800.0,
+        tgsopd_zmq_draft_one_step_prefetch=False,
+        tgsopd_zmq_draft_risk_scheduler="off",
+        tgsopd_zmq_draft_tail_aware_scheduler=True,
+        tgsopd_zmq_draft_tail_watch_chunks=1,
+        tgsopd_zmq_draft_tail_chunks=1,
+        tgsopd_zmq_draft_tail_severe_chunks=80,
+        tgsopd_zmq_draft_tail_small_prefetch=12,
+        tgsopd_zmq_draft_tail_medium_prefetch=32,
+        tgsopd_zmq_draft_tail_fast_draft=64,
+        tgsopd_step_timeout_ms=30000,
+        eos_token_id=9,
+        sglang_router_ip="127.0.0.1",
+        sglang_router_port=30000,
+    )
+    sample = Sample(prompt="p", tokens=[1], rollout_tokens=[1], metadata={"tgsopd_req_id": "req-tail"})
+
+    result = await generate_zmq_draft_verify_tgsopd(args, sample, {"max_new_tokens": 1088})
+
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert submitted_draft_lengths == [32, 64]
+    assert stats["tail_aware_enabled"] == 1
+    assert stats["tail_policy_last"] == "good_accept_fast"
+    assert stats["tail_draft_len_boosted_chunks"] == 1
+
+
+@pytest.mark.asyncio
 async def test_build_and_submit_student_draft_returns_real_submit_timing():
     module = sys.modules["relax.algorithms.tgsopd.zmq_draft_verify_generate"]
 

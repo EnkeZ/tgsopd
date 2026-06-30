@@ -863,6 +863,14 @@ def resolve_tail_aware_scheduler_decision(
     return result
 
 
+def is_tail_aware_active_tail(stats: dict[str, Any]) -> bool:
+    return bool(stats.get("tail_aware_enabled", 0)) and str(stats.get("tail_level_last") or "none") in (
+        "watch",
+        "tail",
+        "severe",
+    )
+
+
 def update_tail_aware_scheduler_stats(stats: dict[str, Any], decision: dict[str, Any]) -> None:
     stats["tail_aware_enabled"] = 1
     tail_level = str(decision.get("tail_level") or "none")
@@ -2508,6 +2516,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     except Exception as exc:
                         stats["pipeline_prefetch_errors"] += 1
                         stats["pipeline_prefetch_discarded_chunks"] += 1
+                        stats["tail_prefetch_discarded_chunks"] += int(is_tail_aware_active_tail(stats))
                         if is_native_chunk_fail_fast_session_fallback(stats):
                             raise
                         logger.warning(
@@ -2532,6 +2541,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     except Exception as exc:
                         stats["pipeline_prefetch_errors"] += 1
                         stats["pipeline_prefetch_discarded_chunks"] += 1
+                        stats["tail_prefetch_discarded_chunks"] += int(is_tail_aware_active_tail(stats))
                         if is_native_chunk_fail_fast_session_fallback(stats):
                             raise
                         logger.warning(
@@ -2556,6 +2566,8 @@ async def generate_zmq_draft_verify_tgsopd(
                         )
                     stats["pipeline_prefetch_discarded_chunks"] += 1
                     stats["pipeline_prefetch_cancelled_chunks"] += 1
+                    stats["tail_prefetch_discarded_chunks"] += int(is_tail_aware_active_tail(stats))
+                    stats["tail_prefetch_cancelled_chunks"] += int(is_tail_aware_active_tail(stats))
                     await cancel_prefetch_task(prefetch_task)
                     prefetch_task = None
                     prefetch_start_step = None
@@ -2590,6 +2602,7 @@ async def generate_zmq_draft_verify_tgsopd(
                         prefix_ids=chunk_prefix,
                     )
                 stats["pipeline_prefetch_adopted_chunks"] += 1
+                stats["tail_prefetch_adopted_chunks"] += int(is_tail_aware_active_tail(stats))
                 prefetch_adopted_for_chunk = True
             else:
                 if prefetched is not None:
@@ -2598,6 +2611,7 @@ async def generate_zmq_draft_verify_tgsopd(
                         discarded_prefetch_attempts.get(prefetched_start_step, 0) + 1
                     )
                     stats["pipeline_prefetch_discarded_chunks"] += 1
+                    stats["tail_prefetch_discarded_chunks"] += int(is_tail_aware_active_tail(stats))
                     prefetched = None
                 if prefetch_task is not None:
                     if prefetch_start_step is not None:
@@ -2606,6 +2620,8 @@ async def generate_zmq_draft_verify_tgsopd(
                         )
                     stats["pipeline_prefetch_discarded_chunks"] += 1
                     stats["pipeline_prefetch_cancelled_chunks"] += 1
+                    stats["tail_prefetch_discarded_chunks"] += int(is_tail_aware_active_tail(stats))
+                    stats["tail_prefetch_cancelled_chunks"] += int(is_tail_aware_active_tail(stats))
                     await cancel_prefetch_task(prefetch_task)
                     prefetch_task = None
                     prefetch_start_step = None
@@ -2671,6 +2687,7 @@ async def generate_zmq_draft_verify_tgsopd(
                 next_draft_len = min(adaptive_draft_len, next_remaining)
                 if next_draft_len > 0:
                     stats["pipeline_prefetch_submitted_chunks"] += 1
+                    stats["tail_prefetch_submitted_chunks"] += int(is_tail_aware_active_tail(stats))
                     prefetch_start_step = optimistic_start_step
                     prefetch_draft_len = next_draft_len
                     prefetch_task = asyncio.create_task(
@@ -2866,6 +2883,8 @@ async def generate_zmq_draft_verify_tgsopd(
                 target_latency_ms=target_latency_ms,
                 prefetch_adopted=prefetch_adopted_for_chunk,
             )
+            risk = {"risk_level": "green"}
+            capped_draft_len = next_adaptive_draft_len
             if risk_scheduler_mode in ("cap", "two_speed"):
                 risk = estimate_draft_risk(
                     risk_confidence_summary,
@@ -2917,27 +2936,46 @@ async def generate_zmq_draft_verify_tgsopd(
                             prefetch_draft_len = None
                         prefetched = None
                 next_adaptive_draft_len = capped_draft_len
-                if prefetch_task is not None and prefetch_draft_len is not None and prefetch_draft_len > capped_draft_len:
-                    if prefetch_start_step is not None:
-                        discarded_prefetch_attempts[int(prefetch_start_step)] = (
-                            discarded_prefetch_attempts.get(int(prefetch_start_step), 0) + 1
-                        )
-                    stats["pipeline_prefetch_discarded_chunks"] += 1
-                    stats["pipeline_prefetch_cancelled_chunks"] += 1
-                    stats["risk_prefetch_cap_discarded_chunks"] = int(
-                        stats.get("risk_prefetch_cap_discarded_chunks", 0) or 0
-                    ) + 1
-                    await cancel_prefetch_task(prefetch_task)
-                    prefetch_task = None
-                    prefetch_start_step = None
-                    prefetch_draft_len = None
-                if not update_prefetch_cap_invariant_stats(
-                    stats,
-                    prefetched,
-                    capped_next_draft_len=capped_draft_len,
-                    risk_scheduler_mode=risk_scheduler_mode,
-                ):
-                    prefetched = None
+            tail_risk_decision = {
+                **risk,
+                "prefetch_allowed": risk_scheduler_decision.get("prefetch_allowed", one_step_prefetch_enabled),
+            }
+            tail_state = classify_tail_state(args, generated_tokens=len(generated_ids), chunks=int(stats.get("chunks", 0) or 0))
+            tail_decision = resolve_tail_aware_scheduler_decision(
+                args=args,
+                tail_state=tail_state,
+                risk_decision=tail_risk_decision,
+                next_draft_len=next_adaptive_draft_len,
+                recent_accept_ratio=(float(accept_len) / float(len(candidate_token_ids)) if candidate_token_ids else 0.0),
+                recent_recovery_chunks=1 if recovered else 0,
+            )
+            if tail_state.get("tail_aware_enabled"):
+                update_tail_aware_scheduler_stats(stats, tail_decision)
+                next_adaptive_draft_len = int(tail_decision["draft_len"])
+                risk_scheduler_decision["prefetch_allowed"] = bool(tail_decision["prefetch_allowed"])
+            if prefetch_task is not None and prefetch_draft_len is not None and prefetch_draft_len > next_adaptive_draft_len:
+                if prefetch_start_step is not None:
+                    discarded_prefetch_attempts[int(prefetch_start_step)] = (
+                        discarded_prefetch_attempts.get(int(prefetch_start_step), 0) + 1
+                    )
+                stats["pipeline_prefetch_discarded_chunks"] += 1
+                stats["pipeline_prefetch_cancelled_chunks"] += 1
+                stats["tail_prefetch_discarded_chunks"] += int(is_tail_aware_active_tail(stats))
+                stats["tail_prefetch_cancelled_chunks"] += int(is_tail_aware_active_tail(stats))
+                stats["risk_prefetch_cap_discarded_chunks"] = int(
+                    stats.get("risk_prefetch_cap_discarded_chunks", 0) or 0
+                ) + 1
+                await cancel_prefetch_task(prefetch_task)
+                prefetch_task = None
+                prefetch_start_step = None
+                prefetch_draft_len = None
+            if not update_prefetch_cap_invariant_stats(
+                stats,
+                prefetched,
+                capped_next_draft_len=next_adaptive_draft_len,
+                risk_scheduler_mode=risk_scheduler_mode,
+            ):
+                prefetched = None
             record_adaptive_draft_state(stats, adaptive_state)
             if next_adaptive_draft_len > adaptive_draft_len:
                 stats["draft_len_increase_chunks"] += 1
