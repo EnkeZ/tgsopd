@@ -280,6 +280,24 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "pipeline_prefetch_wait_ms_sum": 0.0,
         "pipeline_prefetch_wait_ms_max": 0.0,
         "risk_prefetch_cap_discarded_chunks": 0,
+        "tail_aware_enabled": 0,
+        "tail_level_last": "none",
+        "tail_policy_last": "none",
+        "tail_watch_chunks": 0,
+        "tail_tail_chunks": 0,
+        "tail_severe_chunks": 0,
+        "tail_good_accept_chunks": 0,
+        "tail_recovery_limited_chunks": 0,
+        "tail_draft_len_boosted_chunks": 0,
+        "tail_small_prefetch_chunks": 0,
+        "tail_medium_prefetch_chunks": 0,
+        "tail_fast_prefetch_chunks": 0,
+        "tail_prefetch_submitted_chunks": 0,
+        "tail_prefetch_adopted_chunks": 0,
+        "tail_prefetch_discarded_chunks": 0,
+        "tail_prefetch_cancelled_chunks": 0,
+        "tail_red_small_prefetch_chunks": 0,
+        "tail_yellow_medium_prefetch_chunks": 0,
     }
 
 
@@ -325,6 +343,22 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
         "draft_len_last_cost_aware_target",
         "draft_len_last_latency_too_high",
         "draft_len_last_latency_over_target",
+        "tail_aware_enabled",
+        "tail_watch_chunks",
+        "tail_tail_chunks",
+        "tail_severe_chunks",
+        "tail_good_accept_chunks",
+        "tail_recovery_limited_chunks",
+        "tail_draft_len_boosted_chunks",
+        "tail_small_prefetch_chunks",
+        "tail_medium_prefetch_chunks",
+        "tail_fast_prefetch_chunks",
+        "tail_prefetch_submitted_chunks",
+        "tail_prefetch_adopted_chunks",
+        "tail_prefetch_discarded_chunks",
+        "tail_prefetch_cancelled_chunks",
+        "tail_red_small_prefetch_chunks",
+        "tail_yellow_medium_prefetch_chunks",
         "aborted",
     )
     float_fields = (
@@ -356,6 +390,8 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
         "student_worker_hash",
         "straggler_slowest_chunk_route_mode",
         "draft_len_last_scheduler_reason",
+        "tail_level_last",
+        "tail_policy_last",
         "abort_phase",
         "error_type",
         "error_message",
@@ -364,6 +400,12 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
     parts.extend(f"{field}={_coerce_float_metric(stats.get(field, 0.0)):.2f}" for field in float_fields)
     parts.extend(f"{field}={_coerce_float_metric(stats.get(field, 0.0)):.3f}" for field in ratio_fields)
     parts.extend(f"{field}={str(stats.get(field, '') or '')}" for field in string_fields)
+    parts.extend(
+        (
+            f"tail_level={str(stats.get('tail_level_last', 'none') or 'none')}",
+            f"tail_policy={str(stats.get('tail_policy_last', 'none') or 'none')}",
+        )
+    )
     parts.extend(
         (
             f"risk_attr={stats.get('risk_attribution_enabled')}",
@@ -819,6 +861,36 @@ def resolve_tail_aware_scheduler_decision(
         }
     )
     return result
+
+
+def update_tail_aware_scheduler_stats(stats: dict[str, Any], decision: dict[str, Any]) -> None:
+    stats["tail_aware_enabled"] = 1
+    tail_level = str(decision.get("tail_level") or "none")
+    tail_policy = str(decision.get("tail_policy") or "none")
+    stats["tail_level_last"] = tail_level
+    stats["tail_policy_last"] = tail_policy
+    if tail_level == "watch":
+        stats["tail_watch_chunks"] = int(stats.get("tail_watch_chunks", 0) or 0) + 1
+    elif tail_level == "tail":
+        stats["tail_tail_chunks"] = int(stats.get("tail_tail_chunks", 0) or 0) + 1
+    elif tail_level == "severe":
+        stats["tail_severe_chunks"] = int(stats.get("tail_severe_chunks", 0) or 0) + 1
+    if bool(decision.get("tail_good_accept", False)):
+        stats["tail_good_accept_chunks"] = int(stats.get("tail_good_accept_chunks", 0) or 0) + 1
+    if bool(decision.get("tail_recovery_limited", False)):
+        stats["tail_recovery_limited_chunks"] = int(stats.get("tail_recovery_limited_chunks", 0) or 0) + 1
+    if bool(decision.get("tail_draft_len_boosted", False)):
+        stats["tail_draft_len_boosted_chunks"] = int(stats.get("tail_draft_len_boosted_chunks", 0) or 0) + 1
+    if bool(decision.get("tail_small_prefetch", False)):
+        stats["tail_small_prefetch_chunks"] = int(stats.get("tail_small_prefetch_chunks", 0) or 0) + 1
+    if bool(decision.get("tail_medium_prefetch", False)):
+        stats["tail_medium_prefetch_chunks"] = int(stats.get("tail_medium_prefetch_chunks", 0) or 0) + 1
+    if bool(decision.get("tail_fast_prefetch", False)):
+        stats["tail_fast_prefetch_chunks"] = int(stats.get("tail_fast_prefetch_chunks", 0) or 0) + 1
+    if tail_policy == "red_small_prefetch":
+        stats["tail_red_small_prefetch_chunks"] = int(stats.get("tail_red_small_prefetch_chunks", 0) or 0) + 1
+    elif tail_policy == "yellow_medium_prefetch":
+        stats["tail_yellow_medium_prefetch_chunks"] = int(stats.get("tail_yellow_medium_prefetch_chunks", 0) or 0) + 1
 
 
 def update_prefetch_cap_invariant_stats(

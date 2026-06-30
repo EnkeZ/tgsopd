@@ -392,6 +392,66 @@ def test_format_tgsopd_attribution_log_fields_includes_compact_phase0_fields():
         assert field in log_fields
 
 
+def test_format_tgsopd_attribution_log_fields_includes_tail_aware_fields():
+    stats = tgsopd_gen.init_zmq_draft_stats(draft_len=32)
+    stats.update(
+        {
+            "tail_aware_enabled": 1,
+            "tail_level_last": "tail",
+            "tail_policy_last": "good_accept_fast",
+            "tail_watch_chunks": 2,
+            "tail_tail_chunks": 3,
+            "tail_severe_chunks": 1,
+            "tail_good_accept_chunks": 4,
+            "tail_recovery_limited_chunks": 5,
+            "tail_draft_len_boosted_chunks": 6,
+            "tail_small_prefetch_chunks": 7,
+            "tail_medium_prefetch_chunks": 8,
+            "tail_fast_prefetch_chunks": 9,
+            "tail_prefetch_submitted_chunks": 10,
+            "tail_prefetch_adopted_chunks": 11,
+            "tail_prefetch_discarded_chunks": 12,
+            "tail_prefetch_cancelled_chunks": 13,
+            "tail_red_small_prefetch_chunks": 14,
+            "tail_yellow_medium_prefetch_chunks": 15,
+        }
+    )
+
+    fields = tgsopd_gen.format_tgsopd_attribution_log_fields(stats)
+
+    assert "tail_aware_enabled=1" in fields
+    assert "tail_level=tail" in fields
+    assert "tail_policy=good_accept_fast" in fields
+    assert "tail_tail_chunks=3" in fields
+    assert "tail_severe_chunks=1" in fields
+    assert "tail_draft_len_boosted_chunks=6" in fields
+    assert "tail_red_small_prefetch_chunks=14" in fields
+
+
+def test_update_tail_aware_scheduler_stats_counts_levels_and_policies():
+    stats = tgsopd_gen.init_zmq_draft_stats(draft_len=32)
+    decision = {
+        "tail_level": "tail",
+        "tail_policy": "red_small_prefetch",
+        "tail_draft_len_boosted": False,
+        "tail_small_prefetch": True,
+        "tail_medium_prefetch": False,
+        "tail_fast_prefetch": False,
+        "tail_recovery_limited": True,
+        "tail_good_accept": False,
+    }
+
+    tgsopd_gen.update_tail_aware_scheduler_stats(stats, decision)
+
+    assert stats["tail_aware_enabled"] == 1
+    assert stats["tail_level_last"] == "tail"
+    assert stats["tail_policy_last"] == "red_small_prefetch"
+    assert stats["tail_tail_chunks"] == 1
+    assert stats["tail_small_prefetch_chunks"] == 1
+    assert stats["tail_red_small_prefetch_chunks"] == 1
+    assert stats["tail_recovery_limited_chunks"] == 1
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("candidate_token_ids", "topk_rows", "expected_accepted", "expected_recovered"),
