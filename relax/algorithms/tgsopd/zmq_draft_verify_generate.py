@@ -226,6 +226,10 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "student_direct_worker_post_errors": 0,
         "student_direct_worker_fallback_posts": 0,
         "student_direct_worker_count": 0,
+        "student_direct_worker_route_reused_chunks": 0,
+        "student_direct_worker_route_discovery_chunks": 0,
+        "student_direct_worker_route_changed_chunks": 0,
+        "student_direct_worker_route_fallback_chunks": 0,
         "student_stateful_session_requested": False,
         "student_stateful_session_enabled": False,
         "student_stateful_session_mode": "off",
@@ -359,6 +363,10 @@ def format_tgsopd_attribution_log_fields(stats: dict[str, Any]) -> str:
         "tail_prefetch_cancelled_chunks",
         "tail_red_small_prefetch_chunks",
         "tail_yellow_medium_prefetch_chunks",
+        "student_direct_worker_route_reused_chunks",
+        "student_direct_worker_route_discovery_chunks",
+        "student_direct_worker_route_changed_chunks",
+        "student_direct_worker_route_fallback_chunks",
         "aborted",
     )
     float_fields = (
@@ -1254,15 +1262,26 @@ async def resolve_student_draft_generate_route(
 
 def record_student_route(stats: dict[str, Any], route: StudentDraftGenerateRoute) -> None:
     stats["student_route_mode"] = route.mode
+    previous_worker_url = str(stats.get("student_direct_worker_last_url", "") or "")
+    current_worker_url = str(route.worker_url or "")
     if route.mode == "direct_worker":
         stats["student_direct_worker_enabled"] = True
         stats["student_direct_worker_chunks"] += 1
+        if previous_worker_url:
+            stats["student_direct_worker_route_reused_chunks"] += int(previous_worker_url == current_worker_url)
+            stats["student_direct_worker_route_changed_chunks"] += int(previous_worker_url != current_worker_url)
+        else:
+            stats["student_direct_worker_route_discovery_chunks"] += 1
+        stats["student_direct_worker_last_url"] = current_worker_url
     elif route.mode == "router_fallback":
         stats["student_direct_worker_enabled"] = True
         stats["student_router_fallback_chunks"] += 1
         stats["student_router_chunks"] += 1
+        stats["student_direct_worker_route_fallback_chunks"] += 1
     else:
         stats["student_router_chunks"] += 1
+        if bool(stats.get("student_direct_worker_enabled", False)):
+            stats["student_direct_worker_route_fallback_chunks"] += 1
 
 
 def build_student_draft_headers(args: Namespace, sample: Sample, req_id: str) -> dict[str, str] | None:
@@ -1463,6 +1482,7 @@ async def post_student_draft_generate(
             stats["student_direct_worker_post_errors"] += 1
             if fallback_url and not bool(stats.get("native_chunk_paired_enabled", False)):
                 stats["student_direct_worker_fallback_posts"] += 1
+                stats["student_direct_worker_route_fallback_chunks"] += 1
                 logger.warning(
                     "[TGSOPD][zmq-draft] direct student POST failed for req=%s step=%s; fallback to router",
                     req_id,

@@ -392,6 +392,57 @@ def test_format_tgsopd_attribution_log_fields_includes_compact_phase0_fields():
         assert field in log_fields
 
 
+def test_format_tgsopd_attribution_log_fields_includes_direct_worker_route_metrics():
+    stats = tgsopd_gen.init_zmq_draft_stats(draft_len=32)
+    stats.update(
+        {
+            "student_direct_worker_route_reused_chunks": 4,
+            "student_direct_worker_route_discovery_chunks": 3,
+            "student_direct_worker_route_changed_chunks": 2,
+            "student_direct_worker_route_fallback_chunks": 1,
+        }
+    )
+
+    fields = tgsopd_gen.format_tgsopd_attribution_log_fields(stats)
+
+    assert "student_direct_worker_route_reused_chunks=4" in fields
+    assert "student_direct_worker_route_discovery_chunks=3" in fields
+    assert "student_direct_worker_route_changed_chunks=2" in fields
+    assert "student_direct_worker_route_fallback_chunks=1" in fields
+
+
+def test_record_student_route_counts_direct_worker_reuse_and_change():
+    stats = tgsopd_gen.init_zmq_draft_stats(draft_len=32)
+
+    tgsopd_gen.record_student_route(
+        stats,
+        tgsopd_gen.StudentDraftGenerateRoute(
+            url="http://worker-a:30000/generate", mode="direct_worker", worker_url="http://worker-a:30000"
+        ),
+    )
+    tgsopd_gen.record_student_route(
+        stats,
+        tgsopd_gen.StudentDraftGenerateRoute(
+            url="http://worker-a:30000/generate", mode="direct_worker", worker_url="http://worker-a:30000"
+        ),
+    )
+    tgsopd_gen.record_student_route(
+        stats,
+        tgsopd_gen.StudentDraftGenerateRoute(
+            url="http://worker-b:30000/generate", mode="direct_worker", worker_url="http://worker-b:30000"
+        ),
+    )
+    tgsopd_gen.record_student_route(
+        stats,
+        tgsopd_gen.StudentDraftGenerateRoute(url="http://router:30000/generate", mode="router_fallback"),
+    )
+
+    assert stats["student_direct_worker_route_discovery_chunks"] == 1
+    assert stats["student_direct_worker_route_reused_chunks"] == 1
+    assert stats["student_direct_worker_route_changed_chunks"] == 1
+    assert stats["student_direct_worker_route_fallback_chunks"] == 1
+
+
 def test_format_tgsopd_attribution_log_fields_includes_tail_aware_fields():
     stats = tgsopd_gen.init_zmq_draft_stats(draft_len=32)
     stats.update(
