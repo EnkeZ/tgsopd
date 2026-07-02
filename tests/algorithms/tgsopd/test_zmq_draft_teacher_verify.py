@@ -1,5 +1,6 @@
 # Copyright (c) 2026 Relax Authors. All Rights Reserved.
 
+import httpx
 import pytest
 from sglang.srt.sampling.sampling_params import SamplingParams
 
@@ -18,6 +19,7 @@ from relax.algorithms.tgsopd.zmq_draft_teacher_verify import (
     extract_topk_rows_from_teacher_response,
     forced_replay_topk,
     forced_replay_topk_with_consistency_check,
+    is_fail_fast_teacher_error,
     process_teacher_draft_request,
     session_replay_topk,
 )
@@ -600,7 +602,15 @@ async def test_forced_replay_topk_with_consistency_check_keeps_ids_only_on_match
     assert logprob_rows == [[]]
     assert metrics["teacher_ids_only_consistency_checked"] is True
     assert metrics["teacher_ids_only_consistency_match"] is True
+def test_fail_fast_teacher_error_matches_http_and_oom_errors():
+    request = httpx.Request("POST", "http://teacher/generate")
+    response = httpx.Response(500, request=request)
 
+    assert is_fail_fast_teacher_error(httpx.ConnectError("connection refused")) is True
+    assert is_fail_fast_teacher_error(httpx.HTTPStatusError("server error", request=request, response=response)) is True
+    assert is_fail_fast_teacher_error(RuntimeError("CUDA out of memory while allocating")) is True
+    assert is_fail_fast_teacher_error(RuntimeError("torch.OutOfMemoryError: CUDA OOM")) is True
+    assert is_fail_fast_teacher_error(TimeoutError("local queue wait timed out")) is False
 
 @pytest.mark.asyncio
 async def test_process_teacher_draft_request_uses_session_replay_when_enabled(monkeypatch):
@@ -721,10 +731,44 @@ async def test_process_teacher_draft_request_updates_error_stats_on_transport_er
     assert stats["verifier_errors_total"] == 1
     assert "ConnectError: teacher refused" in stats["teacher_http_last_error"]
     assert channel.exchanges[0][4]["teacher_http_transport_error"] is True
-
-
 @pytest.mark.asyncio
-async def test_session_replay_topk_opens_first_session_once_across_generate_retry(monkeypatch):
+async def test_process_teacher_draft_request_raises_on_fail_fast_transport_error(monkeypatch):
+    from relax.algorithms.tgsopd import zmq_draft_teacher_verify
+
+    class _Channel:
+        def __init__(self):
+            self.exchanges = []
+
+        def exchange_draft(self, req_id, start_step, topk_rows, logprob_rows, metrics):
+            self.exchanges.append((req_id, start_step, topk_rows, logprob_rows, metrics))
+
+    async def fail_forced_replay_topk(*args, **kwargs):
+        raise httpx.ConnectError("teacher refused")
+
+    monkeypatch.setattr(zmq_draft_teacher_verify, "forced_replay_topk", fail_forced_replay_topk)
+
+    stats = {"teacher_http_transport_errors": 0, "verifier_errors_total": 0}
+    channel = _Channel()
+    with pytest.raises(httpx.ConnectError, match="teacher refused"):
+        await process_teacher_draft_request(
+            ch=channel,
+            client=object(),
+            teacher_url="http://teacher",
+            req_id="req-1",
+            start_step=4,
+            prefix_ids=[1, 2, 3],
+            draft_token_ids=[11, 22],
+            top_k=16,
+            queued_at=0.0,
+            verifier_stats=stats,
+            fail_fast_teacher_errors=True,
+        )
+
+    assert stats["teacher_http_transport_errors"] == 1
+    assert stats["verifier_errors_total"] == 1
+    assert channel.exchanges == []
+
+
     import httpx
     import relax.algorithms.tgsopd.zmq_draft_teacher_verify as module
 

@@ -213,7 +213,8 @@ async def _post_with_timing(client, url, payload, max_retries=MAX_RETRIES, heade
                 response_text = None
 
             logger.info(
-                f"Error: {e}, retrying... (attempt {retry_count}/{max_retries}, url={url}, response={response_text})"
+                f"Error: {type(e).__name__}: {e!s} ({e!r}), retrying... "
+                f"(attempt {retry_count}/{max_retries}, url={url}, response={response_text})"
             )
             if retry_count >= max_retries:
                 logger.info(f"Max retries ({max_retries}) reached, failing... (url={url})")

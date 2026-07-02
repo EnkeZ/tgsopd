@@ -37,12 +37,22 @@ def _shell_function_block(text: str, name: str) -> str:
     return text[start:next_function]
 
 
+def test_runtime_env_forwards_job_level_nccl_overrides():
+    text = RUN_SCRIPT.read_text()
+
+    assert "_relax_runtime_env_forward_overrides()" in text
+    assert '"NCCL_SHM_DISABLE",' in text
+    assert '"NCCL_P2P_DISABLE",' in text
+    assert '"NCCL_IB_DISABLE",' in text
+    assert "_relax_runtime_env_forward_overrides" in text[text.index(': "${RUNTIME_ENV_JSON:=') :]
+
+
 def test_run_script_validates_gpu_topology_before_teacher_launch():
     text = RUN_SCRIPT.read_text()
     helper_index = text.index("_relax_tgsopd_validate_gpu_topology()")
     validate_call = "_relax_tgsopd_validate_gpu_topology || exit 1"
     validate_index = text.index(validate_call)
-    teacher_launch_index = text.index("nohup /usr/bin/python3 -m sglang.launch_server")
+    teacher_launch_index = text.index("nohup /usr/bin/python3 -m relax.algorithms.tgsopd.sglang_teacher_launch")
     validation_block = text[helper_index:validate_index]
 
     assert helper_index < validate_index < teacher_launch_index
@@ -51,6 +61,7 @@ def test_run_script_validates_gpu_topology_before_teacher_launch():
     assert "TEACHER_TP" in validation_block
     assert "NUM_GPUS" in validation_block
     assert "TRAIN_RESOURCE_JSON" in validation_block
+
 
 
 def test_zmq_draft_teacher_verifier_auto_launch_is_gated_to_legacy_draft_verify():
@@ -145,7 +156,16 @@ def test_legacy_zmq_auto_launch_restarts_stale_teacher_server():
 
     assert "teacher SGLang server already running" not in branch
     assert '_relax_cleanup_force_free_teacher_port "${TEACHER_PORT}"' in branch
-    assert "nohup /usr/bin/python3 -m sglang.launch_server" in branch
+    assert "nohup /usr/bin/python3 -m relax.algorithms.tgsopd.sglang_teacher_launch" in branch
+
+
+def test_teacher_launcher_uses_tgsopd_sglang_wrapper_for_ids_only_patch():
+    text = RUN_SCRIPT.read_text()
+    branch = _legacy_teacher_branch(text)
+
+    assert "nohup /usr/bin/python3 -m relax.algorithms.tgsopd.sglang_teacher_launch" in branch
+    assert "--enable-custom-logit-processor" in branch
+    assert "--model-path" in branch
 
 
 def test_zmq_draft_verify_fails_fast_outside_legacy_zmq_mode():
@@ -306,8 +326,6 @@ def test_lifecycle_fast_path_defaults_are_available_for_benchmark():
         'export TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY="${TGSOPD_ZMQ_UPDATE_DESTROY_PROCESS_GROUPS_DELAY:-0}"'
         in lifecycle_defaults
     )
-
-
 def test_native_chunk_paired_fast_profile_uses_colocate_four_gpu_topology():
     text = SMOKE_PRESET.read_text()
     marker = 'elif [ "${_smoke_profile}" = "native-chunk-paired-fast" ]; then'
@@ -320,6 +338,7 @@ def test_native_chunk_paired_fast_profile_uses_colocate_four_gpu_topology():
     assert 'export TEACHER_GPU_ID="${TEACHER_GPU_ID:-3}"' in native
     assert 'export TGSOPD_NO_COLOCATE="${TGSOPD_NO_COLOCATE:-0}"' in native
     assert "relax_tgsopd_apply_native_chunk_paired_fast_defaults" in native
+
 
 
 def test_warn_partial_smoke_env_rejects_smoke_profile_without_smoke():
@@ -735,7 +754,7 @@ def test_teacher_sglang_pythonpath_is_isolated_from_ray_runtime():
     assert '_relax_filter_pythonpath_entry "/workspace/sglang-tgsopd/python"' in pre_source
     assert '_relax_filter_pythonpath_entry "${TEACHER_SGLANG_PYTHONPATH}"' in pre_source
 
-    teacher_marker = "nohup /usr/bin/python3 -m sglang.launch_server"
+    teacher_marker = "nohup /usr/bin/python3 -m relax.algorithms.tgsopd.sglang_teacher_launch"
     teacher_index = text.index(teacher_marker)
     teacher_launch_env = text[max(0, teacher_index - 500) : teacher_index]
     assert (

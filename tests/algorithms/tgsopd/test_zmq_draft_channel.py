@@ -237,8 +237,8 @@ def test_teacher_channel_routes_abort_to_step_keyed_forced_slots():
     assert slot1.event.is_set()
     assert not slot_other.event.is_set()
     assert channel._pending == {("req-2", MSG_FORCED, 1): slot_other}
-    assert channel._decode_forced_reply("req-1", slot0.reply) == (-1, True)
-    assert channel._decode_forced_reply("req-1", slot1.reply) == (-1, True)
+    assert channel._decode_forced_reply("req-1", slot0.reply) == (-1, True, False)
+    assert channel._decode_forced_reply("req-1", slot1.reply) == (-1, True, False)
 
 
 def test_student_channel_submit_draft_sends_without_waiting():

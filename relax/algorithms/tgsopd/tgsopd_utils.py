@@ -13,6 +13,17 @@ logger = logging.getLogger(__name__)
 
 _DEFAULT_STEP_TIMEOUT_MS = 5000
 _ENV_STEP_TIMEOUT_MS = "TGSOPD_STEP_TIMEOUT_MS"
+_ENV_LEGACY_LP_MAX_BLOCK_MS = "TGSOPD_LEGACY_LP_MAX_BLOCK_MS"
+
+
+def _get_positive_env_int(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return int(default)
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return int(default)
 
 
 def get_step_timeout_ms(default: int = _DEFAULT_STEP_TIMEOUT_MS) -> int:
@@ -20,13 +31,23 @@ def get_step_timeout_ms(default: int = _DEFAULT_STEP_TIMEOUT_MS) -> int:
 
     Set via CLI → env in ``apply_tgsopd_server_args``.
     """
-    raw = os.environ.get(_ENV_STEP_TIMEOUT_MS)
-    if raw is None or raw == "":
-        return int(default)
-    try:
-        return max(1, int(raw))
-    except ValueError:
-        return int(default)
+    return _get_positive_env_int(_ENV_STEP_TIMEOUT_MS, default)
+
+
+def get_legacy_lp_step_timeout_ms(default: int = _DEFAULT_STEP_TIMEOUT_MS) -> int:
+    """Per-step timeout for legacy strict LP hot paths.
+
+    Keep the default aligned with the original strict per-token path: use
+    ``TGSOPD_STEP_TIMEOUT_MS`` directly.  ``TGSOPD_LEGACY_LP_MAX_BLOCK_MS`` is
+    only an explicit debug/safety override; setting it by default made train
+    strict runs time out at 5s even when the step timeout was intentionally
+    longer.
+    """
+    step_timeout_ms = get_step_timeout_ms(default)
+    if _ENV_LEGACY_LP_MAX_BLOCK_MS not in os.environ:
+        return step_timeout_ms
+    cap_ms = _get_positive_env_int(_ENV_LEGACY_LP_MAX_BLOCK_MS, step_timeout_ms)
+    return min(step_timeout_ms, cap_ms)
 
 
 def notify_coordinator_eos(endpoint: str, req_id: str, timeout_ms: int = 2000) -> None:

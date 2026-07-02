@@ -46,10 +46,13 @@ from __future__ import annotations
 import asyncio
 import copy
 import logging
+import os
 from typing import Any, Dict, Optional
 
 
 logger = logging.getLogger(__name__)
+
+_STRICT_FANOUT_SEMAPHORES: dict[int, asyncio.Semaphore] = {}
 
 
 def _has_tgsopd_teacher_enabled(args) -> bool:
@@ -60,6 +63,35 @@ def _has_tgsopd_teacher_enabled(args) -> bool:
         return False
     url = getattr(args, "tgsopd_teacher_router_url", None)
     return bool(url)
+
+
+def _strict_fanout_max_concurrency() -> int:
+    """Strict per-token 默认串行化教师 fanout，避免多请求在教师 LP batch 内互等。"""
+    raw = os.environ.get("TGSOPD_STRICT_TEACHER_FANOUT_MAX_CONCURRENCY", "1") or "1"
+    try:
+        value = int(raw)
+    except ValueError:
+        logger.warning(
+            "[TGSOPD][fanout] invalid TGSOPD_STRICT_TEACHER_FANOUT_MAX_CONCURRENCY=%r; using 1",
+            raw,
+        )
+        return 1
+    return max(1, value)
+
+
+def _strict_fanout_semaphore(args) -> Optional[asyncio.Semaphore]:
+    from relax.algorithms.tgsopd.sglang_integration import is_tgsopd_legacy_mode
+
+    if not is_tgsopd_legacy_mode(args):
+        return None
+    max_concurrency = _strict_fanout_max_concurrency()
+    if max_concurrency <= 0:
+        return None
+    sem = _STRICT_FANOUT_SEMAPHORES.get(max_concurrency)
+    if sem is None:
+        sem = asyncio.Semaphore(max_concurrency)
+        _STRICT_FANOUT_SEMAPHORES[max_concurrency] = sem
+    return sem
 
 
 def build_teacher_payload(student_payload: Dict[str, Any], args, sample) -> Dict[str, Any]:
@@ -148,23 +180,45 @@ async def generate_with_teacher_fanout(
 
     学生完成后立即 ``notify_eos``，避免教师 LP 在学生已结束时逐步 30s 超时。
     """
-    teacher_task = asyncio.ensure_future(fanout_teacher_request(args, sample, student_payload, headers))
-    try:
-        student_output = await student_post_coro
-    except Exception:
-        if not teacher_task.done():
-            teacher_task.cancel()
-        raise
+    sem = _strict_fanout_semaphore(args)
+    if sem is None:
+        teacher_task = asyncio.ensure_future(fanout_teacher_request(args, sample, student_payload, headers))
+    else:
+        await sem.acquire()
+        teacher_task = asyncio.ensure_future(fanout_teacher_request(args, sample, student_payload, headers))
+    student_task = asyncio.ensure_future(student_post_coro)
 
     req_id = None
     if hasattr(sample, "metadata") and isinstance(sample.metadata, dict):
         req_id = sample.metadata.get("tgsopd_req_id")
     if not req_id:
         req_id = getattr(sample, "session_id", None)
-    if req_id:
+
+    def notify_finished_once(reason: str) -> None:
+        if not req_id:
+            return
         from relax.algorithms.tgsopd.sglang_integration import notify_tgsopd_student_finished
 
+        logger.warning(f"[TGSOPD][fanout] notify coordinator req={req_id} reason={reason}")
         notify_tgsopd_student_finished(args, str(req_id))
+
+    try:
+        done, _ = await asyncio.wait({student_task, teacher_task}, return_when=asyncio.FIRST_COMPLETED)
+        if teacher_task in done and not student_task.done():
+            # Strict per-token requires both sides to advance step-by-step. If the
+            # teacher request terminates first, it will never publish the next
+            # TOPK, so any pending student step must be aborted promptly instead
+            # of waiting for the full LP timeout.
+            notify_finished_once("teacher_finished_first")
+        student_output = await student_task
+    except Exception:
+        if not teacher_task.done():
+            teacher_task.cancel()
+        if sem is not None:
+            sem.release()
+        raise
+
+    notify_finished_once("student_finished")
 
     drain_s = float(getattr(args, "tgsopd_teacher_drain_timeout_s", 60.0))
     try:
@@ -175,6 +229,9 @@ async def generate_with_teacher_fanout(
         teacher_output = None
     except asyncio.CancelledError:
         teacher_output = None
+    finally:
+        if sem is not None:
+            sem.release()
     return student_output, teacher_output
 
 

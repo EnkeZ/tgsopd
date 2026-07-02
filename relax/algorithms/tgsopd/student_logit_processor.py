@@ -46,7 +46,7 @@ import torch
 from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
 
 from relax.algorithms.tgsopd.tgsopd_utils import (
-    get_step_timeout_ms,
+    get_legacy_lp_step_timeout_ms,
     resolve_eos_token_id,
     resolve_tgsopd_req_id,
 )
@@ -206,7 +206,8 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
             ch = StudentChannel(
                 endpoint,
                 worker_id=worker_id,
-                timeout_ms=get_step_timeout_ms(),
+                timeout_ms=get_legacy_lp_step_timeout_ms(),
+                start_recv_thread=os.environ.get("TGSOPD_STRICT_NO_RECV_THREAD", "0") != "1",
             )
             ch.connect()
             cls._channel = ch
@@ -250,12 +251,17 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
             )
             return logits
 
+        debug_enabled = bool(os.environ.get("TGSOPD_DEBUG"))
         profile_start = time.perf_counter()
         collect_start = profile_start
 
         zmq_items: List[tuple] = []
         zmq_eos_per_row: List[int] = []
         zmq_row_indices: List[int] = []
+        terminal_row_indices: List[int] = []
+        terminal_eos_per_row: List[int] = []
+        terminal_req_ids: List[str] = []
+        terminal_notify_req_ids: List[str] = []
 
         for i, param in enumerate(custom_param_list):
             if param is None:
@@ -265,19 +271,55 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
             req_id = resolve_tgsopd_req_id(param)
             if req_id is None:
                 continue
+            eos = resolve_eos_token_id(param, default=0)
+            if req_id in self.__class__._eos_notified:
+                terminal_row_indices.append(i)
+                terminal_eos_per_row.append(eos)
+                terminal_req_ids.append(req_id)
+                continue
             req = param.get("__req__")
             output_ids = list(req.output_ids) if req is not None else []
+            if output_ids and int(output_ids[-1]) == int(eos):
+                terminal_row_indices.append(i)
+                terminal_eos_per_row.append(eos)
+                terminal_req_ids.append(req_id)
+                terminal_notify_req_ids.append(req_id)
+                continue
             step = len(output_ids)
             last_tok = output_ids[-1] if output_ids else -1
             zmq_items.append((req_id, int(last_tok), int(step)))
-            zmq_eos_per_row.append(resolve_eos_token_id(param))
+            zmq_eos_per_row.append(eos)
             zmq_row_indices.append(i)
 
         collect_ms = (time.perf_counter() - collect_start) * 1000.0
+        if debug_enabled and zmq_items:
+            logger.warning(
+                "[TGSOPD][student-lp][debug] send rows=%s items=%s terminal=%s",
+                len(zmq_items),
+                [(str(req_id), int(step)) for req_id, _, step in zmq_items],
+                terminal_req_ids,
+            )
         zmq_wait_ms = 0.0
         zmq_mask_ms = 0.0
 
         if not zmq_items:
+            if terminal_row_indices:
+                if terminal_notify_req_ids:
+                    ch = self._get_channel()
+                    for req_id in terminal_notify_req_ids:
+                        self._mark_eos_once(ch, req_id)
+                for row, eos in zip(terminal_row_indices, terminal_eos_per_row):
+                    self._force_eos(logits, row, eos)
+                self.__class__._record_profile(
+                    bs=bs,
+                    zmq_rows=0,
+                    collect_ms=collect_ms,
+                    zmq_wait_ms=0.0,
+                    zmq_mask_ms=0.0,
+                    total_ms=(time.perf_counter() - profile_start) * 1000.0,
+                    step_outcomes=[(0, "terminal", 0.0) for _ in terminal_row_indices],
+                )
+                return logits
             if not self.__class__._warned_skip_no_req_id and any(p is not None for p in custom_param_list):
                 self.__class__._warned_skip_no_req_id = True
                 logger.warning(
@@ -296,38 +338,31 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
             return logits
 
         ch = self._get_channel()
+        for req_id in terminal_notify_req_ids:
+            self._mark_eos_once(ch, req_id)
 
+        zmq_wait_start = time.perf_counter()
         try:
-            zmq_wait_start = time.perf_counter()
             payloads = ch.batch_exchange(zmq_items)
             zmq_wait_ms = (time.perf_counter() - zmq_wait_start) * 1000.0
-        except TimeoutError as e:
+            if debug_enabled:
+                logger.warning(
+                    "[TGSOPD][student-lp][debug] recv rows=%s items=%s wait_ms=%.3f outcomes=%s",
+                    len(zmq_items),
+                    [(str(req_id), int(step)) for req_id, _, step in zmq_items],
+                    zmq_wait_ms,
+                    ["topk" if payload.top_k_ids else "abort" for payload in payloads],
+                )
+        except Exception as e:  # noqa: BLE001
             wait_ms = (time.perf_counter() - zmq_wait_start) * 1000.0
             logger.warning(
-                "[TGSOPD][student-lp] batch_exchange timeout after %.3fms rows=%s steps=%s; "
-                "forcing EOS and notifying coordinator once: %s",
+                "[TGSOPD][student-lp] batch_exchange channel error after %.3fms rows=%s steps=%s; "
+                "forcing EOS for this LP batch because channel failed: %s",
                 wait_ms,
                 len(zmq_items),
                 sorted({step for _, _, step in zmq_items}),
                 e,
             )
-            for req_id, _, _ in zmq_items:
-                self._mark_eos_once(ch, req_id)
-            for i, eos in zip(zmq_row_indices, zmq_eos_per_row):
-                self._force_eos(logits, i, eos)
-            self.__class__._record_profile(
-                bs=bs,
-                zmq_rows=len(zmq_items),
-                collect_ms=collect_ms,
-                zmq_wait_ms=wait_ms,
-                zmq_mask_ms=0.0,
-                total_ms=(time.perf_counter() - profile_start) * 1000.0,
-                step_outcomes=[(step, "timeout", wait_ms) for _, _, step in zmq_items],
-            )
-            return logits
-        except Exception as e:  # noqa: BLE001
-            wait_ms = (time.perf_counter() - zmq_wait_start) * 1000.0
-            logger.warning(f"[TGSOPD][student-lp] batch_exchange error after {wait_ms:.3f}ms: {e}")
             for req_id, _, _ in zmq_items:
                 self._mark_eos_once(ch, req_id)
             for i, eos in zip(zmq_row_indices, zmq_eos_per_row):
@@ -345,15 +380,17 @@ class TGSOPDStudentLogitProcessor(CustomLogitProcessor):
 
         # 3. 对每行 mask logits 到 top-K 内
         zmq_mask_start = time.perf_counter()
+        for row, eos in zip(terminal_row_indices, terminal_eos_per_row):
+            self._force_eos(logits, row, eos)
         req_ids_in_batch = [req_id for req_id, _, _ in zmq_items]
-        step_outcomes = []
+        step_outcomes = [(0, "terminal", 0.0) for _ in terminal_row_indices]
         for row, payload, eos, req_id, (_, _, step) in zip(
             zmq_row_indices, payloads, zmq_eos_per_row, req_ids_in_batch, zmq_items
         ):
             if not payload.top_k_ids:
                 self._mark_eos_once(ch, req_id)
                 self._force_eos(logits, row, eos)
-                step_outcomes.append((step, "abort", zmq_wait_ms))
+                step_outcomes.append((step, "timeout" if getattr(payload, "is_timeout", False) else "abort", zmq_wait_ms))
                 continue
             self._mask_to_topk(logits, row, payload.top_k_ids, eos)
             step_outcomes.append((step, "normal", zmq_wait_ms))

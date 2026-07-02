@@ -143,6 +143,7 @@ class _ReqState:
     teacher_waiting: Optional[_TeacherWaitingForced] = None
     teacher_topk: Optional[_TeacherPublishedTopK] = None
     student_topk_replies: Dict[int, _TeacherPublishedTopK] = field(default_factory=dict)
+    teacher_forced_replies: Dict[int, int] = field(default_factory=dict)
     pending_student_drafts: Dict[int, _StudentDraftPending] = field(default_factory=dict)
     inflight_student_drafts: Dict[int, _StudentDraftPending] = field(default_factory=dict)
     pending_teacher_drafts: Dict[int, _TeacherDraftPending] = field(default_factory=dict)
@@ -319,6 +320,27 @@ class TGSOPDCoordinator:
     # ------------------------------------------------------------------
     # 消息处理
     # ------------------------------------------------------------------
+    def _debug_state(self, req_id: str, state: _ReqState, event: str, step: int) -> None:
+        if not os.environ.get("TGSOPD_DEBUG"):
+            return
+        ps_step = None if state.pending_student is None else state.pending_student.step
+        tw_step = None if state.teacher_waiting is None else state.teacher_waiting.step
+        tp_step = None if state.teacher_topk is None else state.teacher_topk.step
+        logger.warning(
+            "[TGSOPD][coord][debug] event=%s req=%s step=%s ps=%s tw=%s tp=%s "
+            "student_eos=%s teacher_closed=%s cached_topk=%s cached_forced=%s",
+            event,
+            req_id,
+            step,
+            ps_step,
+            tw_step,
+            tp_step,
+            state.student_eos,
+            state.teacher_closed,
+            sorted(state.student_topk_replies.keys())[-3:],
+            sorted(state.teacher_forced_replies.keys())[-3:],
+        )
+
     def _handle_student(self, identity: bytes, msg: dict):
         """学生发来了 step=k 的请求：
 
@@ -341,6 +363,7 @@ class TGSOPDCoordinator:
             return
         state = self._reqs[req_id]
         state.last_activity = time.time()
+        self._debug_state(req_id, state, "student_recv", step)
 
         # 教师已经被 abort，或学生侧 request 已经结束？
         if state.student_eos or state.teacher_closed:
@@ -354,6 +377,7 @@ class TGSOPDCoordinator:
         if tw is not None and tw.step == step - 1:
             self._record_wait("teacher_wait_student_next", tw.step, tw.created_at, "normal")
             self._send(tw.identity, encode_forced_reply(req_id, last_tok, tw.step))
+            state.teacher_forced_replies[tw.step] = last_tok
             state.teacher_waiting = None
 
         # 2) 教师 step=k 的 top-k 是否已经发布？
@@ -370,9 +394,12 @@ class TGSOPDCoordinator:
             self._send(identity, encode_topk_reply(req_id, cached.top_k_ids, cached.top_k_log_probs, step))
             return
 
-        # 教师还没到达 step=k，挂起学生。若同 step 学生请求重复到达，仅刷新 identity/last_tok，
-        # 避免多个相同 step 的等待状态互相覆盖出不可解释的超时。
-        state.pending_student = _StudentPending(identity=identity, step=step, last_tok=last_tok)
+        # 教师还没到达 step=k，挂起学生。若同 step 学生请求重复到达，仅刷新 identity/last_tok；
+        # 若旧 step 迟到/重发，不允许它把较新的 pending_student 回退，否则 teacher step=k
+        # 和 student step=k+1 可能互相等待直到 timeout。
+        ps = state.pending_student
+        if ps is None or step >= ps.step:
+            state.pending_student = _StudentPending(identity=identity, step=step, last_tok=last_tok)
 
     def _handle_teacher(self, identity: bytes, msg: dict):
         """教师发来了 step=k 的请求：
@@ -398,6 +425,7 @@ class TGSOPDCoordinator:
         state = self._reqs[req_id]
         state.last_activity = time.time()
         self._terminal_reqs.discard(req_id)
+        self._debug_state(req_id, state, "teacher_recv", step)
 
         # 学生已 EOS → 教师该停了
         if state.student_eos:
@@ -427,7 +455,19 @@ class TGSOPDCoordinator:
             # 教师 step=k+1 的 top-k，那个还没到。所以无需缓存任何 top-k。
             return
 
-        # 3) 学生还没到 → 缓存 top-k + 标记教师等 forced
+        # 3) 学生还没到 → 缓存 top-k + 标记教师等 forced。
+        # 迟到/重复旧 teacher step 不能覆盖较新的 teacher_waiting/teacher_topk，否则 strict
+        # pipeline 会从 step=N 回退到 step=N-1，造成双方等待不同 step 并触发长超时。
+        cached_forced = state.teacher_forced_replies.get(step)
+        if cached_forced is not None:
+            self._send(identity, encode_forced_reply(req_id, cached_forced, step))
+            return
+        tw = state.teacher_waiting
+        if tw is not None and step < tw.step:
+            return
+        tp = state.teacher_topk
+        if tp is not None and step < tp.step:
+            return
         state.teacher_topk = _TeacherPublishedTopK(step=step, top_k_ids=top_k_ids, top_k_log_probs=top_k_log_probs)
         state.teacher_waiting = _TeacherWaitingForced(identity=identity, step=step)
 
@@ -561,6 +601,7 @@ class TGSOPDCoordinator:
             return
         state.student_eos = True
         state.last_activity = time.time()
+        self._debug_state(req_id, state, "eos_recv", -1)
         if state.pending_student is not None:
             self._record_wait(
                 "student_wait_teacher_topk", state.pending_student.step, state.pending_student.created_at, "eos_abort"

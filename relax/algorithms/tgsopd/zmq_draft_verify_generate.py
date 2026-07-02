@@ -830,7 +830,7 @@ def resolve_tail_aware_scheduler_decision(
             {
                 "tail_policy": "good_accept_fast",
                 "draft_len": boosted_len,
-                "prefetch_allowed": True,
+                "prefetch_allowed": prefetch_allowed,
                 "tail_draft_len_boosted": boosted_len > int(next_draft_len),
                 "tail_fast_prefetch": True,
                 "tail_good_accept": True,
@@ -843,7 +843,7 @@ def resolve_tail_aware_scheduler_decision(
             {
                 "tail_policy": "red_small_prefetch",
                 "draft_len": min(int(next_draft_len), small_prefetch),
-                "prefetch_allowed": True,
+                "prefetch_allowed": prefetch_allowed,
                 "tail_small_prefetch": True,
                 "tail_recovery_limited": True,
             }
@@ -855,7 +855,7 @@ def resolve_tail_aware_scheduler_decision(
             {
                 "tail_policy": "yellow_medium_prefetch",
                 "draft_len": min(int(next_draft_len), medium_prefetch),
-                "prefetch_allowed": True,
+                "prefetch_allowed": prefetch_allowed,
                 "tail_medium_prefetch": True,
             }
         )
@@ -864,7 +864,7 @@ def resolve_tail_aware_scheduler_decision(
     result.update(
         {
             "tail_policy": "tail_fast_prefetch",
-            "prefetch_allowed": True,
+            "prefetch_allowed": prefetch_allowed,
             "tail_fast_prefetch": True,
         }
     )

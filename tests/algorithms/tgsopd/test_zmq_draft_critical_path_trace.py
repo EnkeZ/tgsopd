@@ -275,7 +275,7 @@ def test_classify_tail_state_disabled_is_none():
     assert state["tail_reason"] == "disabled"
 
 
-def test_tail_aware_good_accept_boosts_draft_cap_and_allows_prefetch():
+def test_tail_aware_good_accept_boosts_draft_cap_and_allows_prefetch_when_base_prefetch_is_enabled():
     decision = tgsopd_gen.resolve_tail_aware_scheduler_decision(
         args=_tail_args(),
         tail_state={"tail_aware_enabled": True, "tail_level": "tail", "tail_reason": "chunks_tail"},
@@ -291,7 +291,23 @@ def test_tail_aware_good_accept_boosts_draft_cap_and_allows_prefetch():
     assert decision["tail_draft_len_boosted"] is True
 
 
-def test_tail_aware_red_tail_uses_small_prefetch_cap():
+def test_tail_aware_good_accept_respects_disabled_base_prefetch():
+    decision = tgsopd_gen.resolve_tail_aware_scheduler_decision(
+        args=_tail_args(),
+        tail_state={"tail_aware_enabled": True, "tail_level": "tail", "tail_reason": "chunks_tail"},
+        risk_decision={"risk_level": "green", "prefetch_allowed": False, "draft_cap": None},
+        next_draft_len=32,
+        recent_accept_ratio=0.95,
+        recent_recovery_chunks=0,
+    )
+
+    assert decision["tail_policy"] == "good_accept_fast"
+    assert decision["draft_len"] == 64
+    assert decision["prefetch_allowed"] is False
+    assert decision["tail_draft_len_boosted"] is True
+
+
+def test_tail_aware_red_tail_uses_small_draft_cap_without_enabling_disabled_prefetch():
     decision = tgsopd_gen.resolve_tail_aware_scheduler_decision(
         args=_tail_args(),
         tail_state={"tail_aware_enabled": True, "tail_level": "tail", "tail_reason": "chunks_tail"},
@@ -303,15 +319,15 @@ def test_tail_aware_red_tail_uses_small_prefetch_cap():
 
     assert decision["tail_policy"] == "red_small_prefetch"
     assert decision["draft_len"] == 12
-    assert decision["prefetch_allowed"] is True
+    assert decision["prefetch_allowed"] is False
     assert decision["tail_small_prefetch"] is True
 
 
-def test_tail_aware_watch_yellow_uses_medium_prefetch_cap():
+def test_tail_aware_watch_yellow_uses_medium_draft_cap_and_preserves_prefetch_decision():
     decision = tgsopd_gen.resolve_tail_aware_scheduler_decision(
         args=_tail_args(),
         tail_state={"tail_aware_enabled": True, "tail_level": "watch", "tail_reason": "chunks_watch"},
-        risk_decision={"risk_level": "yellow", "prefetch_allowed": True, "draft_cap": 24},
+        risk_decision={"risk_level": "yellow", "prefetch_allowed": False, "draft_cap": 24},
         next_draft_len=48,
         recent_accept_ratio=0.75,
         recent_recovery_chunks=0,
@@ -319,7 +335,7 @@ def test_tail_aware_watch_yellow_uses_medium_prefetch_cap():
 
     assert decision["tail_policy"] == "yellow_medium_prefetch"
     assert decision["draft_len"] == 32
-    assert decision["prefetch_allowed"] is True
+    assert decision["prefetch_allowed"] is False
     assert decision["tail_medium_prefetch"] is True
 
 

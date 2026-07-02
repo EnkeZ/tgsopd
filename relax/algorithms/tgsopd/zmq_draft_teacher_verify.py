@@ -575,6 +575,20 @@ def update_verifier_error_stats(stats: dict[str, Any] | None, exc: Exception) ->
         stats["teacher_http_last_error"] = last_error[:300]
 
 
+def is_fail_fast_teacher_error(exc: Exception) -> bool:
+    if isinstance(exc, (httpx.TransportError, httpx.HTTPStatusError)):
+        return True
+    error_text = f"{type(exc).__name__}: {exc}".lower()
+    oom_keywords = (
+        "out of memory",
+        "cuda oom",
+        "cuda out of memory",
+        "outofmemoryerror",
+        "runtimeerror: cuda",
+    )
+    return any(keyword in error_text for keyword in oom_keywords)
+
+
 async def process_teacher_draft_request(
     ch: Any,
     client: httpx.AsyncClient,
@@ -591,6 +605,7 @@ async def process_teacher_draft_request(
     teacher_session_state: dict[str, Any] | None = None,
     teacher_session_mode: str = "off",
     verifier_stats: dict[str, Any] | None = None,
+    fail_fast_teacher_errors: bool = False,
 ) -> None:
     verifier_start = time.perf_counter()
     verifier_queue_ms = (verifier_start - queued_at) * 1000.0
@@ -657,6 +672,13 @@ async def process_teacher_draft_request(
             )
     except Exception as exc:
         update_verifier_error_stats(verifier_stats, exc)
+        if fail_fast_teacher_errors and is_fail_fast_teacher_error(exc):
+            print(
+                f"[TGSOPD][zmq-draft-teacher] event=fatal_teacher_error req={req_id} "
+                f"error={type(exc).__name__}: {str(exc)[:300]}",
+                flush=True,
+            )
+            raise
         topk_rows = []
         logprob_rows = []
         metrics = {"verifier_error": f"{type(exc).__name__}: {exc}"}
@@ -704,6 +726,7 @@ def main() -> None:
     parser.add_argument("--ids-only-consistency-check", action="store_true")
     parser.add_argument("--teacher-session-mode", choices=("off", "sglang-native"), default="off")
     parser.add_argument("--health-log-interval-s", type=float, default=30.0)
+    parser.add_argument("--fail-fast-teacher-errors", action="store_true")
     args = parser.parse_args()
 
     async def _loop() -> None:
@@ -838,6 +861,7 @@ def main() -> None:
                             teacher_session_state=teacher_session_state,
                             teacher_session_mode=args.teacher_session_mode,
                             verifier_stats=verifier_stats,
+                            fail_fast_teacher_errors=args.fail_fast_teacher_errors,
                         )
                     finally:
                         verifier_stats["inflight"] = max(0, int(verifier_stats.get("inflight", 0) or 0) - 1)

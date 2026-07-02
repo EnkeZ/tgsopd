@@ -45,7 +45,7 @@ import torch
 from sglang.srt.sampling.custom_logit_processor import CustomLogitProcessor
 
 from relax.algorithms.tgsopd.tgsopd_utils import (
-    get_step_timeout_ms,
+    get_legacy_lp_step_timeout_ms,
     resolve_eos_token_id,
     resolve_tgsopd_req_id,
 )
@@ -101,6 +101,7 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
     _profile_exchange_ms = 0.0
     _profile_force_ms = 0.0
     _profile_buckets: Dict[Tuple[str, int], Dict[str, float]] = {}
+    _strict_req_steps: Dict[str, int] = {}
 
     @classmethod
     def _profile_interval(cls) -> int:
@@ -171,6 +172,22 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
                 logger.warning("[TGSOPD][teacher-lp][profile-bucket] top_steps=[%s]", top)
 
     @classmethod
+    def _resolve_strict_step(cls, req_id: str, output_len: int) -> int:
+        last_step = cls._strict_req_steps.get(req_id)
+        if last_step is None:
+            step = output_len
+        elif output_len <= last_step:
+            step = output_len
+        else:
+            step = min(output_len, last_step + 1)
+        cls._strict_req_steps[req_id] = step
+        return step
+
+    @classmethod
+    def _forget_strict_step(cls, req_id: str) -> None:
+        cls._strict_req_steps.pop(req_id, None)
+
+    @classmethod
     def _get_channel(cls):
         if cls._channel is not None:
             return cls._channel
@@ -190,7 +207,8 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
             ch = TeacherChannel(
                 endpoint,
                 worker_id=worker_id,
-                timeout_ms=get_step_timeout_ms(),
+                timeout_ms=get_legacy_lp_step_timeout_ms(),
+                start_recv_thread=os.environ.get("TGSOPD_STRICT_NO_RECV_THREAD", "0") != "1",
             )
             ch.connect()
             cls._channel = ch
@@ -225,6 +243,7 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
             )
             return logits
 
+        debug_enabled = bool(os.environ.get("TGSOPD_DEBUG"))
         profile_start = time.perf_counter()
         ch = self._get_channel()
 
@@ -244,7 +263,8 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
             if req_id is None:
                 continue
             req = param.get("__req__")
-            step = len(req.output_ids) if req is not None else 0
+            output_len = len(req.output_ids) if req is not None else 0
+            step = self.__class__._resolve_strict_step(req_id, output_len)
 
             K = int(param.get("tgsopd_top_k", _DEFAULT_TOP_K))
             K = min(K, vocab_size)
@@ -262,10 +282,16 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
                     int(step),
                 )
             )
-            eos_per_row.append(resolve_eos_token_id(param))
+            eos_per_row.append(resolve_eos_token_id(param, default=0))
             row_indices.append(i)
 
         topk_ms = (time.perf_counter() - topk_start) * 1000.0
+        if debug_enabled and items:
+            logger.warning(
+                "[TGSOPD][teacher-lp][debug] send rows=%s items=%s",
+                len(items),
+                [(str(req_id), int(step)) for req_id, _, _, step in items],
+            )
         exchange_ms = 0.0
         force_ms = 0.0
 
@@ -282,37 +308,30 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
             return logits
 
         # 2. 一次性批量 RPC
+        exchange_start = time.perf_counter()
         try:
-            exchange_start = time.perf_counter()
             replies = ch.batch_exchange(items)
             exchange_ms = (time.perf_counter() - exchange_start) * 1000.0
-        except TimeoutError as e:
+            if debug_enabled:
+                logger.warning(
+                    "[TGSOPD][teacher-lp][debug] recv rows=%s items=%s exchange_ms=%.3f outcomes=%s",
+                    len(items),
+                    [(str(req_id), int(step)) for req_id, _, _, step in items],
+                    exchange_ms,
+                    ["abort" if getattr(reply, "is_abort", False) or (not hasattr(reply, "is_abort") and len(reply) >= 2 and reply[1]) else "forced" for reply in replies],
+                )
+        except Exception as e:  # noqa: BLE001
             exchange_ms = (time.perf_counter() - exchange_start) * 1000.0
             logger.warning(
-                "[TGSOPD][teacher-lp] batch_exchange timeout after %.3fms rows=%s steps=%s; "
-                "teacher exchange includes waiting for student next-step forced token; forcing EOS: %s",
+                "[TGSOPD][teacher-lp] batch_exchange channel error after %.3fms rows=%s steps=%s; "
+                "teacher exchange includes waiting for student next-step forced token; forcing EOS for this LP batch: %s",
                 exchange_ms,
                 len(items),
                 sorted({step for _, _, _, step in items}),
                 e,
             )
-            for i, eos in zip(row_indices, eos_per_row):
-                self._force_eos(logits, i, eos)
-            self.__class__._record_profile(
-                bs=bs,
-                rows=len(items),
-                vocab_size=vocab_size,
-                topk_ms=topk_ms,
-                exchange_ms=exchange_ms,
-                force_ms=0.0,
-                total_ms=(time.perf_counter() - profile_start) * 1000.0,
-                step_outcomes=[(step, "timeout", exchange_ms) for _, _, _, step in items],
-            )
-            return logits
-        except Exception as e:  # noqa: BLE001
-            exchange_ms = (time.perf_counter() - exchange_start) * 1000.0
-            logger.warning(f"[TGSOPD][teacher-lp] batch_exchange error after {exchange_ms:.3f}ms: {e}")
-            for i, eos in zip(row_indices, eos_per_row):
+            for i, eos, (req_id, _, _, _) in zip(row_indices, eos_per_row, items):
+                self.__class__._forget_strict_step(req_id)
                 self._force_eos(logits, i, eos)
             self.__class__._record_profile(
                 bs=bs,
@@ -329,10 +348,20 @@ class TGSOPDTeacherLogitProcessor(CustomLogitProcessor):
         # 3. 对每行替换 logits
         force_start = time.perf_counter()
         step_outcomes = []
-        for row, (forced_tok, is_abort), eos, (_, _, _, step) in zip(row_indices, replies, eos_per_row, items):
+        for row, reply, eos, (req_id, _, _, step) in zip(row_indices, replies, eos_per_row, items):
+            if hasattr(reply, "forced_tok"):
+                forced_tok = reply.forced_tok
+                is_abort = reply.is_abort
+                is_timeout = getattr(reply, "is_timeout", False)
+            elif len(reply) == 2:
+                forced_tok, is_abort = reply
+                is_timeout = False
+            else:
+                forced_tok, is_abort, is_timeout = reply
             if is_abort:
+                self.__class__._forget_strict_step(req_id)
                 self._force_eos(logits, row, eos)
-                step_outcomes.append((step, "abort", exchange_ms))
+                step_outcomes.append((step, "timeout" if is_timeout else "abort", exchange_ms))
                 continue
             self._force_single(logits, row, forced_tok, eos)
             step_outcomes.append((step, "normal", exchange_ms))
