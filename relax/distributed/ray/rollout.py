@@ -3664,6 +3664,7 @@ def compute_metrics_from_samples(args, samples):
     log_dict |= _compute_zero_std_metrics(args, samples)
     log_dict |= _compute_spec_metrics(args, samples)
     log_dict |= _compute_prefix_cache_metrics(args, samples)
+    log_dict |= _compute_tgsopd_zmq_draft_metrics(samples)
     log_dict |= _compute_reward_cat_metrics(args, samples)
     log_dict["repetition_frac"] = np.mean([int(has_repetition(s.response)) for s in samples]).item()
     log_dict["truncated_ratio"] = np.mean([int(s.status == Sample.Status.TRUNCATED) for s in samples]).item()
@@ -3741,6 +3742,44 @@ def _compute_prefix_cache_metrics(args, all_samples: list[Sample]):
 
     metrics["prefix_cache_hit_rate"] = total_cached_tokens / total_prompt_tokens if total_prompt_tokens > 0 else 0.0
     metrics["avg_cached_tokens_per_sample"] = total_cached_tokens / num_samples
+    return metrics
+
+
+def _compute_tgsopd_zmq_draft_metrics(all_samples: list[Sample]):
+    draft_stats = [
+        sample.metadata.get("tgsopd_zmq_draft_verify")
+        for sample in all_samples
+        if isinstance(sample.metadata.get("tgsopd_zmq_draft_verify"), dict)
+    ]
+    if not draft_stats:
+        return {}
+
+    metrics = {"tgsopd_zmq_draft/sample_count": len(draft_stats)}
+
+    def _numeric_values(key: str):
+        return [float(stats[key]) for stats in draft_stats if isinstance(stats.get(key), (int, float))]
+
+    for key in (
+        "acceptance_ratio",
+        "rejected_ratio",
+        "avg_accept_len",
+        "accepted_tokens_per_student_http_call",
+        "recovery_chunks",
+        "full_accept_chunks",
+    ):
+        values = _numeric_values(key)
+        if values:
+            metrics[f"tgsopd_zmq_draft/{key}/mean"] = np.mean(values).item()
+
+    acceptance_ratios = _numeric_values("acceptance_ratio")
+    if acceptance_ratios:
+        metrics["tgsopd_zmq_draft/acceptance_ratio/min"] = np.min(acceptance_ratios).item()
+        metrics["tgsopd_zmq_draft/acceptance_ratio/max"] = np.max(acceptance_ratios).item()
+
+    missed_chunks = _numeric_values("teacher_ids_only_missed_chunks")
+    if missed_chunks:
+        metrics["tgsopd_zmq_draft/teacher_ids_only_missed_chunks/sum"] = np.sum(missed_chunks).item()
+
     return metrics
 
 

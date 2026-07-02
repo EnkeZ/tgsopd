@@ -93,8 +93,14 @@ def extract_topk_rows_from_teacher_response(
         ids: list[int] = []
         logps: list[float] = []
         for item in pos_data[:top_k]:
-            logps.append(float(item[0]))
-            ids.append(int(item[1]))
+            if isinstance(item, dict):
+                token_id = item.get("token_id", item.get("id"))
+                logprob = item.get("logprob", item.get("log_prob", 0.0))
+            else:
+                logprob = item[0]
+                token_id = item[1]
+            logps.append(float(logprob))
+            ids.append(int(token_id))
         topk_rows.append(ids)
         logprob_rows.append(logps)
     return topk_rows, logprob_rows

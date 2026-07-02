@@ -46,12 +46,16 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     build_student_draft_headers,
     build_student_draft_payload,
     build_student_draft_rid,
+    build_student_recovery_payload,
+    build_teacher_topk_rank_diagnostic_message,
     compute_accept_prefix_len,
     compute_cost_aware_draft_signals,
     compute_latency_aware_draft_signals,
+    compute_teacher_topk_ranks,
     estimate_draft_risk,
     extract_candidate_logprobs,
     extract_sglang_cache_metrics,
+    extract_single_output_token,
     extract_student_token_logprobs,
     finalize_zmq_draft_stats,
     format_tgsopd_attribution_log_fields,
@@ -59,6 +63,7 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
     init_risk_scheduler_stats,
     init_zmq_draft_stats,
     is_student_draft_direct_worker_enabled,
+    maybe_log_student_recovery_diagnostic,
     record_adaptive_draft_state,
     record_student_http_timing,
     record_student_request_metadata,
@@ -90,7 +95,43 @@ from relax.algorithms.tgsopd.zmq_draft_verify_generate import (
 from relax.utils.types import Sample
 
 
-def test_student_draft_message_round_trips():
+def test_compute_teacher_topk_ranks_marks_misses_and_zero_based_ranks():
+    ranks = compute_teacher_topk_ranks([11, 22, 33], [[9, 11], [22, 23], [44, 45]])
+
+    assert ranks == [1, 0, -1]
+
+
+def test_build_teacher_topk_rank_diagnostic_message_reports_rank_context():
+    message = build_teacher_topk_rank_diagnostic_message(
+        req_id="req-1",
+        start_step=7,
+        prefix_len=10,
+        draft_token_ids=[11, 22, 33],
+        topk_rows=[[9, 11], [22, 23], [44, 45]],
+        accept_len=2,
+        effective_accept_len=2,
+        ids_only_field="input_top_logprobs_token_ids",
+        max_positions=2,
+    )
+
+    assert "[TGSOPD][zmq-draft-topk-rank]" in message
+    assert "req=req-1" in message
+    assert "start_step=7" in message
+    assert "prefix_len=10" in message
+    assert "draft_len=3" in message
+    assert "accept_len=2" in message
+    assert "effective_accept_len=2" in message
+    assert "ids_only_field=input_top_logprobs_token_ids" in message
+    assert "first_mismatch_offset=2" in message
+    assert "first_mismatch_global_step=9" in message
+    assert "student_rejected_token=33" in message
+    assert "discarded_after_mismatch=0" in message
+    assert "draft_tokens=[11, 22]" in message
+    assert "ranks=[1, 0]" in message
+    assert "first_topk=[[9, 11]]" in message
+    assert "mismatch_topk=[44, 45]" in message
+
+
     msg = decode_msg(encode_student_draft("req-1", start_step=7, draft_token_ids=[11, 22, 33]))
 
     assert msg == {"t": MSG_STUDENT_DRAFT, "r": "req-1", "s": 7, "d": [11, 22, 33]}
@@ -2186,12 +2227,78 @@ def test_compute_accept_prefix_len_accepts_full_draft():
     assert compute_accept_prefix_len([11, 22], [[11, 12], [22, 23]]) == 2
 
 
-def test_select_recovery_token_uses_teacher_topk_without_student_lp_zmq_exchange():
+def test_maybe_log_student_recovery_diagnostic_reports_recovery_source(monkeypatch):
+    stats = init_zmq_draft_stats(draft_len=12)
+    messages = []
+    monkeypatch.setenv("TGSOPD_ZMQ_DRAFT_TOPK_RANK_DEBUG", "1")
+    monkeypatch.setenv("TGSOPD_ZMQ_DRAFT_TOPK_RANK_DEBUG_LIMIT", "1")
+    monkeypatch.setattr(
+        zmq_draft_verify_generate.logger,
+        "info",
+        lambda message, *args: messages.append(message % args if args else message),
+    )
+
+    maybe_log_student_recovery_diagnostic(
+        stats,
+        req_id="req-1",
+        start_step=32,
+        accept_len=7,
+        recovery_topk=[2055, 99],
+        recovery_token=2055,
+        recovery_source="student_constrained_sample",
+    )
+
+    assert len(messages) == 1
+    message = messages[0]
+    assert "[TGSOPD][zmq-draft-recovery]" in message
+    assert "req=req-1" in message
+    assert "mismatch_offset=7" in message
+    assert "mismatch_global_step=39" in message
+    assert "recovery_source=student_constrained_sample" in message
+    assert "recovery_token=2055" in message
+    assert "recovery_rank=0" in message
+    assert "recovery_topk=[2055, 99]" in message
+    assert stats["teacher_topk_rank_debug_logged"] == 1
+
+
+def test_select_recovery_token_falls_back_to_teacher_top1_only_when_student_recovery_is_unavailable():
     assert select_recovery_token([99, 12, 13], eos_token_id=151643) == 99
 
 
 def test_select_recovery_token_falls_back_to_eos_for_empty_teacher_topk():
     assert select_recovery_token([], eos_token_id=151643) == 151643
+
+
+def test_build_student_recovery_payload_masks_to_teacher_topk_for_student_sampling():
+    payload = build_student_recovery_payload(
+        prefix_ids=[1, 2, 3],
+        sampling_params={"temperature": 0.7, "top_p": 0.95, "top_k": 20},
+        req_id="req-1",
+        recovery_topk=[99, 12, 13],
+        eos_token_id=151643,
+    )
+
+    assert payload["input_ids"] == [1, 2, 3]
+    assert payload["sampling_params"]["max_new_tokens"] == 1
+    assert payload["sampling_params"]["top_k"] == -1
+    assert payload["sampling_params"]["temperature"] == 0.7
+    assert payload["sampling_params"]["top_p"] == 0.95
+    assert payload["sampling_params"]["custom_params"]["tgsopd_req_id"] == "req-1"
+    assert payload["sampling_params"]["custom_params"]["tgsopd_allowed_token_ids"] == [99, 12, 13]
+    assert payload["sampling_params"]["custom_params"]["eos_token_id"] == 151643
+    assert payload["return_logprob"] is True
+    assert isinstance(payload["custom_logit_processor"], str)
+    assert len(payload["custom_logit_processor"]) > 0
+    assert "rid" in payload
+
+
+def test_extract_single_output_token_returns_student_sampled_recovery_token_and_logprob():
+    response = {"output_ids": [12], "meta_info": {"output_token_logprobs": [[-0.25, 12]]}}
+
+    token_id, logprob = extract_single_output_token(response)
+
+    assert token_id == 12
+    assert logprob == pytest.approx(-0.25)
 
 
 def test_record_zmq_draft_chunk_tracks_acceptance_and_recovery():
@@ -2208,6 +2315,37 @@ def test_record_zmq_draft_chunk_tracks_acceptance_and_recovery():
     assert stats["full_accept_chunks"] == 1
     assert stats["acceptance_ratio"] == 9 / 16
     assert stats["avg_accept_len"] == 4.5
+
+
+def test_record_zmq_draft_chunk_counts_effective_eos_acceptance():
+    stats = init_zmq_draft_stats(draft_len=12)
+
+    record_zmq_draft_chunk(stats, drafted=4, accepted=4, recovered=False, effective_accepted=2, eos_after_accept=True)
+
+    assert stats["chunks"] == 1
+    assert stats["drafted_tokens"] == 4
+    assert stats["accepted_tokens"] == 2
+    assert stats["rejected_tokens"] == 2
+    assert stats["full_accept_chunks"] == 0
+    assert stats["acceptance_ratio"] == pytest.approx(0.5)
+    assert stats["avg_accept_len"] == pytest.approx(2.0)
+    assert stats["pipeline_eos_after_accept_chunks"] == 1
+
+
+def test_finalize_zmq_draft_stats_recomputes_acceptance_ratios_after_late_draft_updates():
+    stats = init_zmq_draft_stats(draft_len=12)
+    record_zmq_draft_chunk(stats, drafted=8, accepted=8, recovered=False)
+    stats["outer_student_http_calls"] += 1
+    stats["drafted_tokens"] += 4
+    stats["rejected_tokens"] += 4
+
+    finalize_zmq_draft_stats(stats)
+
+    assert stats["acceptance_ratio"] == pytest.approx(8 / 12)
+    assert stats["rejected_ratio"] == pytest.approx(4 / 12)
+    assert stats["avg_accept_len"] == pytest.approx(8.0)
+    assert stats["avg_draft_len"] == pytest.approx(8.0)
+    assert stats["accepted_tokens_per_student_http_call"] == pytest.approx(4.0)
 
 
 def test_finalize_zmq_draft_stats_derives_native_chunk_session_aliases():
@@ -3887,11 +4025,13 @@ async def test_zmq_draft_verify_optimistic_prefetch_discards_after_rejection(mon
     async def fake_post(url, payload, headers=None):
         calls.append(copy.deepcopy(payload))
         input_ids = payload["input_ids"]
-        if input_ids == [1, 2]:
+        if input_ids == [1, 2] and "custom_logit_processor" not in payload:
             return {"output_ids": [10], "meta_info": {"output_token_logprobs": [(-0.1, 10)]}}
+        if input_ids == [1, 2] and "custom_logit_processor" in payload:
+            return {"output_ids": [100], "meta_info": {"output_token_logprobs": [(-0.2, 100)]}}
         if input_ids == [1, 2, 10]:
             return {"output_ids": [20], "meta_info": {"output_token_logprobs": [(-0.1, 20)]}}
-        if input_ids == [1, 2, 99]:
+        if input_ids == [1, 2, 100]:
             return {"output_ids": [30], "meta_info": {"output_token_logprobs": [(-0.1, 30)]}}
         raise AssertionError(f"unexpected input_ids: {input_ids}")
 
@@ -3918,13 +4058,89 @@ async def test_zmq_draft_verify_optimistic_prefetch_discards_after_rejection(mon
         {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
     )
 
-    assert result.tokens == [1, 2, 99, 30]
-    assert [payload["input_ids"] for payload in calls] == [[1, 2], [1, 2, 10], [1, 2, 99]]
+    assert result.tokens == [1, 2, 100, 30]
+    assert [payload["input_ids"] for payload in calls] == [[1, 2], [1, 2, 10], [1, 2], [1, 2, 100]]
     assert calls[1]["rid"] != calls[2]["rid"]
+    assert calls[2]["sampling_params"]["max_new_tokens"] == 1
+    assert calls[2]["sampling_params"]["custom_params"]["tgsopd_allowed_token_ids"] == [99, 100]
+    assert "custom_logit_processor" in calls[2]
     stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["recovery_student_sampling_chunks"] == 1
+    assert stats["recovery_teacher_top1_fallback_chunks"] == 0
+    assert stats["recovery_empty_topk_chunks"] == 0
+    assert stats["recovery_rank_sum"] == 1
     assert stats["pipeline_prefetch_submitted_chunks"] == 1
     assert stats["pipeline_prefetch_adopted_chunks"] == 0
     assert stats["pipeline_prefetch_discarded_chunks"] == 1
+
+
+@pytest.mark.asyncio
+async def test_zmq_draft_verify_falls_back_to_teacher_top1_when_student_recovery_returns_no_token(monkeypatch):
+    class _Tokenizer:
+        def decode(self, token_ids, skip_special_tokens=True):
+            return "|".join(str(x) for x in token_ids)
+
+    class _RejectFirstStudentChannel:
+        def __init__(self, endpoint, worker_id, timeout_ms):
+            pass
+
+        def connect(self):
+            pass
+
+        def exchange_draft(self, req_id, start_step, draft_token_ids, prefix_ids):
+            if start_step == 0:
+                return DraftTopKPayload(top_k_ids_rows=[[99, 100]], top_k_log_probs_rows=[[-0.1, -0.2]], metrics={})
+            return DraftTopKPayload(top_k_ids_rows=[[30, 130]], top_k_log_probs_rows=[[-0.1, -0.2]], metrics={})
+
+        def notify_eos(self, req_id):
+            pass
+
+        def close(self):
+            pass
+
+    calls = []
+
+    async def fake_post(url, payload, headers=None):
+        calls.append(copy.deepcopy(payload))
+        input_ids = payload["input_ids"]
+        if input_ids == [1, 2] and "custom_logit_processor" not in payload:
+            return {"output_ids": [10], "meta_info": {"output_token_logprobs": [(-0.1, 10)]}}
+        if input_ids == [1, 2] and "custom_logit_processor" in payload:
+            return {"output_ids": [], "meta_info": {"output_token_logprobs": []}}
+        if input_ids == [1, 2, 99]:
+            return {"output_ids": [30], "meta_info": {"output_token_logprobs": [(-0.1, 30)]}}
+        raise AssertionError(f"unexpected input_ids: {input_ids}")
+
+    monkeypatch.setattr("sglang.srt.utils.hf_transformers_utils.get_tokenizer", lambda path: _Tokenizer())
+    monkeypatch.setattr("relax.algorithms.tgsopd.channel.StudentChannel", _RejectFirstStudentChannel)
+    monkeypatch.setattr("relax.utils.http_utils.post", fake_post)
+    monkeypatch.setattr("relax.utils.http_utils.post_with_timing", fake_post)
+
+    sample = Sample(prompt="p", tokens=[1, 2], rollout_tokens=[1, 2], metadata={"tgsopd_req_id": "req-1"})
+    result = await generate_zmq_draft_verify_tgsopd(
+        Namespace(
+            load="/tmp/model",
+            model_path=None,
+            sglang_router_ip="127.0.0.1",
+            sglang_router_port=30000,
+            sglang_router_policy="consistent_hashing",
+            tgsopd_coord_endpoint="tcp://127.0.0.1:5555",
+            tgsopd_zmq_draft_len=1,
+            tgsopd_step_timeout_ms=10000,
+        ),
+        sample,
+        {"max_new_tokens": 2, "temperature": 0.7, "top_p": 1.0, "top_k": -1},
+    )
+
+    assert result.tokens == [1, 2, 99, 30]
+    assert [payload["input_ids"] for payload in calls] == [[1, 2], [1, 2], [1, 2, 99]]
+    assert calls[1]["sampling_params"]["custom_params"]["tgsopd_allowed_token_ids"] == [99, 100]
+    assert "custom_logit_processor" in calls[1]
+    stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["recovery_student_sampling_chunks"] == 0
+    assert stats["recovery_teacher_top1_fallback_chunks"] == 1
+    assert stats["recovery_empty_topk_chunks"] == 0
+    assert stats["recovery_rank_sum"] == 0
 
 
 @pytest.mark.asyncio
@@ -3964,8 +4180,10 @@ async def test_zmq_draft_verify_optimistic_prefetch_cancels_pending_after_reject
     async def fake_post(url, payload, headers=None):
         calls.append(copy.deepcopy(payload))
         input_ids = payload["input_ids"]
-        if input_ids == [1, 2]:
+        if input_ids == [1, 2] and "custom_logit_processor" not in payload:
             return {"output_ids": [10], "meta_info": {"output_token_logprobs": [(-0.1, 10)]}}
+        if input_ids == [1, 2] and "custom_logit_processor" in payload:
+            return {"output_ids": [100], "meta_info": {"output_token_logprobs": [(-0.2, 100)]}}
         if input_ids == [1, 2, 10]:
             prefetch_started.set()
             try:
@@ -3973,7 +4191,7 @@ async def test_zmq_draft_verify_optimistic_prefetch_cancels_pending_after_reject
             except asyncio.CancelledError:
                 prefetch_cancelled.set()
                 raise
-        if input_ids == [1, 2, 99]:
+        if input_ids == [1, 2, 100]:
             return {"output_ids": [30], "meta_info": {"output_token_logprobs": [(-0.1, 30)]}}
         raise AssertionError(f"unexpected input_ids: {input_ids}")
 
@@ -4003,11 +4221,15 @@ async def test_zmq_draft_verify_optimistic_prefetch_cancels_pending_after_reject
         timeout=1.0,
     )
 
-    assert result.tokens == [1, 2, 99, 30]
+    assert result.tokens == [1, 2, 100, 30]
     assert prefetch_started.is_set()
     assert prefetch_cancelled.is_set()
-    assert [payload["input_ids"] for payload in calls] == [[1, 2], [1, 2, 10], [1, 2, 99]]
+    assert [payload["input_ids"] for payload in calls] == [[1, 2], [1, 2, 10], [1, 2], [1, 2, 100]]
+    assert calls[2]["sampling_params"]["custom_params"]["tgsopd_allowed_token_ids"] == [99, 100]
     stats = result.metadata["tgsopd_zmq_draft_verify"]
+    assert stats["recovery_student_sampling_chunks"] == 1
+    assert stats["recovery_teacher_top1_fallback_chunks"] == 0
+    assert stats["recovery_empty_topk_chunks"] == 0
     assert stats["pipeline_prefetch_submitted_chunks"] == 1
     assert stats["pipeline_prefetch_adopted_chunks"] == 0
     assert stats["pipeline_prefetch_cancelled_chunks"] == 1

@@ -69,6 +69,119 @@ def compute_accept_prefix_len(candidate_token_ids: list[int], topk_rows: list[li
     return accept_len
 
 
+def compute_teacher_topk_ranks(candidate_token_ids: list[int], topk_rows: list[list[int]]) -> list[int]:
+    ranks = []
+    for token_id, topk in zip(candidate_token_ids, topk_rows):
+        rank = -1
+        for idx, topk_token_id in enumerate(topk):
+            if int(token_id) == int(topk_token_id):
+                rank = idx
+                break
+        ranks.append(rank)
+    return ranks
+
+
+def build_teacher_topk_rank_diagnostic_message(
+    *,
+    req_id: str,
+    start_step: int,
+    prefix_len: int,
+    draft_token_ids: list[int],
+    topk_rows: list[list[int]],
+    accept_len: int,
+    effective_accept_len: int,
+    ids_only_field: str,
+    max_positions: int = 8,
+) -> str:
+    limit = max(0, int(max_positions))
+    ranks = compute_teacher_topk_ranks(draft_token_ids, topk_rows)
+    rank_labels = [rank if rank >= 0 else "miss" for rank in ranks[:limit]]
+    mismatch_offset = int(accept_len) if int(accept_len) < len(draft_token_ids) else -1
+    mismatch_token = draft_token_ids[mismatch_offset] if mismatch_offset >= 0 else None
+    mismatch_topk = topk_rows[mismatch_offset] if mismatch_offset >= 0 and mismatch_offset < len(topk_rows) else []
+    discarded_after_mismatch = len(draft_token_ids) - mismatch_offset - 1 if mismatch_offset >= 0 else 0
+    return (
+        "[TGSOPD][zmq-draft-topk-rank] "
+        f"req={req_id} start_step={int(start_step)} prefix_len={int(prefix_len)} "
+        f"draft_len={len(draft_token_ids)} accept_len={int(accept_len)} "
+        f"effective_accept_len={int(effective_accept_len)} ids_only_field={ids_only_field or 'none'} "
+        f"first_mismatch_offset={mismatch_offset} first_mismatch_global_step={int(start_step) + mismatch_offset} "
+        f"student_rejected_token={mismatch_token} discarded_after_mismatch={discarded_after_mismatch} "
+        f"draft_tokens={draft_token_ids[:limit]} ranks={rank_labels} first_topk={topk_rows[:1]} "
+        f"mismatch_topk={mismatch_topk}"
+    )
+
+
+def maybe_log_teacher_topk_rank_diagnostic(
+    stats: dict[str, Any],
+    *,
+    req_id: str,
+    start_step: int,
+    prefix_len: int,
+    draft_token_ids: list[int],
+    topk_rows: list[list[int]],
+    accept_len: int,
+    effective_accept_len: int,
+) -> None:
+    if not _env_flag("TGSOPD_ZMQ_DRAFT_TOPK_RANK_DEBUG", default=False):
+        return
+    limit = int(os.environ.get("TGSOPD_ZMQ_DRAFT_TOPK_RANK_DEBUG_LIMIT", "5") or 5)
+    logged = int(stats.get("teacher_topk_rank_debug_logged", 0) or 0)
+    if logged >= limit:
+        return
+    max_positions = int(os.environ.get("TGSOPD_ZMQ_DRAFT_TOPK_RANK_DEBUG_POSITIONS", "8") or 8)
+    logger.info(
+        build_teacher_topk_rank_diagnostic_message(
+            req_id=req_id,
+            start_step=start_step,
+            prefix_len=prefix_len,
+            draft_token_ids=draft_token_ids,
+            topk_rows=topk_rows,
+            accept_len=accept_len,
+            effective_accept_len=effective_accept_len,
+            ids_only_field=str(stats.get("teacher_ids_only_field_name", "") or ""),
+            max_positions=max_positions,
+        )
+    )
+    stats["teacher_topk_rank_debug_logged"] = logged + 1
+
+
+def maybe_log_student_recovery_diagnostic(
+    stats: dict[str, Any],
+    *,
+    req_id: str,
+    start_step: int,
+    accept_len: int,
+    recovery_topk: list[int],
+    recovery_token: int,
+    recovery_source: str,
+) -> None:
+    if not _env_flag("TGSOPD_ZMQ_DRAFT_TOPK_RANK_DEBUG", default=False):
+        return
+    limit = int(os.environ.get("TGSOPD_ZMQ_DRAFT_TOPK_RANK_DEBUG_LIMIT", "5") or 5)
+    logged = int(stats.get("teacher_topk_rank_debug_logged", 0) or 0)
+    if logged >= limit:
+        return
+    recovery_rank = -1
+    for idx, token_id in enumerate(recovery_topk):
+        if int(token_id) == int(recovery_token):
+            recovery_rank = idx
+            break
+    logger.info(
+        "[TGSOPD][zmq-draft-recovery] "
+        "req=%s mismatch_offset=%s mismatch_global_step=%s recovery_source=%s "
+        "recovery_token=%s recovery_rank=%s recovery_topk=%s",
+        req_id,
+        int(accept_len),
+        int(start_step) + int(accept_len),
+        recovery_source,
+        int(recovery_token),
+        recovery_rank if recovery_rank >= 0 else "miss",
+        recovery_topk,
+    )
+    stats["teacher_topk_rank_debug_logged"] = logged + 1
+
+
 def select_recovery_token(recovery_topk: list[int], eos_token_id: int | None) -> int:
     if recovery_topk:
         return int(recovery_topk[0])
@@ -190,6 +303,11 @@ def init_zmq_draft_stats(draft_len: int, draft_len_min: int = 24, draft_len_max:
         "teacher_topk_rows_max": 0,
         "recovery_ms_sum": 0.0,
         "recovery_ms_max": 0.0,
+        "recovery_student_sampling_chunks": 0,
+        "recovery_teacher_top1_fallback_chunks": 0,
+        "recovery_empty_topk_chunks": 0,
+        "recovery_rank_sum": 0,
+        "recovery_rank_max": 0,
         "teacher_replay_chunks": 0,
         "teacher_http_ms_sum": 0.0,
         "teacher_http_ms_max": 0.0,
@@ -1353,6 +1471,36 @@ def build_student_draft_payload(
     return payload
 
 
+def build_student_recovery_payload(
+    *,
+    prefix_ids: list[int],
+    sampling_params: dict[str, Any],
+    req_id: str,
+    recovery_topk: list[int],
+    eos_token_id: int | None,
+) -> dict[str, Any]:
+    from relax.algorithms.tgsopd.sglang_req_patch import encode_tgsopd_paired_rid
+    from relax.algorithms.tgsopd.static_topk_logit_processor import TGSOPDStaticTopKLogitProcessor
+
+    recovery_sampling_params = dict(sampling_params)
+    recovery_sampling_params["max_new_tokens"] = 1
+    recovery_sampling_params["top_k"] = -1
+    custom_params = dict(recovery_sampling_params.get("custom_params") or {})
+    custom_params["tgsopd_req_id"] = req_id
+    custom_params["tgsopd_allowed_token_ids"] = [int(token_id) for token_id in recovery_topk]
+    if eos_token_id is not None:
+        custom_params["eos_token_id"] = int(eos_token_id)
+    recovery_sampling_params["custom_params"] = custom_params
+    return {
+        "input_ids": list(prefix_ids),
+        "sampling_params": recovery_sampling_params,
+        "return_logprob": True,
+        "custom_logit_processor": TGSOPDStaticTopKLogitProcessor.to_str(),
+        "rid": encode_tgsopd_paired_rid(req_id, recovery_topk, eos_token_id),
+        "routing_key": req_id,
+    }
+
+
 def record_student_request_metadata(stats: dict[str, Any], headers: dict[str, str] | None, rid: str | None) -> None:
     if rid:
         stats["student_rid_chunks"] += 1
@@ -1514,22 +1662,45 @@ def extract_candidate_logprobs(meta_info: dict[str, Any], candidate_count: int) 
     return candidate_logprobs
 
 
+def extract_single_output_token(response: dict[str, Any]) -> tuple[int | None, float]:
+    output_ids = response.get("output_ids", []) if isinstance(response, dict) else []
+    if not output_ids:
+        return None, 0.0
+    token_id = int(output_ids[0])
+    logprobs = extract_candidate_logprobs(response.get("meta_info", {}) or {}, candidate_count=1)
+    return token_id, float(logprobs[0]) if logprobs else 0.0
+
+
+def _refresh_zmq_draft_acceptance_stats(stats: dict[str, Any]) -> None:
+    chunks = int(stats.get("chunks", 0) or 0)
+    drafted_tokens = int(stats.get("drafted_tokens", 0) or 0)
+    accepted_tokens = int(stats.get("accepted_tokens", 0) or 0)
+    rejected_tokens = int(stats.get("rejected_tokens", 0) or 0)
+    stats["acceptance_ratio"] = float(accepted_tokens) / float(drafted_tokens) if drafted_tokens else 0.0
+    stats["rejected_ratio"] = float(rejected_tokens) / float(drafted_tokens) if drafted_tokens else 0.0
+    stats["avg_accept_len"] = float(accepted_tokens) / float(chunks) if chunks else 0.0
+    stats["avg_draft_len"] = float(stats.get("draft_len_sum", 0) or 0) / float(chunks) if chunks else 0.0
+
+
 def record_zmq_draft_chunk(
     stats: dict[str, Any],
     drafted: int,
     accepted: int,
     recovered: bool,
     *,
+    effective_accepted: int | None = None,
     eos_after_accept: bool = False,
     has_remaining_after_accept: bool = False,
 ) -> None:
     drafted = int(drafted)
     accepted = int(accepted)
+    accepted_for_stats = int(accepted if effective_accepted is None else effective_accepted)
+    accepted_for_stats = max(0, min(drafted, accepted_for_stats))
     stats["chunks"] += 1
     stats["outer_student_http_calls"] += 1
     stats["drafted_tokens"] += drafted
-    stats["accepted_tokens"] += accepted
-    stats["rejected_tokens"] += max(0, drafted - accepted)
+    stats["accepted_tokens"] += accepted_for_stats
+    stats["rejected_tokens"] += max(0, drafted - accepted_for_stats)
     stats["draft_len_sum"] += drafted
     if drafted > 0:
         observed_min = int(stats.get("draft_len_min_observed", 0) or 0)
@@ -1538,7 +1709,7 @@ def record_zmq_draft_chunk(
     if recovered:
         stats["recovery_tokens"] += 1
         stats["recovery_chunks"] += 1
-    full_accept = drafted > 0 and accepted == drafted
+    full_accept = drafted > 0 and accepted_for_stats == drafted
     if full_accept:
         stats["full_accept_chunks"] += 1
     if eos_after_accept:
@@ -1547,14 +1718,7 @@ def record_zmq_draft_chunk(
         stats["pipeline_full_accept_prefetch_eligible_chunks"] += 1
     elif not full_accept or recovered:
         stats["pipeline_non_full_accept_chunks"] += 1
-    stats["acceptance_ratio"] = (
-        float(stats["accepted_tokens"]) / float(stats["drafted_tokens"]) if stats["drafted_tokens"] else 0.0
-    )
-    stats["rejected_ratio"] = (
-        float(stats["rejected_tokens"]) / float(stats["drafted_tokens"]) if stats["drafted_tokens"] else 0.0
-    )
-    stats["avg_accept_len"] = float(stats["accepted_tokens"]) / float(stats["chunks"]) if stats["chunks"] else 0.0
-    stats["avg_draft_len"] = float(stats["draft_len_sum"]) / float(stats["chunks"]) if stats["chunks"] else 0.0
+    _refresh_zmq_draft_acceptance_stats(stats)
 
 
 def record_adaptive_draft_state(stats: dict[str, Any], state: dict[str, Any]) -> None:
@@ -1599,7 +1763,6 @@ def record_adaptive_draft_state(stats: dict[str, Any], state: dict[str, Any]) ->
 def finalize_zmq_draft_stats(stats: dict[str, Any]) -> None:
     chunks = int(stats.get("chunks", 0) or 0)
     student_calls = int(stats.get("outer_student_http_calls", 0) or 0)
-    drafted_tokens = int(stats.get("drafted_tokens", 0) or 0)
     if chunks > 0:
         stats["student_http_ms_per_chunk"] = float(stats.get("student_http_ms_sum", 0.0) or 0.0) / float(chunks)
         stats["teacher_replay_ms_per_chunk"] = float(stats.get("teacher_replay_ms_sum", 0.0) or 0.0) / float(chunks)
@@ -1648,7 +1811,7 @@ def finalize_zmq_draft_stats(stats: dict[str, Any]) -> None:
         native_reason_set = set()
     native_reason_set.update(reason_set)
     stats["native_chunk_session_fallback_reasons"] = ",".join(sorted(native_reason_set))
-    stats["rejected_ratio"] = float(stats.get("rejected_tokens", 0) or 0) / float(drafted_tokens) if drafted_tokens else 0.0
+    _refresh_zmq_draft_acceptance_stats(stats)
     pipeline_denominator_ms = float(stats.get("student_draft_ms_sum", 0.0) or 0.0) + float(
         stats.get("teacher_replay_ms_sum", 0.0) or 0.0
     )
@@ -2750,6 +2913,9 @@ async def generate_zmq_draft_verify_tgsopd(
                 )
                 stats["outer_student_http_calls"] += 1
                 stats["drafted_tokens"] += len(candidate_token_ids)
+                stats["rejected_tokens"] += len(candidate_token_ids)
+                stats["draft_len_sum"] += len(candidate_token_ids)
+                _refresh_zmq_draft_acceptance_stats(stats)
                 stats["aborted"] = True
                 stats["abort_phase"] = (
                     "teacher_draft_abort" if isinstance(exc, TGSOPDDraftAbortedError) else "teacher_draft_exchange"
@@ -2771,14 +2937,28 @@ async def generate_zmq_draft_verify_tgsopd(
 
             accept_len = compute_accept_prefix_len(candidate_token_ids, topk_rows)
             accepted = candidate_token_ids[:accept_len]
+            effective_accept_len = accept_len
+            if eos_token_id is not None and eos_token_id in accepted:
+                effective_accept_len = accepted.index(eos_token_id) + 1
             recovered = accept_len < len(candidate_token_ids) and len(generated_ids) + accept_len < max_new_tokens
             eos_after_accept = eos_token_id is not None and eos_token_id in accepted
-            has_remaining_after_accept = len(generated_ids) + accept_len < max_new_tokens
+            has_remaining_after_accept = len(generated_ids) + effective_accept_len < max_new_tokens
+            maybe_log_teacher_topk_rank_diagnostic(
+                stats,
+                req_id=req_id,
+                start_step=start_step,
+                prefix_len=len(draft_request["prefix_ids"]),
+                draft_token_ids=candidate_token_ids,
+                topk_rows=topk_rows,
+                accept_len=accept_len,
+                effective_accept_len=effective_accept_len,
+            )
             record_zmq_draft_chunk(
                 stats,
                 drafted=len(candidate_token_ids),
                 accepted=accept_len,
                 recovered=recovered,
+                effective_accepted=effective_accept_len,
                 eos_after_accept=eos_after_accept,
                 has_remaining_after_accept=has_remaining_after_accept,
             )
@@ -2821,7 +3001,7 @@ async def generate_zmq_draft_verify_tgsopd(
                     route_mode=student_route.mode,
                     draft_len=current_draft_len,
                     drafted_tokens=len(candidate_token_ids),
-                    accepted_tokens=accept_len,
+                    accepted_tokens=effective_accept_len,
                     recovered=recovered,
                     chunk_start_ms=chunk_start_ms,
                     student_http_start_ms=student_submit_start_ms,
@@ -2865,23 +3045,90 @@ async def generate_zmq_draft_verify_tgsopd(
                     prefetch_task = None
                     prefetch_start_step = None
                     prefetch_draft_len = None
-                recovery_topk = topk_rows[accept_len]
+                recovery_topk = topk_rows[accept_len] if accept_len < len(topk_rows) else []
                 recovery_start = time.perf_counter()
                 recovery_start_ms = recovery_start * 1000.0
-                rec_token = select_recovery_token(recovery_topk, eos_token_id)
+                recovery_source = "student_constrained_sample"
+                rec_logprob = 0.0
+                if recovery_topk:
+                    recovery_payload = build_student_recovery_payload(
+                        prefix_ids=prefix_ids,
+                        sampling_params=sampling_params,
+                        req_id=req_id,
+                        recovery_topk=recovery_topk,
+                        eos_token_id=eos_token_id,
+                    )
+                    record_student_request_metadata(stats, student_headers, str(recovery_payload.get("rid") or ""))
+                    record_student_route(stats, student_route)
+                    recovery_response = await post_student_draft_generate(
+                        args,
+                        post,
+                        stats,
+                        student_url,
+                        recovery_payload,
+                        student_headers,
+                        req_id,
+                        start_step + accept_len,
+                        int(getattr(args, "tgsopd_step_timeout_ms", 30000)),
+                        fallback_url=router_student_url if student_route.mode == "direct_worker" else None,
+                        route_mode=student_route.mode,
+                    )
+                    stats["outer_student_http_calls"] += 1
+                    recovery_parse_start = time.perf_counter()
+                    rec_token, rec_logprob = extract_single_output_token(recovery_response)
+                    recovery_parse_ms = (time.perf_counter() - recovery_parse_start) * 1000.0
+                    record_student_runtime_attribution(
+                        stats,
+                        route=student_route,
+                        payload=recovery_payload,
+                        response=recovery_response,
+                        response_parse_ms=recovery_parse_ms,
+                        input_ids_len=len(prefix_ids),
+                        draft_len=1,
+                        returned_tokens=1 if rec_token is not None else 0,
+                        return_logprob=bool(recovery_payload.get("return_logprob", False)),
+                    )
+                    if rec_token is None:
+                        recovery_source = "teacher_top1_fallback"
+                        stats["recovery_teacher_top1_fallback_chunks"] += 1
+                        rec_token = select_recovery_token(recovery_topk, eos_token_id)
+                        rec_logprob = 0.0
+                    else:
+                        stats["recovery_student_sampling_chunks"] += 1
+                else:
+                    recovery_source = "empty_topk_fallback"
+                    stats["recovery_empty_topk_chunks"] += 1
+                    rec_token = select_recovery_token(recovery_topk, eos_token_id)
                 recovery_end_ms = time.perf_counter() * 1000.0
                 record_zmq_draft_latency(
                     stats,
                     recovery_ms=recovery_end_ms - recovery_start_ms,
                 )
+                recovery_rank = -1
+                for idx, token_id in enumerate(recovery_topk):
+                    if int(token_id) == int(rec_token):
+                        recovery_rank = idx
+                        break
+                if recovery_rank >= 0:
+                    stats["recovery_rank_sum"] += recovery_rank
+                    stats["recovery_rank_max"] = max(int(stats.get("recovery_rank_max", 0) or 0), recovery_rank)
+                maybe_log_student_recovery_diagnostic(
+                    stats,
+                    req_id=req_id,
+                    start_step=start_step,
+                    accept_len=accept_len,
+                    recovery_topk=recovery_topk,
+                    recovery_token=int(rec_token),
+                    recovery_source=recovery_source,
+                )
                 # Phase 1B: recovery invalidates native session KV; next chunk must recreate from full prefix.
                 if not bool(stats.get("native_chunk_reset_on_reject", False)):
                     stats.pop("student_native_session_last_rid", None)
-                generated_ids.append(rec_token)
-                prefix_ids.append(rec_token)
+                generated_ids.append(int(rec_token))
+                prefix_ids.append(int(rec_token))
                 teacher_topk_token_ids.append(recovery_topk)
-                student_logprobs.append(0.0)
-                if eos_token_id is not None and rec_token == eos_token_id:
+                student_logprobs.append(float(rec_logprob))
+                if eos_token_id is not None and int(rec_token) == eos_token_id:
                     _record_current_chunk_trace()
                     break
 

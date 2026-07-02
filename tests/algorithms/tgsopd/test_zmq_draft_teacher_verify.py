@@ -462,6 +462,24 @@ def test_extract_teacher_ids_only_metrics_marks_miss():
     assert logprob_rows == [[-0.5, -0.6], [-0.8, -0.9]]
 
 
+def test_extract_topk_rows_from_teacher_response_supports_dict_fallback_items():
+    response = {
+        "meta_info": {
+            "input_top_logprobs": [
+                [{"token_id": 101, "logprob": -0.1}, {"token_id": 102, "logprob": -0.2}],
+                [{"token_id": 201, "logprob": -0.3}, {"token_id": 202, "logprob": -0.4}],
+                [{"token_id": 301, "logprob": -0.5}, {"token_id": 302, "logprob": -0.6}],
+                [{"token_id": 401, "logprob": -0.8}, {"token_id": 402, "logprob": -0.9}],
+            ]
+        }
+    }
+
+    topk_rows, logprob_rows = extract_topk_rows_from_teacher_response(response, draft_len=2, top_k=2)
+
+    assert topk_rows == [[301, 302], [401, 402]]
+    assert logprob_rows == [[-0.5, -0.6], [-0.8, -0.9]]
+
+
 def test_extract_topk_rows_from_teacher_response_handles_missing_rows():
     topk_rows, logprob_rows = extract_topk_rows_from_teacher_response({}, draft_len=2, top_k=2)
 
@@ -733,6 +751,7 @@ async def test_process_teacher_draft_request_updates_error_stats_on_transport_er
     assert channel.exchanges[0][4]["teacher_http_transport_error"] is True
 @pytest.mark.asyncio
 async def test_process_teacher_draft_request_raises_on_fail_fast_transport_error(monkeypatch):
+    import httpx
     from relax.algorithms.tgsopd import zmq_draft_teacher_verify
 
     class _Channel:
@@ -769,6 +788,8 @@ async def test_process_teacher_draft_request_raises_on_fail_fast_transport_error
     assert channel.exchanges == []
 
 
+@pytest.mark.asyncio
+async def test_session_replay_topk_reopens_session_after_retry(monkeypatch):
     import httpx
     import relax.algorithms.tgsopd.zmq_draft_teacher_verify as module
 

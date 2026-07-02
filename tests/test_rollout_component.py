@@ -4,13 +4,73 @@ import asyncio
 import concurrent.futures
 import threading
 import time
+from argparse import Namespace
 from types import SimpleNamespace
 
 import pytest
 
 from relax.components.rollout import Rollout, _await_ray_ref_without_cancelling_remote
-from relax.distributed.ray.rollout import _await_to_thread_without_cancelling_work
+from relax.distributed.ray.rollout import _await_to_thread_without_cancelling_work, compute_metrics_from_samples
+from relax.utils.types import Sample
 
+
+def test_compute_metrics_from_samples_aggregates_tgsopd_zmq_draft_metadata():
+    args = Namespace(
+        advantage_estimator="grpo",
+        log_reward_category=None,
+        reward_key=None,
+        sglang_speculative_algorithm=None,
+    )
+    samples = [
+        Sample(
+            response="alpha",
+            response_length=8,
+            reward=1.0,
+            group_index=0,
+            metadata={
+                "tgsopd_zmq_draft_verify": {
+                    "acceptance_ratio": 0.75,
+                    "rejected_ratio": 0.25,
+                    "avg_accept_len": 6.0,
+                    "accepted_tokens_per_student_http_call": 5.0,
+                    "recovery_chunks": 1,
+                    "full_accept_chunks": 2,
+                    "teacher_ids_only_missed_chunks": 0,
+                }
+            },
+        ),
+        Sample(
+            response="beta",
+            response_length=4,
+            reward=0.0,
+            group_index=1,
+            metadata={
+                "tgsopd_zmq_draft_verify": {
+                    "acceptance_ratio": 0.5,
+                    "rejected_ratio": 0.5,
+                    "avg_accept_len": 3.0,
+                    "accepted_tokens_per_student_http_call": 2.0,
+                    "recovery_chunks": 3,
+                    "full_accept_chunks": 1,
+                    "teacher_ids_only_missed_chunks": 2,
+                }
+            },
+        ),
+        Sample(response="no-draft", response_length=2, reward=0.0, group_index=2, metadata={}),
+    ]
+
+    metrics = compute_metrics_from_samples(args, samples)
+
+    assert metrics["tgsopd_zmq_draft/sample_count"] == 2
+    assert metrics["tgsopd_zmq_draft/acceptance_ratio/mean"] == pytest.approx(0.625)
+    assert metrics["tgsopd_zmq_draft/acceptance_ratio/min"] == pytest.approx(0.5)
+    assert metrics["tgsopd_zmq_draft/acceptance_ratio/max"] == pytest.approx(0.75)
+    assert metrics["tgsopd_zmq_draft/rejected_ratio/mean"] == pytest.approx(0.375)
+    assert metrics["tgsopd_zmq_draft/avg_accept_len/mean"] == pytest.approx(4.5)
+    assert metrics["tgsopd_zmq_draft/accepted_tokens_per_student_http_call/mean"] == pytest.approx(3.5)
+    assert metrics["tgsopd_zmq_draft/recovery_chunks/mean"] == pytest.approx(2.0)
+    assert metrics["tgsopd_zmq_draft/full_accept_chunks/mean"] == pytest.approx(1.5)
+    assert metrics["tgsopd_zmq_draft/teacher_ids_only_missed_chunks/sum"] == pytest.approx(2.0)
 
 @pytest.mark.asyncio
 async def test_rollout_run_cancellation_does_not_cancel_background_rollout_task():
