@@ -4,7 +4,7 @@
 
 ## 当前默认正式训练
 
-直接执行 `bash examples/tgsopd/start_all.sh` 时，默认正式训练使用当前已验证最快的 `tail-aware two_speed colocate`：
+直接执行 `bash examples/tgsopd/start_all.sh` 时，默认正式训练使用当前已验证最快的 `tail-aware two_speed colocate（当前最快正式训练主线）`：
 
 - `legacy-zmq + outer-http draft/verify`
 - `TGSOPD_ZMQ_DRAFT_LEN=32`，adaptive 边界保留 `24..48`
@@ -41,9 +41,9 @@ bash examples/tgsopd/start_all.sh
 
 该路径在每个 decode step 进行一次学生 token / 教师 top-K 配对，语义最直接，适合作为 correctness baseline。
 
-### 2. outer-http draft32（当前性能主线）
+### 2. outer-http draft/verify（risk/tail-aware two_speed 的底层 fast path）
 
-该路径仍运行在 `legacy-zmq` 拓扑上，但把学生侧 per-token 交换改为 chunked draft/verify：学生通过 rollout SGLang router 的 `/generate` 生成 draft chunk，teacher verifier sidecar 对 chunk 做 forced replay/top-K 验证，失败时截断 Python token list，并用新 prefix 发起下一次 chunk 请求。
+该路径仍运行在 `legacy-zmq` 拓扑上，但把学生侧 per-token 交换改为 chunked draft/verify：学生通过 rollout SGLang router 的 `/generate` 生成 draft chunk，teacher verifier sidecar 对 chunk 做 forced replay/top-K 验证，失败时截断 Python token list，并用新 prefix 发起下一次 chunk 请求。它是 risk-aware / tail-aware two_speed 的底层 fast path；当前最快正式训练会在此基础上叠加 risk attribution、`two_speed` scheduler、tail-aware scheduler，并采用 4 卡 colocate 拓扑。
 
 推荐配置：
 
@@ -65,6 +65,17 @@ bash examples/tgsopd/start_all.sh
 - `SGLANG_ROUTER_POLICY=consistent_hashing` 用于提升 chunk 请求 sticky routing 命中率。
 - `TGSOPD_ZMQ_DRAFT_LEN=32` 是初始 draft 长度；默认启用保守 stateful adaptive 控制器，边界为 `TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN=24`、`TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN=48`、`TGSOPD_ZMQ_DRAFT_ADAPTIVE_STEP=4`。如需复现固定 draft32，可设置 `TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN=32 TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN=32`。
 - teacher verifier sidecar 由启动脚本自动拉起；重新启动前会清理 stale verifier，避免旧 verifier 抢 draft pull 导致 step0 timeout。
+
+## 最近正式训练速度对比
+
+以下为近期同一 4 卡正式训练拓扑下的 step0 对照：student=Qwen3-1.7B，teacher=Qwen3-4B，max response 2048；actor/student/rollout 使用 GPU 0..2，teacher 使用 GPU 3。不同日志的硬件/后台状态可能带来小幅波动，因此表中数字用于模式排序和量级参考。
+
+| 模式 | 用途 | step0 rollout | step0 rollout→actor | 结论 |
+| --- | --- | ---: | ---: | --- |
+| strict per-token | correctness baseline | 约 200 min/step 量级 | - | 语义最直接，但长 response 正式训练太慢，不作为性能默认 |
+| fixed/adaptive draft32 | draft/verify 基础 fast path | 明显快于 strict | - | 是 risk/tail-aware 的底层 chunked draft/verify 路径 |
+| risk-aware two_speed colocate | 长 response fast path 对照 | 约 967s | 约 1080s | 稳定可用 |
+| tail-aware two_speed colocate | 当前最快正式训练主线 | 约 871–879s | 约 979–988s | 当前默认；比 risk-aware rollout 快约 9% |
 
 四卡 benchmark 对比见 [legacy ZMQ strict vs outer-http draft32](benchmark_legacy_vs_outer_http_draft.md)。benchmark 默认使用 tokenizer-compatible 的 Qwen3-1.7B student + Qwen3-4B teacher，并保留 `legacy ZMQ strict per-token` 与 `outer-http draft32` 两条对照路径。历史结果中，默认 SGLang + outer-http draft32 + sticky routing 在 benchmark lifecycle fast path 下，相比 legacy strict per-token 约 `5.67×`～`5.88×` 更快。
 
@@ -131,7 +142,7 @@ SGLANG_ATTENTION_BACKEND=flashinfer bash examples/tgsopd/start_all.sh
 TGSOPD_RUN_PROFILE=benchmark TGSOPD_ZMQ_DRAFT_VERIFY=0 bash examples/tgsopd/start_all.sh
 ```
 
-`TGSOPD_RUN_PROFILE=train` 和 `benchmark` 默认都会收敛到当前 draft fast path：`legacy-zmq` + `outer-http draft32` + `consistent_hashing`。区别是正式训练默认稳定优先，不默认启用三项 lifecycle fast path；`benchmark` preset 会显式启用 lifecycle fast path，用于复现历史性能对比。
+`TGSOPD_RUN_PROFILE=train` 默认使用当前最快正式训练主线：`tail-aware two_speed colocate`，底层仍是 `legacy-zmq` + `outer-http draft/verify` + `consistent_hashing`。`benchmark` preset 默认保留 lifecycle-fast-path benchmark 配置，用于复现历史性能对比；正式训练默认稳定优先，不默认启用三项 lifecycle fast path。
 
 `TGSOPD_SMOKE_PROFILE=native-chunk-paired-fast` 是 benchmark 下的显式 opt-in preset，会在同一四卡拓扑和 lifecycle fast path 上启用 native chunk paired 推荐组合：`TGSOPD_NATIVE_CHUNK_PAIRED=1`、teacher verifier `--teacher-session-mode sglang-native`、ids-only teacher top-K response（`TGSOPD_ZMQ_DRAFT_DISABLE_IDS_ONLY=0`），并保持 `TGSOPD_NATIVE_CHUNK_STUDENT_SESSION=off`。该 preset 用于复现 teacher session + ids-only 的快速路径，不改变默认 `train` / `benchmark` 行为。
 

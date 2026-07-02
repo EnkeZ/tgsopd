@@ -403,9 +403,12 @@ def test_train_profile_defaults_to_fastest_tail_aware_colocate_topology():
 
 def test_start_all_documents_formal_train_modes_and_fallback_commands():
     text = START_ALL.read_text()
+    combined = text + "\n" + RUN_SCRIPT.read_text()
 
     assert "正式训练默认 4 卡 colocate" in text
     assert "outer-http draft32 + risk-aware two_speed + tail-aware scheduler" in text
+    assert "tail-aware two_speed colocate" in combined
+    assert "outer-http draft32（当前性能主线）" not in combined
     assert "TGSOPD_ZMQ_DRAFT_VERIFY=0 bash examples/tgsopd/start_all.sh" in text
     assert "TGSOPD_ZMQ_DRAFT_TAIL_AWARE=0 bash examples/tgsopd/start_all.sh" in text
     assert "TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN=32 TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN=32" in text
@@ -419,8 +422,14 @@ def test_readme_documents_formal_train_modes_and_native_chunk_opt_in():
     text = README.read_text()
 
     assert "默认正式训练" in text
-    assert "tail-aware two_speed colocate" in text
+    assert "tail-aware two_speed colocate（当前最快正式训练主线）" in text
+    assert "outer-http draft/verify（risk/tail-aware two_speed 的底层 fast path）" in text
+    assert "outer-http draft32（当前性能主线）" not in text
     assert "训练 GPU 0..2，teacher GPU 3" in text
+    assert "最近正式训练速度对比" in text
+    assert "约 967s" in text
+    assert "约 871–879s" in text
+    assert "约 9%" in text
     assert "TGSOPD_ZMQ_DRAFT_VERIFY=0 bash examples/tgsopd/start_all.sh" in text
     assert "TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN=32 TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN=32" in text
     assert "TGSOPD_ZMQ_DRAFT_TAIL_AWARE=0 bash examples/tgsopd/start_all.sh" in text
