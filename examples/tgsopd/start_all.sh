@@ -8,7 +8,8 @@
 #   教师：Qwen3-4B（TEACHER_TP=1）
 #   数据：dapo-math-17k.jsonl
 #
-# 在容器内直接执行即可（正式训练默认 4 卡 no-colocate：2 卡 rollout/student + 1 卡 actor + 1 卡 teacher）：
+# 在容器内直接执行即可。正式训练默认 4 卡 colocate：actor/student/rollout 共用 3 张训练卡，teacher 独占 GPU 3。
+# 默认 fast path：outer-http draft32 + risk-aware two_speed + tail-aware scheduler。
 #   cd /workspace/Relax && bash examples/tgsopd/start_all.sh
 #
 # 首次使用 SwanLab 请先设置 API Key（勿提交到 git）：
@@ -16,19 +17,23 @@
 #   或写入 examples/tgsopd/secrets.env（已被 .gitignore 忽略）
 #
 # TGSOPD_RUN_PROFILE 一键切换（默认 train，所以正式训练不用额外设置）：
-#   bash examples/tgsopd/start_all.sh                               # 四卡正式训练（2 rollout/student + 1 actor + 1 teacher，no-colocate）
+#   bash examples/tgsopd/start_all.sh                               # 默认最快正式训练：tail-aware two_speed colocate
 #   TGSOPD_RUN_PROFILE=smoke bash examples/tgsopd/start_all.sh      # 极速冒烟（1+1 卡、triton、跳过 eval）
 #   TGSOPD_RUN_PROFILE=benchmark NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh  # 四卡 8-step benchmark
-#   TGSOPD_RUN_PROFILE=benchmark TGSOPD_SMOKE_PROFILE=native-chunk-paired-fast bash examples/tgsopd/start_all.sh  # native chunk paired fast preset
+#   TGSOPD_RUN_PROFILE=benchmark TGSOPD_ZMQ_DRAFT_TAIL_AWARE=1 NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh  # benchmark tail-aware 对照
+#   TGSOPD_RUN_PROFILE=benchmark TGSOPD_SMOKE_PROFILE=native-chunk-paired-fast bash examples/tgsopd/start_all.sh  # native chunk paired fast preset（显式 opt-in）
 #
 # 覆盖单项配置示例：
 #   SGLANG_ATTENTION_BACKEND=flashinfer bash examples/tgsopd/start_all.sh
 #   TGSOPD_RUN_PROFILE=smoke MAX_RESP_LENGTH=128 bash examples/tgsopd/start_all.sh
-#   TGSOPD_ZMQ_DRAFT_VERIFY=0 TGSOPD_RUN_PROFILE=benchmark bash examples/tgsopd/start_all.sh  # strict baseline
+#   TGSOPD_ZMQ_DRAFT_VERIFY=0 bash examples/tgsopd/start_all.sh  # strict per-token baseline
+#   TGSOPD_ZMQ_DRAFT_TAIL_AWARE=0 bash examples/tgsopd/start_all.sh  # risk-aware two_speed（关闭 tail-aware）
+#   TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN=32 TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN=32 bash examples/tgsopd/start_all.sh  # fixed draft32 对照
+#   TGSOPD_ZMQ_DRAFT_TAIL_AWARE=1 bash examples/tgsopd/start_all.sh  # tail-aware two_speed（显式写法，等价默认）
 #
 # 正式训练长 response 常用覆盖（不新增 profile，仍使用 TGSOPD_RUN_PROFILE=train）：
 #   MAX_TOKENS_PER_GPU=16384 LOG_PROBS_MAX_TOKENS_PER_GPU=32768 bash examples/tgsopd/start_all.sh
-#   TGSOPD_NO_COLOCATE=0 bash examples/tgsopd/start_all.sh  # 回退 actor/rollout colocate
+#   TGSOPD_NO_COLOCATE=1 STUDENT_GPUS=2 ACTOR_GPUS=1 ROLLOUT_GPUS=2 bash examples/tgsopd/start_all.sh  # 回退 no-colocate
 #   MODE=async ASYNC_RESOURCE_JSON='{"actor":[1,2],"rollout":[1,1],"reference":[1,0],"actor_fwd":[1,0],"advantages":[1,0]}' bash examples/tgsopd/start_all.sh
 #
 # 调试模式（外部启协调器/教师 server）见 README.md "调试模式"。
@@ -175,7 +180,13 @@ echo "  日志目录 (log-dir):      ${TGSOPD_LOG_DIR}"
 echo "  日志文件 tag:            ${TGSOPD_LOG_NAME_TAG:-profile/resp/risk 自动生成}"
 echo "  Megatron-LM (megatron):  ${MEGATRON}"
 echo "  GPU 总数 (num-gpus):     ${NUM_GPUS}"
-echo "  rollout/student GPU:     ${STUDENT_GPUS}（教师约 $((NUM_GPUS - STUDENT_GPUS - ${ACTOR_GPUS:-0})) 卡，actor=${ACTOR_GPUS:-profile-default}）"
+_TRAIN_GPU_BUDGET="${STUDENT_GPUS}"
+if [ "${TGSOPD_NO_COLOCATE:-0}" = "1" ]; then
+    _TRAIN_GPU_BUDGET=$(( ${ACTOR_GPUS:-1} + ${ROLLOUT_GPUS:-${STUDENT_GPUS}} ))
+fi
+echo "  rollout/student GPU:     ${STUDENT_GPUS}"
+echo "  training GPU budget:     ${_TRAIN_GPU_BUDGET} ($([ "${TGSOPD_NO_COLOCATE:-0}" = "1" ] && echo 'no-colocate actor+rollout' || echo 'colocate actor/student'))"
+echo "  teacher GPU:             ${TEACHER_GPU_ID} (tp=${TEACHER_TP})"
 _GBS_RAW="${GLOBAL_BATCH_SIZE:-$(( ${MINI_BATCH_SIZE:-64} * 2 ))}"
 _GBS_ALIGNED=$(( (_GBS_RAW / STUDENT_GPUS) * STUDENT_GPUS ))
 _MINI_ALIGNED=$(( (MINI_BATCH_SIZE / STUDENT_GPUS) * STUDENT_GPUS ))
@@ -209,12 +220,16 @@ fi
 echo "  启动前清理:            $([ "${SKIP_TGSOPD_CLEANUP:-0}" = "1" ] || [ -n "${KEEP_EXTERNAL_PROCESSES:-}" ] && echo '跳过' || echo '启用（默认）')"
 echo "  SGLang attention:        ${SGLANG_ATTENTION_BACKEND}"
 echo "  student SGLang metrics:  ${TGSOPD_STUDENT_SGLANG_ENABLE_METRICS:-0}"
-echo "  ZMQ draft fast path:     verify=${TGSOPD_ZMQ_DRAFT_VERIFY:-0}, mode=${TGSOPD_ZMQ_DRAFT_MODE:-outer-http}, direct_worker=${TGSOPD_ZMQ_DRAFT_DIRECT_WORKER:-0}, stateful_session=${TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION:-0}, adaptive=${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-off}, prefetch=${TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH:-0}, prefetch_streak=${TGSOPD_ZMQ_DRAFT_PREFETCH_FULL_ACCEPT_STREAK:-2}, risk_attribution=${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-1}, risk_scheduler=${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-two_speed}"
-echo "  tail-aware scheduler:    ${TGSOPD_ZMQ_DRAFT_TAIL_AWARE:-0} watch=${TGSOPD_ZMQ_DRAFT_TAIL_WATCH_CHUNKS:-48} tail=${TGSOPD_ZMQ_DRAFT_TAIL_CHUNKS:-64} severe=${TGSOPD_ZMQ_DRAFT_TAIL_SEVERE_CHUNKS:-80} small=${TGSOPD_ZMQ_DRAFT_TAIL_SMALL_PREFETCH:-12} medium=${TGSOPD_ZMQ_DRAFT_TAIL_MEDIUM_PREFETCH:-32} fast=${TGSOPD_ZMQ_DRAFT_TAIL_FAST_DRAFT:-64}"
-echo "  teacher session verify:  ${TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE:-off}"
-echo "  verifier health log:     ${TGSOPD_ZMQ_DRAFT_VERIFIER_HEALTH_LOG_INTERVAL_S:-30}s"
+if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ]; then
+    echo "  ZMQ draft fast path:     verify=1, mode=${TGSOPD_ZMQ_DRAFT_MODE:-outer-http}, direct_worker=${TGSOPD_ZMQ_DRAFT_DIRECT_WORKER:-0}, stateful_session=${TGSOPD_ZMQ_DRAFT_STATEFUL_SESSION:-0}, adaptive=${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-off}, prefetch=${TGSOPD_ZMQ_DRAFT_ONE_STEP_PREFETCH:-0}, prefetch_streak=${TGSOPD_ZMQ_DRAFT_PREFETCH_FULL_ACCEPT_STREAK:-2}, risk_attribution=${TGSOPD_ZMQ_DRAFT_RISK_ATTRIBUTION:-1}, risk_scheduler=${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-two_speed}"
+    echo "  tail-aware scheduler:    ${TGSOPD_ZMQ_DRAFT_TAIL_AWARE:-1} watch=${TGSOPD_ZMQ_DRAFT_TAIL_WATCH_CHUNKS:-48} tail=${TGSOPD_ZMQ_DRAFT_TAIL_CHUNKS:-64} severe=${TGSOPD_ZMQ_DRAFT_TAIL_SEVERE_CHUNKS:-80} small=${TGSOPD_ZMQ_DRAFT_TAIL_SMALL_PREFETCH:-12} medium=${TGSOPD_ZMQ_DRAFT_TAIL_MEDIUM_PREFETCH:-32} fast=${TGSOPD_ZMQ_DRAFT_TAIL_FAST_DRAFT:-64}"
+    echo "  teacher session verify:  ${TGSOPD_ZMQ_DRAFT_TEACHER_SESSION_MODE:-off}"
+    echo "  verifier health log:     ${TGSOPD_ZMQ_DRAFT_VERIFIER_HEALTH_LOG_INTERVAL_S:-30}s"
+    echo "  adaptive chunk:          policy=${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-profile-default}, target_latency_ms=${TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS:-off}"
+else
+    echo "  ZMQ strict per-token:    verify=0, lp_max_block_ms=${TGSOPD_LEGACY_LP_MAX_BLOCK_MS:-unset}"
+fi
 echo "  native chunk paired:     paired=${TGSOPD_NATIVE_CHUNK_PAIRED:-0}, student_session=${TGSOPD_NATIVE_CHUNK_STUDENT_SESSION:-off}, fallback=${TGSOPD_NATIVE_CHUNK_SESSION_FALLBACK:-stateless}, reset_on_reject=${TGSOPD_NATIVE_CHUNK_RESET_ON_REJECT:-0}"
-echo "  adaptive chunk:          policy=${TGSOPD_ZMQ_DRAFT_ADAPTIVE_POLICY:-profile-default}, target_latency_ms=${TGSOPD_ZMQ_DRAFT_TARGET_LATENCY_MS:-off}"
 echo "  train mode:              ${MODE:-sync}"
 echo "  colocate:                $([ "${TGSOPD_NO_COLOCATE:-0}" = "1" ] && echo 'no' || echo 'yes')"
 echo "  actor/rollout GPUs:      actor=${ACTOR_GPUS:-${STUDENT_GPUS}}, rollout=${ROLLOUT_GPUS:-${STUDENT_GPUS}}"
@@ -304,7 +319,7 @@ if [ "${USE_SWANLAB}" = "1" ]; then
     mkdir -p "${SWANLAB_LOGDIR}"
 fi
 echo "后台日志位置（启动后约 5 秒可 tail -f 看）："
-echo "  日志文件名包含 profile/resp/risk tag，便于区分 smoke/benchmark/train 与关键配置。"
+echo "  日志文件名包含 profile/resp/mode tag，便于区分 smoke/benchmark/train 与关键配置。"
 echo "  tail -f ${TGSOPD_LOG_DIR}/tgsopd_coord_*.log     # 协调器"
 echo "  tail -f ${TGSOPD_LOG_DIR}/tgsopd_teacher_*.log   # 教师 SGLang"
 echo "  tail -f ${TGSOPD_LOG_DIR}/qwen3-1p7B-tgsopd-*.log # 训练主日志"
@@ -324,7 +339,7 @@ export RAY_ADDRESS RAY_JOB_ADDRESS TGSOPD_COORD_PORT TGSOPD_COORD_ENDPOINT
 export GLOO_SOCKET_IFNAME TP_SOCKET_IFNAME
 export USE_SWANLAB SWANLAB_API_KEY SWANLAB_PROJECT SWANLAB_EXPERIMENT_NAME SWANLAB_RUN_SUFFIX
 export SWANLAB_MODE SWANLAB_WORKSPACE SWANLAB_LOGDIR SWANLAB_DESCRIPTION
-export TGSOPD_STEP_TIMEOUT_MS TGSOPD_TEACHER_DRAIN_TIMEOUT_S OPD_TEACHER_TIMEOUT_S
+export TGSOPD_STEP_TIMEOUT_MS TGSOPD_TEACHER_DRAIN_TIMEOUT_S OPD_TEACHER_TIMEOUT_S TGSOPD_LEGACY_LP_MAX_BLOCK_MS
 export MODE TGSOPD_NO_COLOCATE
 export ACTOR_GPUS ROLLOUT_GPUS TRAIN_RESOURCE_JSON ASYNC_RESOURCE_JSON
 export MAX_STALENESS NUM_ITERS_PER_TRAIN_UPDATE REF_ACTOR_CONFIG_JSON

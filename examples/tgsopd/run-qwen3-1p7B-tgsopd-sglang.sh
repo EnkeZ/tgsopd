@@ -62,27 +62,6 @@ PY
     export RUNTIME_ENV_JSON
 }
 
-_relax_runtime_env_forward_overrides() {
-    RUNTIME_ENV_JSON="$(RUNTIME_ENV_JSON="${RUNTIME_ENV_JSON}" python3 - <<'PY'
-import json
-import os
-
-runtime_env = json.loads(os.environ["RUNTIME_ENV_JSON"])
-env_vars = runtime_env.setdefault("env_vars", {})
-for key in (
-    "NCCL_SHM_DISABLE",
-    "NCCL_P2P_DISABLE",
-    "NCCL_IB_DISABLE",
-):
-    value = os.environ.get(key)
-    if value is not None:
-        env_vars[key] = value
-print(json.dumps(runtime_env, separators=(",", ":")))
-PY
-)"
-    export RUNTIME_ENV_JSON
-}
-
 if [ -n "${TEACHER_SGLANG_PYTHONPATH}" ]; then
     _relax_filter_pythonpath_entry "${TEACHER_SGLANG_PYTHONPATH}"
 fi
@@ -114,7 +93,14 @@ export TGSOPD_LOG_DIR
 _relax_sanitize_log_tag() {
     echo "$1" | tr ' /:' '___' | sed 's/[^a-zA-Z0-9._-]/-/g' | sed 's/--*/-/g'
 }
-TGSOPD_LOG_NAME_TAG="${TGSOPD_LOG_NAME_TAG:-$(_relax_sanitize_log_tag "${TGSOPD_RUN_PROFILE}-resp${MAX_RESP_LENGTH:-unknown}-risk${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-default}")}"
+if [ -z "${TGSOPD_LOG_NAME_TAG:-}" ]; then
+    if [ "${TGSOPD_ZMQ_DRAFT_VERIFY:-0}" = "1" ]; then
+        _TGSOPD_DEFAULT_LOG_TAG="${TGSOPD_RUN_PROFILE}-resp${MAX_RESP_LENGTH:-unknown}-risk${TGSOPD_ZMQ_DRAFT_RISK_SCHEDULER:-default}"
+    else
+        _TGSOPD_DEFAULT_LOG_TAG="${TGSOPD_RUN_PROFILE}-resp${MAX_RESP_LENGTH:-unknown}-strict"
+    fi
+    TGSOPD_LOG_NAME_TAG="$(_relax_sanitize_log_tag "${_TGSOPD_DEFAULT_LOG_TAG}")"
+fi
 export TGSOPD_LOG_NAME_TAG
 echo "[TGSOPD] log dir: ${TGSOPD_LOG_DIR}"
 echo "[TGSOPD] log tag: ${TGSOPD_LOG_NAME_TAG}"
@@ -156,7 +142,6 @@ if [ -n "${STUDENT_SGLANG_PYTHONPATH}" ]; then
 fi
 
 : "${RUNTIME_ENV_JSON:={\"env_vars\": {\"FLASHINFER_DISABLE_VERSION_CHECK\": \"${FLASHINFER_DISABLE_VERSION_CHECK:-0}\"}}}"
-_relax_runtime_env_forward_overrides
 
 # 复用 TGSOPD 清理 helper（协调器 / 教师端口释放、启动前校验）
 # shellcheck source=/dev/null
@@ -250,7 +235,18 @@ else
 fi
 MICRO_BATCH_SIZE="${MICRO_BATCH_SIZE:-1}"
 TGSOPD_USE_DYNAMIC_BATCH_SIZE="${TGSOPD_USE_DYNAMIC_BATCH_SIZE:-1}"
+TGSOPD_LEGACY_LP_MAX_BLOCK_MS="${TGSOPD_LEGACY_LP_MAX_BLOCK_MS:-}"
+MODE="${MODE:-sync}"
+# 正式训练默认 4 卡 colocate：actor/student/rollout 共用训练 GPU 0..2，teacher 独占 GPU 3。
+STUDENT_GPUS="${STUDENT_GPUS:-3}"
+ACTOR_GPUS="${ACTOR_GPUS:-${STUDENT_GPUS}}"
+ROLLOUT_GPUS="${ROLLOUT_GPUS:-${STUDENT_GPUS}}"
+TGSOPD_NO_COLOCATE="${TGSOPD_NO_COLOCATE:-0}"
+export MODE STUDENT_GPUS ACTOR_GPUS ROLLOUT_GPUS TGSOPD_NO_COLOCATE
 export TGSOPD_STEP_TIMEOUT_MS TGSOPD_TEACHER_DRAIN_TIMEOUT_S OPD_TEACHER_TIMEOUT_S
+if [ -n "${TGSOPD_LEGACY_LP_MAX_BLOCK_MS}" ]; then
+    export TGSOPD_LEGACY_LP_MAX_BLOCK_MS
+fi
 export MAX_TOKENS_PER_GPU LOG_PROBS_MAX_TOKENS_PER_GPU MICRO_BATCH_SIZE TGSOPD_USE_DYNAMIC_BATCH_SIZE
 
 # ==========================================================================
@@ -275,11 +271,13 @@ _relax_tgsopd_cleanup_auto_sidecars() {
 
     local reason="${1:-trap}"
     echo "[TGSOPD][cleanup] reason=${reason}, shell_pid=$$, bashpid=${BASHPID:-}, ppid=${PPID:-}, train_launch_pid=${TRAIN_LAUNCH_PID:-<unset>}"
+    _relax_tgsopd_log_sidecar_state "teacher_watcher" "${TEACHER_WATCHER_PID:-}"
     _relax_tgsopd_log_sidecar_state "verifier_watcher" "${TEACHER_DRAFT_VERIFIER_WATCHER_PID:-}"
     _relax_tgsopd_log_sidecar_state "verifier" "${TEACHER_DRAFT_VERIFIER_PID:-}"
     _relax_tgsopd_log_sidecar_state "teacher" "${TEACHER_PID:-}"
     _relax_tgsopd_log_sidecar_state "coordinator" "${COORD_PID:-}"
 
+    [ -n "${TEACHER_WATCHER_PID:-}" ] && kill "${TEACHER_WATCHER_PID}" 2>/dev/null || true
     [ -n "${TEACHER_DRAFT_VERIFIER_WATCHER_PID:-}" ] && kill "${TEACHER_DRAFT_VERIFIER_WATCHER_PID}" 2>/dev/null || true
     [ -n "${TEACHER_DRAFT_VERIFIER_PID:-}" ] && kill "${TEACHER_DRAFT_VERIFIER_PID}" 2>/dev/null || true
     [ -n "${TEACHER_PID:-}" ] && kill "${TEACHER_PID}" 2>/dev/null || true
@@ -341,12 +339,86 @@ fi
 # ============================================================================
 # Step 2: 启动教师 SGLang server（独立进程，TP=1）
 # ============================================================================
+_relax_tgsopd_validate_gpu_topology() {
+    local num_gpus="${NUM_GPUS:-}"
+    local teacher_gpu_csv="${TEACHER_GPU_ID:-}"
+    local teacher_tp="${TEACHER_TP:-1}"
+    local teacher_gpu_count=0
+    local teacher_gpu_id
+
+    if ! [[ "${num_gpus}" =~ ^[0-9]+$ ]] || [ "${num_gpus}" -le 0 ]; then
+        echo "ERROR: NUM_GPUS must be a positive integer, got ${num_gpus:-<unset>}" >&2
+        return 1
+    fi
+    if ! [[ "${teacher_tp}" =~ ^[0-9]+$ ]] || [ "${teacher_tp}" -le 0 ]; then
+        echo "ERROR: TEACHER_TP must be a positive integer, got ${teacher_tp}" >&2
+        return 1
+    fi
+
+    IFS=',' read -ra _relax_teacher_gpu_ids <<< "${teacher_gpu_csv}"
+    for teacher_gpu_id in "${_relax_teacher_gpu_ids[@]}"; do
+        if ! [[ "${teacher_gpu_id}" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: teacher GPU id must be an integer, got TEACHER_GPU_ID=${teacher_gpu_csv}" >&2
+            return 1
+        fi
+        if [ "${teacher_gpu_id}" -ge "${num_gpus}" ]; then
+            echo "ERROR: teacher GPU ${teacher_gpu_id} is outside NUM_GPUS=${num_gpus}" >&2
+            return 1
+        fi
+        teacher_gpu_count=$((teacher_gpu_count + 1))
+    done
+    if [ "${teacher_gpu_count}" -le 0 ]; then
+        echo "ERROR: TEACHER_GPU_ID must include at least one teacher GPU" >&2
+        return 1
+    fi
+    if [ "${teacher_tp}" -gt "${teacher_gpu_count}" ]; then
+        echo "ERROR: TEACHER_TP=${teacher_tp} exceeds teacher GPU count ${teacher_gpu_count} from TEACHER_GPU_ID=${teacher_gpu_csv}" >&2
+        return 1
+    fi
+
+    if [ "${MODE}" != "sync" ] || [ -n "${TRAIN_RESOURCE_JSON:-}" ]; then
+        echo "WARNING: custom TRAIN_RESOURCE_JSON or MODE=${MODE}; only teacher GPU id/TEACHER_TP/NUM_GPUS checks were applied" >&2
+        return 0
+    fi
+
+    local train_gpu_count
+    local train_desc
+    if [ "${TGSOPD_NO_COLOCATE:-0}" = "1" ]; then
+        if ! [[ "${ACTOR_GPUS}" =~ ^[0-9]+$ ]] || ! [[ "${ROLLOUT_GPUS}" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: ACTOR_GPUS and ROLLOUT_GPUS must be integers, got actor=${ACTOR_GPUS}, rollout=${ROLLOUT_GPUS}" >&2
+            return 1
+        fi
+        train_gpu_count=$((ACTOR_GPUS + ROLLOUT_GPUS))
+        train_desc="no-colocate actor+rollout"
+    else
+        if ! [[ "${STUDENT_GPUS}" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: STUDENT_GPUS must be an integer, got ${STUDENT_GPUS}" >&2
+            return 1
+        fi
+        train_gpu_count="${STUDENT_GPUS}"
+        train_desc="colocate actor/student"
+    fi
+
+    if [ "$((train_gpu_count + teacher_gpu_count))" -gt "${num_gpus}" ]; then
+        echo "ERROR: training GPU count ${train_gpu_count} (${train_desc}) + teacher GPU count ${teacher_gpu_count} exceeds NUM_GPUS=${num_gpus}" >&2
+        return 1
+    fi
+    for teacher_gpu_id in "${_relax_teacher_gpu_ids[@]}"; do
+        if [ "${teacher_gpu_id}" -lt "${train_gpu_count}" ]; then
+            echo "ERROR: teacher GPU ${teacher_gpu_id} overlaps training GPUs 0..$((train_gpu_count - 1)) (${train_desc})" >&2
+            return 1
+        fi
+    done
+    echo "[TGSOPD] GPU topology OK: ${train_desc} training GPUs=0..$((train_gpu_count - 1)), teacher GPU=${teacher_gpu_csv}, NUM_GPUS=${num_gpus}"
+}
+
 TEACHER_HOST="${TEACHER_HOST:-127.0.0.1}"
 TEACHER_PORT="${TEACHER_PORT:-30010}"
 TEACHER_TP="${TEACHER_TP:-1}"
 # 教师默认独占 GPU 3（正式训练默认 2 卡 rollout/student + 1 卡 actor + 1 卡 teacher）
 TEACHER_GPU_ID="${TEACHER_GPU_ID:-3}"
 TEACHER_MEM_FRACTION_STATIC="${TEACHER_MEM_FRACTION_STATIC:-0.75}"
+_relax_tgsopd_validate_gpu_topology || exit 1
 TEACHER_LOG="${TGSOPD_LOG_DIR}/tgsopd_teacher_${TGSOPD_LOG_NAME_TAG}_${now}.log"
 TEACHER_DRAFT_VERIFIER_LOG="${TGSOPD_LOG_DIR}/tgsopd_zmq_draft_teacher_${TGSOPD_LOG_NAME_TAG}_${now}.log"
 
@@ -381,7 +453,7 @@ if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_TEACHER" ]; then
     TGSOPD_STEP_TIMEOUT_MS="${TGSOPD_STEP_TIMEOUT_MS}" \
     CUDA_VISIBLE_DEVICES="${TEACHER_GPU_ID}" \
     PYTHONPATH="${TEACHER_SGLANG_PYTHONPATH:+${TEACHER_SGLANG_PYTHONPATH}:}${PYTHONPATH:-}" \
-    nohup /usr/bin/python3 -m relax.algorithms.tgsopd.sglang_teacher_launch \
+    nohup /usr/bin/python3 -m sglang.launch_server \
         --model-path "${TEACHER_MODEL}" \
         --enable-custom-logit-processor \
         --tp-size "${TEACHER_TP}" \
@@ -412,6 +484,29 @@ if [ "${TGSOPD_MODE}" = "legacy-zmq" ] && [ -z "$SKIP_AUTO_TEACHER" ]; then
         tail -n 40 "${TEACHER_LOG}" 2>/dev/null || true
         exit 1
     fi
+    (
+        while true; do
+            teacher_stat="$(ps -p "${TEACHER_PID}" -o stat= 2>/dev/null || true)"
+            if [ -z "${teacher_stat}" ] || [[ "${teacher_stat}" == *Z* ]]; then
+                break
+            fi
+            sleep "${TGSOPD_TEACHER_WATCH_INTERVAL_S:-5}"
+        done
+        echo "ERROR: teacher SGLang exited unexpectedly; pid=${TEACHER_PID}, stat=${teacher_stat:-<gone>}, see ${TEACHER_LOG}" >&2
+        tail -n 80 "${TEACHER_LOG}" >&2 || true
+        if [ -n "${TEACHER_DRAFT_VERIFIER_PID:-}" ]; then
+            echo "ERROR: stopping teacher verifier pid ${TEACHER_DRAFT_VERIFIER_PID} after teacher exit" >&2
+            kill "${TEACHER_DRAFT_VERIFIER_PID}" 2>/dev/null || true
+        fi
+        if [ -n "${TRAIN_LAUNCH_PID:-}" ]; then
+            echo "ERROR: stopping training launch pid ${TRAIN_LAUNCH_PID} after teacher exit" >&2
+            kill "${TRAIN_LAUNCH_PID}" 2>/dev/null || true
+        fi
+        echo "ERROR: stopping parent shell $$ after teacher exit" >&2
+        kill "$$" 2>/dev/null || true
+    ) &
+    TEACHER_WATCHER_PID=$!
+    echo "[auto-launch] teacher watcher PID=${TEACHER_WATCHER_PID}"
 fi
 
 if [ "${TGSOPD_MODE}" = "legacy-zmq" ] \
@@ -437,6 +532,7 @@ if [ "${TGSOPD_MODE}" = "legacy-zmq" ] \
         --timeout-ms "${TGSOPD_STEP_TIMEOUT_MS}" \
         --pull-timeout-ms "${TGSOPD_ZMQ_DRAFT_TEACHER_PULL_TIMEOUT_MS:-5000}" \
         --health-log-interval-s "${TGSOPD_ZMQ_DRAFT_VERIFIER_HEALTH_LOG_INTERVAL_S:-30}" \
+        --fail-fast-teacher-errors \
         --concurrency "${TGSOPD_ZMQ_DRAFT_TEACHER_CONCURRENCY:-2}" \
         "${TGSOPD_ZMQ_DRAFT_TEACHER_EXTRA_ARGS[@]}" \
         > "${TEACHER_DRAFT_VERIFIER_LOG}" 2>&1 &
@@ -706,7 +802,7 @@ _build_experiment_name() {
     name="stu-${stu_tag}_tch-${tch_tag}_data-${data_tag}"
     name="${name}_k${LOG_PROB_TOP_K}_lr${LR}_rbs${MINI_BATCH_SIZE}_ns${N_SAMPLES_PER_PROMPT}"
     name="${name}_gbs${GLOBAL_BATCH_SIZE}_resp${MAX_RESP_LENGTH}_T${TEMPERATURE}_tt${TEACHER_TEMPERATURE}"
-    name="${name}_opd${OPD_KL_COEF:-1.0}_sg${STUDENT_GPUS:-2}"
+    name="${name}_opd${OPD_KL_COEF:-1.0}_sg${STUDENT_GPUS:-3}"
     if [ -n "${SWANLAB_RUN_SUFFIX:-}" ]; then
         name="${name}_${SWANLAB_RUN_SUFFIX}"
     fi
@@ -719,7 +815,7 @@ _build_swanlab_description() {
     data_tag="$(_model_short_name "${PROMPT_SET}")"
     data_tag="${data_tag%.jsonl}"
     cat <<EOF
-TGSOPD+OPD | student=${stu_tag} | teacher=${tch_tag} | data=${data_tag} | k=${LOG_PROB_TOP_K} | lr=${LR} | rbs=${MINI_BATCH_SIZE} | ns=${N_SAMPLES_PER_PROMPT} | gbs=${GLOBAL_BATCH_SIZE} | max_resp=${MAX_RESP_LENGTH} | T=${TEMPERATURE} | tch_T=${TEACHER_TEMPERATURE} | opd_kl=${OPD_KL_COEF:-1.0} | student_gpus=${STUDENT_GPUS:-2} | eval_n=${EVAL_N_SAMPLES} | num_rollout=${NUM_ROLLOUT}
+TGSOPD+OPD | student=${stu_tag} | teacher=${tch_tag} | data=${data_tag} | k=${LOG_PROB_TOP_K} | lr=${LR} | rbs=${MINI_BATCH_SIZE} | ns=${N_SAMPLES_PER_PROMPT} | gbs=${GLOBAL_BATCH_SIZE} | max_resp=${MAX_RESP_LENGTH} | T=${TEMPERATURE} | tch_T=${TEACHER_TEMPERATURE} | opd_kl=${OPD_KL_COEF:-1.0} | student_gpus=${STUDENT_GPUS:-3} | eval_n=${EVAL_N_SAMPLES} | num_rollout=${NUM_ROLLOUT}
 EOF
 }
 EXPERIMENT_NAME="${SWANLAB_EXPERIMENT_NAME:-$(_build_experiment_name)}"
@@ -783,16 +879,9 @@ MISC_ARGS=(
 )
 
 # ============================================================================
-# Step 4: 启动 Relax 训练（正式训练默认 no-colocate：2 卡 rollout/student + 1 卡 actor + 1 卡 teacher）
+# Step 4: 启动 Relax 训练（正式训练默认 colocate：actor/student/rollout 共用训练 GPU 0..2，teacher GPU 3）
 # ============================================================================
 echo "[$(date)] starting Relax training (use-tgsopd=True)..."
-
-MODE=${MODE:-"sync"}
-# 正式训练默认 4 卡 no-colocate：rollout/student 2 卡 + actor 1 卡 + teacher 1 卡。
-STUDENT_GPUS="${STUDENT_GPUS:-2}"
-ACTOR_GPUS="${ACTOR_GPUS:-1}"
-ROLLOUT_GPUS="${ROLLOUT_GPUS:-${STUDENT_GPUS}}"
-TGSOPD_NO_COLOCATE="${TGSOPD_NO_COLOCATE:-1}"
 
 if [ "${MODE}" = "sync" ]; then
     if [ -n "${TRAIN_RESOURCE_JSON:-}" ]; then

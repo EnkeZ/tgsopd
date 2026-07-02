@@ -2,6 +2,19 @@
 
 > 学生 rollout 在每一步采样时，只能从教师在相同 prefix 下的 top-K 候选 token 中按学生 logits 采样，从而同时保留教师约束和学生探索。
 
+## 当前默认正式训练
+
+直接执行 `bash examples/tgsopd/start_all.sh` 时，默认正式训练使用当前已验证最快的 `tail-aware two_speed colocate`：
+
+- `legacy-zmq + outer-http draft/verify`
+- `TGSOPD_ZMQ_DRAFT_LEN=32`，adaptive 边界保留 `24..48`
+- risk attribution 默认开启，risk scheduler 默认为 `two_speed`
+- tail-aware scheduler 默认开启
+- 4 卡 colocate：训练 GPU 0..2，teacher GPU 3
+- native chunk paired 不是默认正式训练，只能通过 benchmark preset 显式 opt-in
+
+启动脚本会在 teacher 启动前校验训练 GPU 与 teacher GPU 是否冲突；teacher SGLang 或 verifier 失败时会通过 fail-fast / watcher 尽快终止训练，避免长时间卡住。
+
 ## 与普通 OPD 的区别
 
 | 维度          | OPD-sglang（事后）                | TGSOPD-sglang（同步）                             |
@@ -62,6 +75,34 @@ cd /workspace/Relax
 bash examples/tgsopd/start_all.sh
 ```
 
+常用模式命令：
+
+```bash
+# 默认最快正式训练：tail-aware two_speed colocate（训练 GPU 0..2，teacher GPU 3）
+bash examples/tgsopd/start_all.sh
+
+# strict per-token baseline（correctness / 对照，不是性能主线）
+TGSOPD_ZMQ_DRAFT_VERIFY=0 bash examples/tgsopd/start_all.sh
+
+# fixed draft32 对照
+TGSOPD_ZMQ_DRAFT_ADAPTIVE_MIN_LEN=32 TGSOPD_ZMQ_DRAFT_ADAPTIVE_MAX_LEN=32 bash examples/tgsopd/start_all.sh
+
+# risk-aware two_speed（关闭 tail-aware）
+TGSOPD_ZMQ_DRAFT_TAIL_AWARE=0 bash examples/tgsopd/start_all.sh
+
+# tail-aware two_speed（显式写法，等价默认）
+TGSOPD_ZMQ_DRAFT_TAIL_AWARE=1 bash examples/tgsopd/start_all.sh
+
+# no-colocate fallback：rollout/student 2 卡 + actor 1 卡 + teacher 1 卡
+TGSOPD_NO_COLOCATE=1 STUDENT_GPUS=2 ACTOR_GPUS=1 ROLLOUT_GPUS=2 bash examples/tgsopd/start_all.sh
+
+# benchmark tail-aware 对照
+TGSOPD_RUN_PROFILE=benchmark TGSOPD_ZMQ_DRAFT_TAIL_AWARE=1 NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh
+
+# native chunk paired 显式 opt-in（不是默认正式训练）
+TGSOPD_RUN_PROFILE=benchmark TGSOPD_SMOKE_PROFILE=native-chunk-paired-fast NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh
+```
+
 常用 profile：
 
 ```bash
@@ -77,7 +118,7 @@ TGSOPD_RUN_PROFILE=benchmark TGSOPD_SMOKE_PROFILE=native-chunk-paired-fast NUM_R
 # 四卡 strict per-token benchmark：同一 Qwen3-1.7B / Qwen3-4B 模型组合下的 legacy 对照
 TGSOPD_RUN_PROFILE=benchmark TGSOPD_ZMQ_DRAFT_VERIFY=0 NUM_ROLLOUT=8 bash examples/tgsopd/start_all.sh
 
-# 四卡正式训练：3 学生 + 1 教师，正式 response/batch/rollout 默认值，默认跳过 eval
+# 四卡正式训练：tail-aware two_speed colocate，actor/student/rollout 共用训练 GPU 0..2，teacher GPU 3
 bash examples/tgsopd/start_all.sh
 
 # 如需显式写出 profile，也等价于默认正式训练
